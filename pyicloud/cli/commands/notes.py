@@ -838,11 +838,30 @@ def notes_replace_text(
         help="UTF-8 replacement text; may span lines.",
     ),
     if_match: str = typer.Option(..., "--if-match", help=_REVISION_HELP),
+    unlock: bool = typer.Option(
+        False, "--unlock", help="Prompt for the custom Notes password; keep the lock."
+    ),
 ) -> None:
     """Replace one text fragment without replacing the whole note."""
+    _require_unlock_terminal(unlock)
     old = _read_note_body(find_file).removesuffix("\n")
     new = _read_note_body(replacement_file).removesuffix("\n")
+    if unlock and any(not text or text.splitlines() != [text] for text in (old, new)):
+        raise CLIAbort("Locked replacement requires non-empty single-line text.")
     common.store(ctx)
+    if unlock:
+        _notes_write(
+            ctx,
+            _UPDATED_NOTE,
+            lambda notes: notes.replace_locked_note_text(
+                note_id,
+                old=old,
+                new=new,
+                expected_change_tag=if_match,
+                password=_prompt_notes_password(),
+            ),
+        )
+        return
     _notes_write(
         ctx,
         _UPDATED_NOTE,
