@@ -8,6 +8,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [Unreleased]
 
+### Added
+
+- Add revision-checked, single-line text replacement for supported private
+  Notes protected with a custom Notes password, without removing the lock.
+
 ### Changed
 
 - Restore separate, individually visible workflow checks (Tests, Linting, Docs,
