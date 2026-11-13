@@ -25,6 +25,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   An explicit stop is preserved across data calls and device actions until
   the monitor is started again (#580).
 - Expose user-owned structural metadata in MCP reads: reminder parent/flags/dates/recurrence, note folder ids with a continuable folder-discovery tool, and calendar all-day/recurring flags.
+- Discover and read supported JPEG and PNG attachments on custom-password
+  locked Notes through the Python API.
 
 ### Changed
 
