@@ -69,6 +69,7 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   repeatedly prompting for Advanced Data Protection consent during polling.
   Refresh expired queries, clear cached results on authentication reset, and
   leave failed queries uncached so subsequent service access can try again.
+- Write native-compatible Reminders hashtags and delete their CloudKit records when removing them, preserving unrelated reminder sync tokens (#559).
 
 ### Tests
 
