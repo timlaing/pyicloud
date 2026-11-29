@@ -614,7 +614,7 @@ class NotesService(BaseService):
         """Discover supported image IDs from the authenticated locked note body."""
         record = self._lookup_note_record(note_id, require_single=True)
         summary = self._summary_from_record(record)
-        if not summary.is_locked or summary.is_deleted:
+        if not summary.is_locked or summary.is_deleted or record.deleted:
             raise NoteLockedError("Expected an active custom-password locked note.")
         body = self._read_locked_body(record, summary, password, False)
         return tuple(
