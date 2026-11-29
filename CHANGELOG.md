@@ -27,6 +27,7 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - Allow Pydantic 2.14.1 to match the latest stable Home Assistant runtime pin.
 - Run project Python hooks in the requirements-installed development environment,
   removing duplicated prek dependencies and automated sync commits.
+- Log an unknown reminders recurrence frequency once per value instead of on every read.
 
 ### Fixed
 
