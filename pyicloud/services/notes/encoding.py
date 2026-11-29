@@ -631,11 +631,11 @@ def _copy_span(
     return copy
 
 
-def _multiline_runs(
-    note: notes_pb2.Note, index: int, end_index: int, replacement: str
-) -> None:
-    """Splice body paragraphs without merging structured or linked paragraphs."""
-    text = note.note_text
+def _multiline_paragraph_bounds(
+    text: str, index: int, end_index: int
+) -> tuple[int, int]:
+    """Return the paragraph bounds around a multiline match, checking guards."""
+
     first = text.rfind("\n", 0, index) + 1
     last = text.find("\n", end_index)
     if index == text.find("\n") + 1 and text[index] == "\n":
@@ -644,6 +644,36 @@ def _multiline_runs(
         raise ValueError(
             "Multiline replacement must preserve the final paragraph break"
         )
+    return first, last
+
+
+def _splice_multiline_run(
+    run: notes_pb2.AttributeRun,
+    offset: int,
+    end: int,
+    start: int,
+    stop: int,
+    replacement: str,
+) -> Iterator[notes_pb2.AttributeRun]:
+    """Yield the runs left after replacing one overlapping attribute run."""
+
+    if end <= start or stop <= offset:
+        yield run
+        return
+    if offset < start:
+        yield _resize_attribute_run(run, start - offset)
+    if offset <= start < end:
+        yield from _replacement_paragraph_runs(run, replacement)
+    if stop < end:
+        yield _resize_attribute_run(run, end - stop)
+
+
+def _multiline_runs(
+    note: notes_pb2.Note, index: int, end_index: int, replacement: str
+) -> None:
+    """Splice body paragraphs without merging structured or linked paragraphs."""
+    text = note.note_text
+    first, last = _multiline_paragraph_bounds(text, index, end_index)
     start, stop, paragraph_start, paragraph_stop = (
         _utf16_length(text[:position])
         for position in (index, end_index, first, last + 1)
@@ -654,15 +684,7 @@ def _multiline_runs(
         end = offset + run.length
         if offset < paragraph_stop and paragraph_start < end:
             _require_multiline_body_run(run)
-        if end <= start or stop <= offset:
-            runs.append(run)
-        else:
-            if offset < start:
-                runs.append(_resize_attribute_run(run, start - offset))
-            if offset <= start < end:
-                runs.extend(_replacement_paragraph_runs(run, replacement))
-            if stop < end:
-                runs.append(_resize_attribute_run(run, end - stop))
+        runs.extend(_splice_multiline_run(run, offset, end, start, stop, replacement))
         offset = end
     del note.attribute_run[:]
     note.attribute_run.extend(runs)
