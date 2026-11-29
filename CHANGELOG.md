@@ -8,25 +8,25 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [Unreleased]
 
-### Security
-
-- Run weekly Python and GitHub Actions CodeQL analysis independently of pull-request validation.
-
 ### Changed
 
-- Recognize queued contributor CI runs without reporting a missing-run approval timeout.
-- Resolve Home Assistant release metadata through authenticated CI to avoid shared-runner API rate limits.
-
-- Require a completed current-commit assessment for CodeRabbit approval, respect
-  conditional HA dependency markers, and preserve daily stale-processing progress.
-- Consolidate CI validation and gate CodeRabbit reviews, Dependabot merges, and
-  package publication on successful checks for the validated revision.
-- Automatically approve CI runs for returning contributors to this fork, enforce
-  compatibility with the latest stable Home Assistant runtime pins, and run
-  daily stale-issue processing.
+- Restore separate, individually visible workflow checks (Tests, Linting, Docs,
+  Action references, CodeQL, SonarQube, Check, Home Assistant compatibility, and
+  Actionlint) in place of the consolidated `CI passed` check and `Quality` status.
+- Keep full 40-character action SHA pinning, daily stale processing, and the
+  Home Assistant compatibility check.
+- Disable CodeRabbit automatic reviews; the dedicated after-checks review
+  workflow is no longer used to request them.
 - Allow Pydantic 2.14.1 to match the latest stable Home Assistant runtime pin.
-- Run project Python hooks in the requirements-installed development environment,
-  removing duplicated prek dependencies and automated sync commits.
+
+### Removed
+
+- Remove scheduled independent CodeQL scans, fork-PR quality-head resolution,
+  the consolidated workflow automation test harness, Quality-gated publication
+  with release-tag revalidation, and the consolidated Dependabot auto-merge
+  workflow.
+- Remove the component-label and Sonar-workflow test steps from the action
+  reference check and delete their test files.
 
 ### Fixed
 

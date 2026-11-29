@@ -1,87 +1,21 @@
-name: Release
-
+name: Build and Publish Python Package
+# This workflow builds a Python package and publishes it to PyPI or TestPyPI
+# yamllint disable-line rule:truthy
 on:
-  workflow_run:
-    workflows: [Quality]
-    types: [completed]
+  push:
+    branches: [main]
   release:
-    types: [published]
-
-permissions: {}
-
-concurrency:
-  group: release-${{ github.event.release.tag_name || github.event.workflow_run.id }}
-  cancel-in-progress: false
+    types: [published, prereleased]
 
 jobs:
-  source:
-    if: github.repository == 'timlaing/pyicloud' && (github.event_name == 'release' || github.event.workflow_run.conclusion == 'success')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      statuses: read
-    outputs:
-      ref: ${{ steps.source.outputs.ref }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        id: source
-        with:
-          script: |
-            if (context.eventName === 'release') {
-              const { data } = await github.rest.repos.getCommit({ ...context.repo, ref: context.payload.release.tag_name });
-              const source = require('./.github/scripts/quality-source.cjs');
-              await source.requireMainQuality({ github, context, sha: data.sha });
-              core.setOutput('ref', data.sha);
-            } else {
-              const source = require('./.github/scripts/quality-source.cjs');
-              const ci = await source({ github, context });
-              if (ci.event === 'push' && ci.head_branch === 'main') core.setOutput('ref', ci.head_sha);
-            }
-
-  validate:
-    needs: source
-    if: github.event_name == 'release'
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-      packages: read
-      security-events: write
-    uses: ./.github/workflows/ci.yml
-    with:
-      ref: ${{ needs.source.outputs.ref }}
-
-  draft:
-    needs: source
-    if: github.event_name == 'workflow_run' && needs.source.outputs.ref != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      pull-requests: read
-    steps:
-      - uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-
   build:
-    needs: [source, validate]
-    if: always() && needs.source.outputs.ref != '' && (needs.validate.result == 'success' || needs.validate.result == 'skipped')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.source.outputs.ref }}
-          persist-credentials: false
+          ref: ${{ github.event.release.tag_name || github.sha }}
           fetch-depth: 0
 
       - name: Set up Python
@@ -125,35 +59,52 @@ jobs:
           name: dist
           path: dist/*
 
-  pypi:
+  pypi-publish:
+    name: Upload release to PyPI
+    if: ${{ github.event_name == 'release' && !github.event.release.prerelease && github.repository == 'timlaing/pyicloud' }}
     needs: build
-    if: always() && needs.build.result == 'success' && github.event_name == 'release' && !github.event.release.prerelease
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     environment: pypi
     permissions:
-      id-token: write
+      contents: read
+      id-token: write # IMPORTANT: this permission is mandatory for trusted publishing
+
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Download dist artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist
           path: dist
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1
 
-  test-pypi:
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1
+
+        with:
+          packages-dir: dist
+          verbose: true
+          print-hash: true
+
+  test-pypi-publish:
+    name: Upload package to TestPyPI
+    if: ${{ (github.event_name == 'push' || github.event.release.prerelease) && github.repository == 'timlaing/pyicloud' }}
     needs: build
-    if: always() && needs.build.result == 'success' && (github.event_name == 'workflow_run' || github.event.release.prerelease)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     environment: test
     permissions:
-      id-token: write
+      contents: read
+      id-token: write # IMPORTANT: this permission is mandatory for trusted publishing
+
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Download dist artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist
           path: dist
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1
+      - name: Publish package distributions to TestPyPI
+
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1
         with:
           repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
+          packages-dir: dist
+          verbose: true
+          print-hash: true
