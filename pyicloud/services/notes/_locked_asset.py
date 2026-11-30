@@ -2,7 +2,7 @@
 
 from urllib.parse import urlsplit
 
-from requests import Request, RequestException, Session
+from requests import Request, Session
 
 from pyicloud.common.cloudkit.models import CKAssetToken
 
@@ -61,5 +61,5 @@ def download_locked_asset(asset: CKAssetToken) -> bytes:
                 if len(data) != size:
                     raise NotesError(_ASSET_ERROR)
                 return bytes(data)
-    except (RequestException, OSError):
+    except OSError:
         raise NotesError(_ASSET_ERROR) from None

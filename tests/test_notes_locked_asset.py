@@ -54,7 +54,8 @@ def test_locked_asset_transport(case: str, monkeypatch: pytest.MonkeyPatch) -> N
         assert "synthetic" not in str(caught.value)
     send.assert_called_once()
     request = send.call_args.args[0]
-    assert "Cookie" not in request.headers and "Authorization" not in request.headers
+    assert "Cookie" not in request.headers
+    assert "Authorization" not in request.headers
     assert send.call_args.kwargs == {
         "stream": True,
         "allow_redirects": False,
