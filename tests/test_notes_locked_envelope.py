@@ -47,6 +47,14 @@ from pyicloud.services.notes.protobuf import notes_pb2
         "wrong-media",
         "bad-image",
         "bad-archive",
+        "missing-reference",
+        "wrong-reference-zone",
+        "unknown-record",
+        "missing-record",
+        "duplicate-record",
+        "ambiguous-alias",
+        "wrong-alias",
+        "wrong-uti",
     ],
 )
 def test_download_locked_attachment(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -63,11 +71,16 @@ def test_download_locked_attachment(case: str, monkeypatch: pytest.MonkeyPatch) 
     asset = _plist(
         _encrypted_archive(image if case != "bad-image" else b"not an image")
     )
-    payloads = [
+    image_name = "image" if case == "jpeg" else "Attachment/IMAGE"
+    payloads: list[dict[str, Any]] = [
         {
             "recordName": "note",
             "recordType": "PasswordProtectedNote",
             "fields": {
+                "Attachments": {
+                    "type": "REFERENCE_LIST",
+                    "value": [{"recordName": image_name}],
+                },
                 "TextDataEncrypted": {
                     "type": "ENCRYPTED_BYTES",
                     "value": base64.b64encode(archive).decode(),
@@ -75,13 +88,16 @@ def test_download_locked_attachment(case: str, monkeypatch: pytest.MonkeyPatch) 
             },
         },
         {
-            "recordName": "image",
+            "recordName": image_name,
             "recordType": "Attachment",
             "parent": {
                 "recordName": "other" if case == "wrong-owner" else "note",
             },
             "fields": {
-                "UTI": {"type": "STRING", "value": uti},
+                "UTI" if case == "jpeg" else "AttachmentUTI": {
+                    "type": "STRING",
+                    "value": "public.data" if case == "wrong-uti" else uti,
+                },
                 "Note": {"type": "REFERENCE", "value": {"recordName": "note"}},
                 "Media": {"type": "REFERENCE", "value": {"recordName": "media"}},
             },
@@ -97,11 +113,32 @@ def test_download_locked_attachment(case: str, monkeypatch: pytest.MonkeyPatch) 
             },
         },
     ]
+    refs = payloads[0]["fields"]["Attachments"]["value"]
+    if image_name != "image":
+        payloads[1]["fields"]["AttachmentIdentifier"] = {
+            "type": "STRING",
+            "value": "other" if case == "wrong-alias" else "image",
+        }
+    if case == "missing-reference":
+        refs.clear()
+    if case == "wrong-reference-zone":
+        refs[0]["zoneID"] = {"zoneName": "Other"}
+    if case == "unknown-record":
+        payloads[1]["recordName"] = "unexpected"
+    attachment_records = [payloads[1]]
+    if case == "missing-record":
+        attachment_records.clear()
+    if case == "duplicate-record":
+        attachment_records.append(payloads[1])
+    if case == "ambiguous-alias":
+        refs.append({"recordName": "Attachment/SECOND"})
+        attachment_records.append({**payloads[1], "recordName": "Attachment/SECOND"})
+
     service = NotesService("https://example.test", MagicMock(), {})
     lookup = MagicMock(
         side_effect=[
-            CKLookupResponse.model_validate({"records": [record]})
-            for record in payloads
+            CKLookupResponse.model_validate({"records": records})
+            for records in ([payloads[0]], attachment_records, [payloads[2]])
         ]
     )
     download = MagicMock(return_value=b"invalid" if case == "bad-archive" else asset)
@@ -118,6 +155,8 @@ def test_download_locked_attachment(case: str, monkeypatch: pytest.MonkeyPatch) 
     else:
         with pytest.raises(NotesError, match="locked Notes attachment"):
             service.download_locked_attachment(*args, password="synthetic passphrase")
+    if case not in {"unlinked", "missing-reference", "wrong-reference-zone"}:
+        assert lookup.call_args_list[1].args == ([ref["recordName"] for ref in refs],)
     assert download.call_count == int(
         case in {"jpeg", "png", "bad-image", "bad-archive"}
     )

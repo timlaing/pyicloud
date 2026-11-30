@@ -190,6 +190,7 @@ _LOCKED_FIELDS = frozenset((
 _UNSUPPORTED_LOCKED_EDIT = (
     "Only supported private locked notes without attachments can be edited"
 )
+_UNVERIFIED_LOCKED_ATTACHMENT = "Could not verify the locked Notes attachment."
 _UNVERIFIED_IMAGE = (
     "Could not verify the note's existing image preview; no note write submitted"
 )
@@ -588,12 +589,18 @@ class NotesService(BaseService):
         self, note_id: str, *, password: str
     ) -> tuple[AttachmentId, ...]:
         """Discover supported image IDs from the authenticated locked note body."""
+        _, attachments = self._locked_attachment_source(note_id, password)
+        return attachments
+
+    def _locked_attachment_source(
+        self, note_id: str, password: str
+    ) -> tuple[CKRecord, tuple[AttachmentId, ...]]:
         record = self._lookup_note_record(note_id, require_single=True)
         summary = self._summary_from_record(record)
         if not summary.is_locked or summary.is_deleted or record.deleted:
             raise NoteLockedError("Expected an active custom-password locked note.")
         body = self._read_locked_body(record, summary, password, False)
-        return tuple(
+        return record, tuple(
             item
             for item in body.attachment_ids
             if item.identifier and item.type_uti in {"public.jpeg", "public.png"}
@@ -603,15 +610,22 @@ class NotesService(BaseService):
         self, note_id: str, attachment_id: str, *, password: str
     ) -> bytes:
         """Return one authenticated JPEG or PNG without writing a local file."""
-        error = "Could not verify the locked Notes attachment."
+        note, body_attachments = self._locked_attachment_source(note_id, password)
         matches = [
-            item
-            for item in self.locked_attachment_ids(note_id, password=password)
-            if item.identifier == attachment_id
+            item for item in body_attachments if item.identifier == attachment_id
         ]
         if len(matches) != 1:
-            raise NotesError(error)
-        attachment = self._lookup_locked_child(note_id, attachment_id, "Attachment")
+            raise NotesError(_UNVERIFIED_LOCKED_ATTACHMENT)
+        attachment = self._resolve_locked_attachment(note, attachment_id)
+        uti = matches[0].type_uti
+        if uti is None:
+            raise NotesError(_UNVERIFIED_LOCKED_ATTACHMENT)
+        media = self._locked_attachment_media(note_id, attachment, uti)
+        return self._read_locked_attachment_image(media, password, uti)
+
+    def _locked_attachment_media(
+        self, note_id: str, attachment: CKRecord, uti: str
+    ) -> CKRecord:
         media_ref = attachment.fields.get_value("Media")
         note_ref = attachment.fields.get_value("Note")
         if (
@@ -623,13 +637,18 @@ class NotesService(BaseService):
                 ref.zoneID is not None and ref.zoneID.zoneName != NOTES_ZONE_NAME
                 for ref in (media_ref, note_ref)
             )
-            or attachment.fields.get_value("UTI") != matches[0].type_uti
+            or self._coerce_string(attachment, ["AttachmentUTI", "UTI"]) != uti
         ):
-            raise NotesError(error)
-        media = self._lookup_locked_child(note_id, media_ref.recordName, "Media")
+            raise NotesError(_UNVERIFIED_LOCKED_ATTACHMENT)
+        return self._lookup_locked_child(note_id, media_ref.recordName, "Media")
+
+    @staticmethod
+    def _read_locked_attachment_image(
+        media: CKRecord, password: str, uti: str
+    ) -> bytes:
         asset = media.fields.get_value("Asset")
         if not isinstance(asset, CKAssetToken):
-            raise NotesError(error)
+            raise NotesError(_UNVERIFIED_LOCKED_ATTACHMENT)
         data = download_locked_asset(asset)
         try:
             image = decrypt_locked_note_asset(data, password)
@@ -637,18 +656,54 @@ class NotesService(BaseService):
             raise NotesError(
                 "Could not authenticate the locked Notes attachment."
             ) from None
-        magic = (
-            b"\xff\xd8\xff"
-            if matches[0].type_uti == "public.jpeg"
-            else b"\x89PNG\r\n\x1a\n"
-        )
+        magic = b"\xff\xd8\xff" if uti == "public.jpeg" else b"\x89PNG\r\n\x1a\n"
         if not image.startswith(magic):
-            raise NotesError(error)
+            raise NotesError(_UNVERIFIED_LOCKED_ATTACHMENT)
         return image
+
+    def _resolve_locked_attachment(self, note: CKRecord, identifier: str) -> CKRecord:
+        refs = note.fields.get_value("Attachments")
+        if (
+            not isinstance(refs, list)
+            or not refs
+            or not all(
+                isinstance(ref, CKReference)
+                and ref.recordName.strip()
+                and (ref.zoneID is None or ref.zoneID.zoneName == NOTES_ZONE_NAME)
+                for ref in refs
+            )
+        ):
+            raise NotesError(_UNVERIFIED_LOCKED_ATTACHMENT)
+
+        names = dict.fromkeys(ref.recordName for ref in refs)
+        records = self._raw.lookup(list(names)).records
+        seen: set[str] = set()
+        matches: list[CKRecord] = []
+        for record in records:
+            if not isinstance(record, CKRecord) or record.recordName not in names:
+                raise NotesError(_UNVERIFIED_LOCKED_ATTACHMENT)
+            name = record.recordName
+            if name in seen:
+                raise NotesError(_UNVERIFIED_LOCKED_ATTACHMENT)
+            seen.add(name)
+            attachment = self._verify_locked_child(
+                note.recordName, name, "Attachment", record
+            )
+            aliases = self._attachment_aliases(attachment, name)
+            if aliases[-1] == identifier:
+                matches.append(attachment)
+        if seen != names.keys() or len(matches) != 1:
+            raise NotesError(_UNVERIFIED_LOCKED_ATTACHMENT)
+        return matches[0]
 
     def _lookup_locked_child(self, note_id: str, record_id: str, kind: str) -> CKRecord:
         records = self._raw.lookup([record_id]).records
         record = records[0] if len(records) == 1 else None
+        return self._verify_locked_child(note_id, record_id, kind, record)
+
+    def _verify_locked_child(
+        self, note_id: str, record_id: str, kind: str, record: object
+    ) -> CKRecord:
         if (
             not isinstance(record, CKRecord)
             or record.recordName != record_id
@@ -659,7 +714,7 @@ class NotesService(BaseService):
             or record.parent is None
             or record.parent.recordName != note_id
         ):
-            raise NotesError("Could not verify the locked Notes attachment.")
+            raise NotesError(_UNVERIFIED_LOCKED_ATTACHMENT)
         return record
 
     def create_note(
