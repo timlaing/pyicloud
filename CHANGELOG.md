@@ -54,6 +54,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - Build the CLI's Typer command tree once per test session instead of on every
   `CliRunner.invoke`, so CLI tests with many invocations stay well inside the
   2-second per-test timeout on slower machines.
+- Skip parsing source files that cannot contain a webservice lookup in the
+  endpoint inventory test.
 
 ## [2026.11.2] - 2026-11-13
 
