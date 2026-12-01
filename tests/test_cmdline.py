@@ -5119,6 +5119,8 @@ def test_notes_replace_locked_text(case: str) -> None:
         assert message in result.output or message in str(result.exception)
         prompt.assert_not_called()
         write.assert_not_called()
+
+
 def test_notes_commands_report_errors() -> None:
     """Notes commands should surface clean selection and note-specific errors."""
 
