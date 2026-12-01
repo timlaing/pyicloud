@@ -49,6 +49,12 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   Refresh expired queries, clear cached results on authentication reset, and
   leave failed queries uncached so subsequent service access can try again.
 
+### Tests
+
+- Build the CLI's Typer command tree once per test session instead of on every
+  `CliRunner.invoke`, so CLI tests with many invocations stay well inside the
+  2-second per-test timeout on slower machines.
+
 ## [2026.11.2] - 2026-11-13
 
 ### Added
