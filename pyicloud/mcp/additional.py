@@ -391,12 +391,14 @@ class AdditionalReads:
 
         def read(_client: Any) -> ReadResult:
             library = self._get("photo-library", library_handle)
-            records = [
-                {
-                    "handle": self._store("photo-album", library.all),
+            records = []
+            # Shared-stream libraries (PhotoStreamLibrary) have no "All photos".
+            all_photos = getattr(library, "all", None)
+            if all_photos is not None:
+                records.append({
+                    "handle": self._store("photo-album", all_photos),
                     "title": "All photos",
-                }
-            ]
+                })
             with window(library.albums, limit) as albums:
                 for album in albums:
                     if len(records) >= limit:
