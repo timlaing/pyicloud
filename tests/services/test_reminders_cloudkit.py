@@ -2565,7 +2565,9 @@ class TestReminderReadPaths:
     LIST_B = "List/LIST-B"
 
     @staticmethod
-    def _reminder_record(reminder_id: str, list_id: str) -> CKRecord:
+    def _reminder_record(
+        reminder_id: str, list_id: str, **fields: dict[str, Any]
+    ) -> CKRecord:
         return _ck_record(
             "Reminder",
             reminder_id,
@@ -2579,6 +2581,7 @@ class TestReminderReadPaths:
                 "Flagged": {"type": "INT64", "value": 0},
                 "AllDay": {"type": "INT64", "value": 0},
                 "Deleted": {"type": "INT64", "value": 0},
+                **fields,
             },
         )
 
@@ -3265,6 +3268,97 @@ class TestReminderReadPaths:
         second_call = svc._raw.query.call_args_list[1].kwargs
         assert first_call["continuation"] is None
         assert second_call["continuation"] == "page-2"
+
+    def test_list_reminders_stops_paging_at_max_reminders(self) -> None:
+        """max_reminders bounds the number of pages fetched for large lists."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        svc._raw = MagicMock()
+        svc._raw.query.side_effect = [
+            CKQueryResponse(
+                records=[self._reminder_record("Reminder/A", self.LIST_A)],
+                continuationMarker="page-2",
+            ),
+            CKQueryResponse(
+                records=[self._reminder_record("Reminder/B", self.LIST_A)],
+                continuationMarker="page-3",
+            ),
+            AssertionError("third page must not be requested"),
+        ]
+
+        result = svc.list_reminders(
+            list_id=RemindersList(id=self.LIST_A, title=""),
+            results_limit=1,
+            max_reminders=2,
+        )
+
+        assert {r.id for r in result.reminders} == {"Reminder/A", "Reminder/B"}
+        assert svc._raw.query.call_count == 2
+
+    def test_list_reminders_max_reminders_counts_only_live_list_members(self) -> None:
+        """Deleted and other-list reminders do not satisfy max_reminders."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        svc._raw = MagicMock()
+        svc._raw.query.side_effect = [
+            CKQueryResponse(
+                records=[
+                    self._reminder_record(
+                        "Reminder/DELETED",
+                        self.LIST_A,
+                        Deleted={"type": "INT64", "value": 1},
+                    ),
+                    self._reminder_record("Reminder/OTHER", self.LIST_B),
+                ],
+                continuationMarker="page-2",
+            ),
+            CKQueryResponse(
+                records=[self._reminder_record("Reminder/A", self.LIST_A)],
+                continuationMarker="page-3",
+            ),
+            AssertionError("third page must not be requested"),
+        ]
+
+        result = svc.list_reminders(
+            list_id=RemindersList(id=self.LIST_A, title=""),
+            results_limit=2,
+            max_reminders=1,
+        )
+
+        # Page 1 held no live reminder of the list, so paging continued; the
+        # deleted record is still returned, the other list's record is not.
+        assert {r.id for r in result.reminders} == {"Reminder/DELETED", "Reminder/A"}
+        assert svc._raw.query.call_count == 2
+
+    def test_list_reminders_without_asset_downloads(self) -> None:
+        """download_assets=False reaches the mapper through the service."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        svc._raw = MagicMock()
+        svc._raw.query.return_value = CKQueryResponse(
+            records=[
+                self._reminder_record(
+                    "Reminder/URGENT",
+                    self.LIST_A,
+                    UrgentPresentationAlarmsAsData={
+                        "type": "ASSETID",
+                        "value": {"downloadURL": "https://example.com/urgent"},
+                    },
+                    UrgentPresentationAlarmsChecksum={
+                        "type": "STRING",
+                        "value": "abc",
+                    },
+                )
+            ],
+            continuationMarker=None,
+        )
+
+        result = svc.list_reminders(
+            list_id=RemindersList(id=self.LIST_A, title=""),
+            download_assets=False,
+        )
+
+        urgent = result.reminders[0].urgent
+        assert urgent is not None
+        assert urgent.checksum == "abc"
+        svc._raw.download_asset_bytes.assert_not_called()
 
     def test_list_reminders_raises_on_error_item(self) -> None:
         """list_reminders() raises on a per-record error item."""
