@@ -10,6 +10,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Added
 
+- Add keyword-only `max_reminders` and `download_assets` options to
+  `RemindersService.list_reminders()`. `max_reminders` stops paging once that
+  many live reminders of the list were read; `download_assets=False` skips the
+  per-reminder Urgent alarm asset download and keeps only its checksum. Both
+  default to the previous behaviour.
 - Add revision-checked, single-line text replacement for supported private
   Notes protected with a custom Notes password, without removing the lock.
   The CLI supports this through `notes replace-text --unlock`.
@@ -38,6 +43,12 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Stop the MCP `icloud_photos_albums` tool failing with `upstream_failure`
+  for shared-stream libraries, which have no "All photos" album.
+- Keep MCP `icloud_reminders_list` reads within the per-call request budget:
+  stop paging once the requested number of reminders is known, and skip
+  per-reminder asset downloads the tool never returns. Medium-sized lists
+  previously failed with `request_budget_exceeded`.
 - Harden trusted-device bridge websocket frame decoding: validate wire field types before conversion, reject length-delimited push message IDs, and route malformed frames to phase-specific prompt or verification failures (#556).
 - Stop 2FA bridge retries from silently falling back to the legacy verifier: a bridge challenge is single-use, so a rejected code, a consumed challenge, or an ambiguous transport failure retires it and raises `PyiCloudTrustedDeviceChallengeRequiredException`, telling callers to request a fresh code. Cancellation and unexpected verification failures retire the challenge too, then propagate their original exception (`KeyboardInterrupt` on cancellation, `ValueError` for a malformed push frame).
 - Align the minimum Pydantic pin with the declared 2.14.1 runtime lower bound so the minimum-runtime installation check passes again.

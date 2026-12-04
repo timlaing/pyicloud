@@ -272,6 +272,26 @@ async def test_notes_scan_recent_titles_only_and_close_generator() -> None:
 
 
 @pytest.mark.asyncio
+async def test_photo_albums_support_shared_stream_library_without_all() -> None:
+    """Shared-stream libraries expose albums but no "All photos" album."""
+    client = MagicMock()
+    album = SimpleNamespace(title="Stream")
+    client.photos.libraries = {
+        "shared": SimpleNamespace(albums=[album]),
+        "root": SimpleNamespace(all=MagicMock(), albums=[]),
+    }
+    tools = adapters(client)
+    libraries = await tools.photo_libraries(50)
+
+    shared = await tools.photo_albums(libraries.records[0]["handle"], 50)
+    root = await tools.photo_albums(libraries.records[1]["handle"], 50)
+
+    assert shared.error is None
+    assert [row["title"] for row in shared.records] == ["Stream"]
+    assert [row["title"] for row in root.records] == ["All photos"]
+
+
+@pytest.mark.asyncio
 async def test_photos_library_album_and_asset_routes_remain_scoped() -> None:
     """Colliding album/asset IDs never require a global/private fallback."""
     client = MagicMock()

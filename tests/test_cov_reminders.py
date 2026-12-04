@@ -1484,6 +1484,31 @@ class TestUrgentReads:
         assert reminder.urgent.enabled is True
         raw.download_asset_bytes.assert_called_once_with("https://example.com/urgent")
 
+    def test_urgent_download_skipped_when_assets_disabled(self) -> None:
+        """Metadata-only reads keep the checksum without an asset request."""
+        raw = MagicMock()
+        rec = _ck_record(
+            "Reminder",
+            "Reminder/R-1",
+            {
+                "UrgentPresentationAlarmsAsData": {
+                    "type": "ASSETID",
+                    "value": {"downloadURL": "https://example.com/urgent"},
+                },
+                "UrgentPresentationAlarmsChecksum": {
+                    "type": "STRING",
+                    "value": "abc",
+                    "isEncrypted": True,
+                },
+            },
+        )
+
+        reminder = self._mapper(raw).record_to_reminder(rec, download_assets=False)
+
+        assert reminder.urgent is not None
+        assert reminder.urgent.checksum == "abc"
+        raw.download_asset_bytes.assert_not_called()
+
     def test_asset_without_data_or_url(self) -> None:
         """An asset with neither bytes nor a URL degrades to the checksum."""
         rec = _ck_record(

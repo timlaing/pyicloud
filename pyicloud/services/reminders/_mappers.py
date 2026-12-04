@@ -173,7 +173,9 @@ class RemindersRecordMapper:
             record_change_tag=rec.recordChangeTag,
         )
 
-    def record_to_reminder(self, rec: CKRecord) -> Reminder:  # noqa: S3776
+    def record_to_reminder(  # noqa: S3776
+        self, rec: CKRecord, *, download_assets: bool = True
+    ) -> Reminder:
         """Map a CloudKit reminder record to a ``Reminder`` domain model."""
         fields = rec.fields
         created = fields.get_value("CreationDate")
@@ -278,7 +280,9 @@ class RemindersRecordMapper:
             ],
             parent_reminder_id=_ref_name(fields, "ParentReminder") or None,
             early_reminders=early_alerts,
-            urgent=self._urgent_from_fields(fields, rec.recordName),
+            urgent=self._urgent_from_fields(
+                fields, rec.recordName, download=download_assets
+            ),
             early_reminder_account_id=early_payload.get("accountIdentifier") or None,
             created=created,
             modified=modified,
@@ -412,7 +416,7 @@ class RemindersRecordMapper:
         )
 
     def _urgent_from_fields(
-        self, fields: Any, record_name: str
+        self, fields: Any, record_name: str, *, download: bool = True
     ) -> UrgentPresentationAlarms | None:
         """Decode a reminder's Urgent presentation-alarm fields, if present.
 
@@ -433,6 +437,8 @@ class RemindersRecordMapper:
 
         asset_bytes = getattr(asset, "downloadedData", None)
         if asset_bytes is None:
+            if not download:
+                return urgent
             download_url = getattr(asset, "downloadURL", None)
             if not download_url:
                 self._logger.warning(

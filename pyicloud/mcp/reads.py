@@ -237,6 +237,10 @@ class ReadTools:
                 list_id=route[0],
                 include_completed=include_completed,
                 results_limit=limit + 1,
+                # Stop paging once one extra live reminder proves truncation, and
+                # skip per-reminder asset downloads: only metadata is projected.
+                max_reminders=limit + 1,
+                download_assets=False,
             )
             return bounded_result(
                 (
