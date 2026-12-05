@@ -13,6 +13,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - Add revision-checked, single-line text replacement for supported private
   Notes protected with a custom Notes password, without removing the lock.
   The CLI supports this through `notes replace-text --unlock`.
+- Discover and read supported JPEG and PNG attachments on custom-password
+  locked Notes through the Python API.
 
 ### Changed
 
