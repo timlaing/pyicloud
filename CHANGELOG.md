@@ -49,6 +49,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   Refresh expired queries, clear cached results on authentication reset, and
   leave failed queries uncached so subsequent service access can try again.
 
+### Tests
+
+- Skip parsing source files that cannot contain a webservice lookup in the
+  endpoint inventory test.
+
 ## [2026.11.2] - 2026-11-13
 
 ### Added
