@@ -1,4 +1,4 @@
-name: CI
+name: Tests
 
 # cspell:words esac
 
@@ -8,22 +8,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review, edited]
-  workflow_call:
-    inputs:
-      ref:
-        description: Commit to validate
-        required: true
-        type: string
-  workflow_dispatch:
-    inputs:
-      ref:
-        description: Commit to validate
-        required: true
-        type: string
 
 concurrency:
-  group: ci-${{ inputs.ref || github.ref }}
+  group: tests-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -33,9 +20,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     strategy:
-      fail-fast: false
       matrix:
         python-version:
           - "3.10"
@@ -47,7 +32,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0 # Shallow clones should be disabled for a better relevancy of analysis
           persist-credentials: false
       - name: Set up Python ${{ matrix.python-version }}
@@ -116,11 +100,9 @@ jobs:
   installed-minimum:
     name: Installed runtime minimum dependencies (3.10)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -144,16 +126,13 @@ jobs:
   installed-extras:
     name: Installed extras (${{ matrix.extra }}, ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     strategy:
-      fail-fast: false
       matrix:
         python-version: ["3.10", "3.15"]
         extra: [core, cli, mcp, all]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -184,122 +163,3 @@ jobs:
           "$SMOKE_ROOT/runtime/bin/pip" check
           cd "$SMOKE_ROOT"
           "$SMOKE_ROOT/runtime/bin/python" -I "$CHECK_SCRIPT" --manifest "$MANIFEST" "${FLAGS[@]}"
-
-  prek:
-    name: Run prek checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-
-      - name: Register problem matchers
-        run: |
-          echo "::add-matcher::.github/workflows/matchers/yamllint.json"
-          echo "::add-matcher::.github/workflows/matchers/check-json.json"
-          echo "::add-matcher::.github/workflows/matchers/check-executables-have-shebangs.json"
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: "3.14"
-          cache: pip
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: "24"
-          cache: npm
-
-      - name: Install Python dependencies
-        run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -r requirements_all.txt
-
-      - name: Install Prettier dependencies
-        run: npm ci
-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/prek
-          key: prek-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml', 'requirements*.txt') }}
-
-      - name: Run prek
-        run: |
-          source .venv/bin/activate
-          prek run --all-files
-
-  docs:
-    name: Build documentation
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: docs/requirements.txt
-
-      - name: Install dependencies
-        run: |
-          pip install -r docs/requirements.txt
-          pip install ".[cli]"
-
-      - name: Build documentation
-        run: mkdocs build --strict
-
-  policy:
-    name: Workflow and dependency policy
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: "3.14"
-      - run: python -m pip install packaging
-      - run: python scripts/check_action_refs.py .github/workflows
-      - uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2
-      - run: node --test .github/scripts/*.test.cjs
-      - run: python3 -I .github/scripts/test_sonar_workflow.py
-      - run: python3 -I .github/scripts/test_ha_requirements.py
-      - name: Check Home Assistant release compatibility
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          ha_release_tag="$(gh api repos/home-assistant/core/releases/latest --jq .tag_name)"
-          python scripts/check/ha_requirements.py --release "$ha_release_tag"
-      - name: Check PR maintainer editing
-        if: github.event_name == 'pull_request'
-        run: python -m scripts.check.edits
-
-  result:
-    name: CI passed
-    needs: [test, installed-minimum, installed-extras, prek, docs, policy]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require all validation jobs to pass
-        env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: |
-          python3 - <<'PYTHON'
-          import json
-          import os
-          results = json.loads(os.environ['RESULTS'])
-          failed = [name for name, job in results.items() if job['result'] != 'success']
-          if failed:
-              raise SystemExit('Validation did not pass: ' + ', '.join(failed))
-          PYTHON

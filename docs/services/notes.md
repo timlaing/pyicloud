@@ -123,8 +123,10 @@ Notes caveats:
   custom Notes password. Without it, or if authentication fails, `get()`
   raises `NoteLockedError`. The password is used locally and is not sent to Apple.
 - The returned note still has `is_locked=True`: reading it does not change
-  its lock. Device-passcode locks, locked attachment access, and locked writes
+  its lock. Device-passcode locks and locked attachment access
   are not supported.
+- `render_note(note_id, password=...)` renders a supported locked note as HTML
+  in memory, without resolving attachments. Locked export is not supported.
 - `get()`, `render_note()`, and `export_note()` raise `NoteNotFound` when the
   note ID does not exist.
 - `api.notes.raw` is available for advanced/debug workflows, but it is not the
@@ -162,7 +164,13 @@ Edits replace both the title and body. Trash moves the note to Recently Deleted;
 restore requires an explicit destination. To irreversibly remove one supported
 private note without attachments from Recently Deleted, call
 `delete_note_forever(note_id, expected_change_tag=..., confirm=True)`.
-Writing shared or locked notes is not supported. Full body replacement does not support
+Writing shared notes is not supported. For supported private notes locked with a
+custom Notes password, the Python API can replace one unique, single-line body
+fragment using `replace_locked_note_text(note_id, old=..., new=..., password=...,
+expected_change_tag=...)`. The password stays local, and only the authenticated,
+re-encrypted body is sent. Locked notes with attachments or other linked objects
+are not supported by this method. Other locked writes remain unsupported.
+Full body replacement does not support
 notes with attachments; see the targeted image-preserving edit below. If `NotesWriteUncertain`
 is raised, look up its `note_id` before retrying: Apple may already have applied
 the write. If the revision has changed, fetch the current note and review the
@@ -210,8 +218,11 @@ been written.
 
 For a supported private note, use
 `replace_note_text(note_id, old=..., new=..., expected_change_tag=...)` to
-replace one unique, single-line fragment. Replacement text inherits the
-formatting at the start of the match. This leaves the title, formatting outside
+replace one unique fragment, which may span ordinary body paragraphs.
+Replacement text inherits the inline formatting at the start of the match.
+Multiline edits must preserve the title separator and final paragraph break
+and cannot touch paragraphs containing headings, list items, checklists, or
+linked objects. This leaves the title, formatting outside
 the match, and supported linked objects (including at most one JPEG or PNG) in place. It does
 not add or remove attachments. `move_note(note_id, folder_id=..., expected_change_tag=...)`
 moves an active private note, including a supported note with one existing image,
@@ -274,6 +285,17 @@ icloud notes remove-tag NOTE_ID --if-match REVISION --tag example
 icloud notes replace-text NOTE_ID --if-match REVISION \
   --find-file ./old.txt --replacement-file ./new.txt
 ```
+
+For `replace-text`, both UTF-8 files can contain multiple lines. The CLI ignores
+one final newline in each file; internal newlines are part of the exact match
+or replacement.
+
+Add `--unlock` to `replace-text` to edit a supported custom-password locked
+note without removing its lock. The command prompts for the Notes password
+without echoing it and requires non-empty, single-line UTF-8 fragments.
+Read the current revision with `notes get NOTE_ID --unlock --format json`
+before editing. If the write outcome is unknown, read the note again before
+retrying. Keep the local input files private; they contain plaintext.
 
 To append a table without replacing existing note content, pass a UTF-8 JSON
 file containing equal-length rows, such as `[["Item", "Status"], ["Example", ""]]`.
@@ -355,6 +377,9 @@ custom Notes password is entered at a hidden terminal prompt, not on the
 command line. Do not combine this with `--with-attachments`. The command
 prints the decrypted note, so avoid redirecting the output to an insecure
 file or using it in a recorded terminal.
+
+Use `icloud notes render NOTE_ID --unlock` to print its rendered HTML instead.
+It uses the same hidden prompt and does not download attachments or create files.
 
 `icloud notes export` stays explicit by note id. Title filters are intentionally
 handled by `icloud notes search` rather than by bulk export flags.
