@@ -49,6 +49,12 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   stop paging once the requested number of reminders is known, and skip
   per-reminder asset downloads the tool never returns. Medium-sized lists
   previously failed with `request_budget_exceeded`.
+- Recover Find My device actions (`play_sound`, `display_message`,
+  `lost_device`) from a rejected session the same way device refreshes do:
+  re-authenticate with the saved session and retry, then force one full login
+  and retry a final time. Previously these actions raised
+  `PyiCloudAuthRequiredException` while location polling kept recovering.
+  Other errors are not retried, and `erase_device` is never resent.
 - Harden trusted-device bridge websocket frame decoding: validate wire field types before conversion, reject length-delimited push message IDs, and route malformed frames to phase-specific prompt or verification failures (#556).
 - Stop 2FA bridge retries from silently falling back to the legacy verifier: a bridge challenge is single-use, so a rejected code, a consumed challenge, or an ambiguous transport failure retires it and raises `PyiCloudTrustedDeviceChallengeRequiredException`, telling callers to request a fresh code. Cancellation and unexpected verification failures retire the challenge too, then propagate their original exception (`KeyboardInterrupt` on cancellation, `ValueError` for a malformed push frame).
 - Align the minimum Pydantic pin with the declared 2.14.1 runtime lower bound so the minimum-runtime installation check passes again.
