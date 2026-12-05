@@ -18,6 +18,7 @@ from pydantic import ValidationError
 import pytest
 
 from pyicloud.common.cloudkit import (
+    CKAssetToken,
     CKErrorItem,
     CKLookupRequest,
     CKLookupResponse,
@@ -1783,6 +1784,108 @@ class TestMutationErrorHandling:
         assert parent_field.type_tag == "REFERENCE"
         assert parent_field.value.recordName == "Reminder/PARENT-001"
         assert created.parent_reminder_id == "Reminder/PARENT-001"
+
+    @pytest.mark.parametrize("storage", ["inline", "asset", "empty", "automatic"])
+    def test_create_updates_manual_list_order(self, storage: str) -> None:
+        """Create preserves existing order and writes the new bare UUID atomically."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        raw = MagicMock()
+        svc._raw = raw
+        fields: dict[str, Any] = {
+            "SortingStyle": {
+                "type": "STRING",
+                "value": "title" if storage == "automatic" else "manual",
+            },
+        }
+        existing = '["REM-1","REM-2"]'
+        if storage in {"inline", "automatic"}:
+            fields["ReminderIDs"] = {"type": "STRING", "value": existing}
+        if storage == "asset":
+            fields["ReminderIDsAsset"] = {
+                "type": "ASSET",
+                "value": {
+                    "downloadedData": base64.b64encode(existing.encode()).decode()
+                },
+            }
+        list_record = _ck_record(
+            "List", "List/LIST-001", fields, recordChangeTag="list-revision"
+        )
+        reminder = _ck_record("Reminder", "Reminder/NEW", {})
+        records = {record.recordName: record for record in (list_record, reminder)}
+        raw.lookup.side_effect = lambda *, record_names, zone_id: CKLookupResponse(
+            records=[records[name] for name in record_names]
+        )
+        raw.modify.return_value = CKModifyResponse(records=[], syncToken="mock")
+        raw.upload_asset.return_value = CKAssetToken(fileChecksum="checksum")
+        with patch("uuid.uuid4", return_value="NEW"):
+            assert svc.create(list_id="List/LIST-001", title="New").id == "Reminder/NEW"
+
+        kwargs = raw.modify.call_args.kwargs
+        if storage == "automatic":
+            assert len(kwargs["operations"]) == 1
+            raw.upload_asset.assert_not_called()
+            return
+
+        create, update = kwargs["operations"]
+        assert create.operationType == "create"
+        assert update.operationType == "update"
+        assert kwargs["atomic"] is True
+        assert update.record.recordName == list_record.recordName
+        assert update.record.recordChangeTag == list_record.recordChangeTag
+        if storage == "asset":
+            assert (
+                update.record.fields["ReminderIDsAsset"].value.fileChecksum
+                == "checksum"
+            )
+            payload = raw.upload_asset.call_args.kwargs["data"]
+        else:
+            raw.upload_asset.assert_not_called()
+            payload = update.record.fields["ReminderIDs"].value
+        assert json.loads(payload) == (
+            ["NEW"]
+            if storage == "empty"
+            else [
+                "REM-1",
+                "REM-2",
+                "NEW",
+            ]
+        )
+
+    @pytest.mark.parametrize("change_tag", [None, "stale"])
+    def test_create_rejects_unusable_manual_list_revision(
+        self, change_tag: str | None
+    ) -> None:
+        """A missing or stale revision cannot overwrite the manual order."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        raw = MagicMock()
+        svc._raw = raw
+        list_id = "List/LIST-001"
+        record = _ck_record(
+            "List",
+            list_id,
+            {"SortingStyle": {"type": "STRING", "value": "manual"}},
+            recordChangeTag=change_tag,
+        )
+        raw.lookup.return_value = CKLookupResponse(records=[record])
+        raw.modify.return_value = CKModifyResponse(
+            records=[
+                CKErrorItem(
+                    recordName=list_id,
+                    serverErrorCode="CONFLICT",
+                    reason="Stale revision",
+                )
+            ]
+        )
+        with pytest.raises(
+            RemindersApiError, match="CONFLICT" if change_tag else "change tag"
+        ):
+            svc.create(list_id=RemindersList(id=list_id, title="Manual"), title="New")
+
+        assert raw.lookup.call_count == 1
+        if change_tag:
+            assert raw.modify.call_args.kwargs["atomic"] is True
+        else:
+            raw.modify.assert_not_called()
 
     def test_create_completed_reminder_sets_completion_date(
         self, monkeypatch: pytest.MonkeyPatch
