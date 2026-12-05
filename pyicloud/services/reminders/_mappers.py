@@ -91,7 +91,7 @@ class RemindersRecordMapper:
 
         return reminder_ids
 
-    def _reminder_ids_for_list_record(self, rec: CKRecord) -> list[str]:
+    def reminder_ids_for_list_record(self, rec: CKRecord) -> list[str]:
         """Load reminder membership from inline or asset-backed list fields."""
         fields = rec.fields
         reminder_ids_raw = fields.get_value("ReminderIDs")
@@ -154,7 +154,7 @@ class RemindersRecordMapper:
         fields = rec.fields
         title = fields.get_value("Name")
         color = fields.get_value("Color")
-        reminder_ids = self._reminder_ids_for_list_record(rec)
+        reminder_ids = self.reminder_ids_for_list_record(rec)
         raw_count = fields.get_value("Count")
         count = int(raw_count) if raw_count is not None else 0
         if count == 0 and reminder_ids:
