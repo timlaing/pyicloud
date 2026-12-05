@@ -7,7 +7,7 @@ import math
 import threading
 import time
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from requests import Response
 
@@ -21,6 +21,7 @@ from pyicloud.session import PyiCloudSession
 
 _FMIP_CLIENT_CONTEXT_TIMEZONE: str = "US/Pacific"
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 MIN_REFRESH_INTERVAL_SECONDS: float = 1.0
 #: Seconds between background Find My refreshes when the caller does not pick
 #: one. Passing ``refresh_interval=None`` disables the monitor thread instead.
@@ -105,39 +106,50 @@ class FindMyiPhoneServiceManager(BaseService):
         self._refresh_client_with_reauth(locate=locate)
         self._initialized = True
 
-    def _refresh_client_with_reauth(self, locate: bool, retry: bool = False) -> None:
+    def _refresh_client_with_reauth(self, locate: bool) -> None:
         """
         Refreshes the FindMyiPhoneService endpoint with re-authentication.
         This ensures that the location data is up-to-date.
         """
         # Refresh the client (own devices first)
         self.stop_event.set()
-        try:
-            self._refresh_client(locate=locate)
-        except PyiCloudAuthRequiredException:
-            if retry is True:
-                raise
-
-            _LOGGER.debug("Re-authenticating session")
-            self._server_ctx = None
-            # Reuse a valid saved session; authenticate falls back to a full
-            # login itself when the cached token is missing or invalid.
-            self.session.service.authenticate()
-            try:
-                self._refresh_client(locate=locate)
-            except PyiCloudAuthRequiredException:
-                # A token can validate but still be rejected by Find My.
-                # Allow one forced login, then propagate any further rejection.
-                _LOGGER.debug("Find My rejected session; forcing full login")
-                self._server_ctx = None
-                self.session.service.authenticate(force_refresh=True)
-                self._refresh_client_with_reauth(locate=locate, retry=True)
-                return
+        self._with_reauth(lambda: self._refresh_client(locate=locate))
 
         # Initialize devices (including family devices if enabled)
         self._initialize_devices(locate=locate)
         if self._refresh_interval is not None:
             self._start_monitor_thread()
+
+    def _with_reauth(self, request: Callable[[], _T]) -> _T:
+        """Run a Find My request with bounded recovery from session rejection.
+
+        On ``PyiCloudAuthRequiredException`` the saved session is reused (or a
+        full login made if it is unusable) and the request retried. If Find My
+        still rejects it, one forced login is made and the request retried a
+        final time; any further rejection, and every other error, propagates.
+
+        Must not be called with ``_refresh_lock`` held: the lock is not
+        re-entrant, and the server context is cleared under it.
+        """
+        try:
+            return request()
+        except PyiCloudAuthRequiredException:
+            _LOGGER.debug("Re-authenticating session")
+            with self._refresh_lock:
+                self._server_ctx = None
+            # Reuse a valid saved session; authenticate falls back to a full
+            # login itself when the cached token is missing or invalid.
+            self.session.service.authenticate()
+        try:
+            return request()
+        except PyiCloudAuthRequiredException:
+            # A token can validate but still be rejected by Find My.
+            # Allow one forced login, then propagate any further rejection.
+            _LOGGER.debug("Find My rejected session; forcing full login")
+            with self._refresh_lock:
+                self._server_ctx = None
+            self.session.service.authenticate(force_refresh=True)
+        return request()
 
     @staticmethod
     def _validate_poll_delay(delay: float) -> float:
@@ -404,6 +416,12 @@ class AppleDevice:
         """Gets the session."""
         return self._manager.session
 
+    def _post(self, url: str, data: dict[str, Any]) -> None:
+        """Post a device action, re-authenticating if Find My rejects it."""
+        self._manager._with_reauth(  # pylint: disable=protected-access
+            lambda: self.session.post(url, params=self._params, json=data)
+        )
+
     def update(self, data: dict[str, Any]) -> None:
         """Updates the device data."""
         self._content = data
@@ -453,7 +471,7 @@ class AppleDevice:
             "clientContext": {"fmly": True},
         }
 
-        self.session.post(self._sound_url, params=self._params, json=data)
+        self._post(self._sound_url, data)
 
     def display_message(
         self,
@@ -482,7 +500,7 @@ class AppleDevice:
             "strobe": strobe,
         }
 
-        self.session.post(self._message_url, params=self._params, json=data)
+        self._post(self._message_url, data)
 
     def lost_device(
         self,
@@ -511,7 +529,7 @@ class AppleDevice:
             "passcode": newpasscode,
         }
 
-        self.session.post(self._lost_url, params=self._params, json=data)
+        self._post(self._lost_url, data)
 
     def _get_erase_token(self) -> str:
         """Get the erase token for the Find My iPhone service."""
@@ -533,6 +551,8 @@ class AppleDevice:
         if self.erase_available is False:
             raise PyiCloudServiceUnavailable("Erase is not available for this device")
 
+        # Not retried after a session rejection: a destructive request must not
+        # be resent automatically.
         data: dict[str, Any] = {
             "authToken": self._get_erase_token(),
             "text": text,
