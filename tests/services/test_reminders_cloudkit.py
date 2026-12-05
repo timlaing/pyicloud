@@ -39,7 +39,10 @@ from pyicloud.common.cloudkit import (
 )
 from pyicloud.common.cloudkit.base import resolve_cloudkit_validation_extra
 from pyicloud.common.cloudkit.models import CKStringListField
-from pyicloud.services.reminders._mappers import RemindersRecordMapper
+from pyicloud.services.reminders._mappers import (
+    _WARNED_UNKNOWN_FREQUENCIES,
+    RemindersRecordMapper,
+)
 from pyicloud.services.reminders._protocol import (
     CRDTDecodeError,
 )
@@ -1568,6 +1571,38 @@ class TestRecordToRecurrenceRule:
         rr = service._record_to_recurrence_rule(rec)
 
         assert rr.frequency == RecurrenceFrequency.DAILY
+
+    def test_unknown_frequency_warns_once(
+        self, service: RemindersService, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An unknown frequency warns once, then repeats are logged at debug."""
+        _WARNED_UNKNOWN_FREQUENCIES.clear()
+
+        def make(rr_id: str) -> CKRecord:
+            return _ck_record(
+                "RecurrenceRule",
+                f"RecurrenceRule/{rr_id}",
+                {
+                    "Reminder": {
+                        "type": "REFERENCE",
+                        "value": {"recordName": "REM-004"},
+                    },
+                    "Frequency": {"type": "INT64", "value": 4},
+                },
+            )
+
+        with caplog.at_level(logging.DEBUG):
+            first = service._record_to_recurrence_rule(make("RR-004"))
+            second = service._record_to_recurrence_rule(make("RR-005"))
+
+        levels = [
+            record.levelno
+            for record in caplog.records
+            if "Unknown Recurrence frequency" in record.getMessage()
+        ]
+        assert levels == [logging.WARNING, logging.DEBUG]
+        assert first.frequency == RecurrenceFrequency.DAILY
+        assert second.frequency == RecurrenceFrequency.DAILY
 
 
 # ---------------------------------------------------------------------------
