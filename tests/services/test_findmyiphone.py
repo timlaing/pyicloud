@@ -3,6 +3,7 @@
 # pylint: disable=protected-access
 
 from datetime import datetime, timedelta
+import threading
 from typing import Any
 from unittest.mock import MagicMock, PropertyMock, call, patch
 
@@ -559,6 +560,233 @@ def test_erase_device_default_arguments(
                 "passcode": "",
             },
         )
+
+
+_ACTIONS: list[tuple[str, str, dict[str, Any]]] = [
+    ("play_sound", "_sound_url", {"subject": "Test Alert"}),
+    ("display_message", "_message_url", {"message": "Hello"}),
+    ("lost_device", "_lost_url", {"number": "1234567890"}),
+]
+
+
+def _action_device(service: PyiCloudService) -> AppleDevice:
+    """Return a device on which every action is available."""
+    device: AppleDevice = service.devices[0]
+    device.data["features"] = {"WIP": True, "MSG": True, "LOC": True, "SND": True}
+    device.data["lostModeCapable"] = True
+    return device
+
+
+@pytest.mark.parametrize(("action", "url_attr", "kwargs"), _ACTIONS)
+def test_device_action_reauthenticates_after_rejection(
+    pyicloud_service_working: PyiCloudService,
+    action: str,
+    url_attr: str,
+    kwargs: dict[str, Any],
+) -> None:
+    """A rejected action re-authenticates and is sent again once."""
+    device = _action_device(pyicloud_service_working)
+    manager = pyicloud_service_working.devices
+    manager._server_ctx = {"stale": True}
+
+    with (
+        patch.object(
+            device.session,
+            "post",
+            side_effect=[PyiCloudAuthRequiredException("", MagicMock()), MagicMock()],
+        ) as mock_post,
+        patch.object(manager.session.service, "authenticate") as mock_authenticate,
+    ):
+        getattr(device, action)(**kwargs)
+
+    mock_authenticate.assert_called_once_with()
+    assert mock_post.call_count == 2
+    first, second = mock_post.call_args_list
+    assert first == second
+    assert first.args == (getattr(device, url_attr),)
+    assert manager._server_ctx is None
+
+
+@pytest.mark.parametrize(("action", "url_attr", "kwargs"), _ACTIONS)
+def test_device_action_forces_login_when_saved_session_rejected(
+    pyicloud_service_working: PyiCloudService,
+    action: str,
+    url_attr: str,
+    kwargs: dict[str, Any],
+) -> None:
+    """A second rejection forces one full login before the final attempt."""
+    device = _action_device(pyicloud_service_working)
+    manager = pyicloud_service_working.devices
+
+    with (
+        patch.object(
+            device.session,
+            "post",
+            side_effect=[
+                PyiCloudAuthRequiredException("", MagicMock()),
+                PyiCloudAuthRequiredException("", MagicMock()),
+                MagicMock(),
+            ],
+        ) as mock_post,
+        patch.object(manager.session.service, "authenticate") as mock_authenticate,
+    ):
+        getattr(device, action)(**kwargs)
+
+    assert mock_authenticate.call_args_list == [call(), call(force_refresh=True)]
+    assert mock_post.call_count == 3
+    assert {c.args for c in mock_post.call_args_list} == {(getattr(device, url_attr),)}
+
+
+@pytest.mark.parametrize(("action", "url_attr", "kwargs"), _ACTIONS)
+def test_device_action_repeated_rejection_propagates(
+    pyicloud_service_working: PyiCloudService,
+    action: str,
+    url_attr: str,
+    kwargs: dict[str, Any],
+) -> None:
+    """Rejection after the forced login propagates without further attempts."""
+    device = _action_device(pyicloud_service_working)
+    manager = pyicloud_service_working.devices
+    final_error = PyiCloudAuthRequiredException("", MagicMock())
+
+    with (
+        patch.object(
+            device.session,
+            "post",
+            side_effect=[
+                PyiCloudAuthRequiredException("", MagicMock()),
+                PyiCloudAuthRequiredException("", MagicMock()),
+                final_error,
+                MagicMock(),
+            ],
+        ) as mock_post,
+        patch.object(manager.session.service, "authenticate") as mock_authenticate,
+        pytest.raises(PyiCloudAuthRequiredException) as exc_info,
+    ):
+        getattr(device, action)(**kwargs)
+
+    assert exc_info.value is final_error
+    assert mock_authenticate.call_args_list == [call(), call(force_refresh=True)]
+    assert mock_post.call_args_list[0].args == (getattr(device, url_attr),)
+    assert mock_post.call_count == 3
+
+
+@pytest.mark.parametrize("action", [a[0] for a in _ACTIONS])
+@pytest.mark.parametrize(
+    "error",
+    [
+        PyiCloudConnectionException("Unavailable"),
+        PyiCloudAPIResponseException("Server error", 500),
+    ],
+)
+def test_device_action_does_not_retry_other_failures(
+    pyicloud_service_working: PyiCloudService, action: str, error: Exception
+) -> None:
+    """Only an authentication rejection triggers re-authentication."""
+    device = _action_device(pyicloud_service_working)
+    manager = pyicloud_service_working.devices
+    kwargs = next(a[2] for a in _ACTIONS if a[0] == action)
+
+    with (
+        patch.object(
+            device.session, "post", side_effect=[error, MagicMock()]
+        ) as mock_post,
+        patch.object(manager.session.service, "authenticate") as mock_authenticate,
+        pytest.raises(type(error)) as exc_info,
+    ):
+        getattr(device, action)(**kwargs)
+
+    assert exc_info.value is error
+    mock_authenticate.assert_not_called()
+    mock_post.assert_called_once()
+
+
+def test_erase_device_is_not_retried_after_rejection(
+    pyicloud_service_working: PyiCloudService,
+) -> None:
+    """A rejected erase propagates without re-authentication or a resend."""
+    device: AppleDevice = pyicloud_service_working.devices[0]
+    device.data["features"] = {"WIP": True}
+    manager = pyicloud_service_working.devices
+    error = PyiCloudAuthRequiredException("", MagicMock())
+
+    with (
+        patch.object(
+            device, "_get_erase_token", side_effect=["token", "token"]
+        ) as mock_get_token,
+        patch.object(
+            device.session, "post", side_effect=[error, MagicMock()]
+        ) as mock_post,
+        patch.object(manager.session.service, "authenticate") as mock_authenticate,
+        pytest.raises(PyiCloudAuthRequiredException) as exc_info,
+    ):
+        device.erase_device()
+
+    assert exc_info.value is error
+    mock_authenticate.assert_not_called()
+    mock_get_token.assert_called_once()
+    mock_post.assert_called_once()
+
+
+class _SpyLock:
+    """Non-reentrant lock that records the server context at each release."""
+
+    def __init__(
+        self, manager: FindMyiPhoneServiceManager, events: list[tuple[str, Any]]
+    ) -> None:
+        self._lock = threading.Lock()
+        self._manager = manager
+        self._events = events
+
+    def __enter__(self) -> None:
+        # Fail fast instead of hanging if the lock is taken while held.
+        assert self._lock.acquire(timeout=1), "refresh lock acquired while held"
+
+    def __exit__(self, *args: object) -> None:
+        self._events.append(("release", self._manager._server_ctx))
+        self._lock.release()
+
+
+def test_reauth_clears_server_context_under_refresh_lock(
+    pyicloud_service_working: PyiCloudService,
+) -> None:
+    """Both recovery stages clear the server context under the refresh lock."""
+    manager = pyicloud_service_working.devices
+    manager._server_ctx = {"stale": True}
+    events: list[tuple[str, Any]] = []
+    response = MagicMock()
+    response.json.return_value = {"serverContext": {"fresh": True}}
+
+    def authenticate(**kwargs: Any) -> None:
+        events.append(("authenticate", kwargs))
+        manager._server_ctx = {"repopulated": True}
+
+    with (
+        patch.object(manager, "_refresh_lock", _SpyLock(manager, events)),
+        patch.object(
+            manager.session,
+            "post",
+            side_effect=[
+                PyiCloudAuthRequiredException("", MagicMock()),
+                PyiCloudAuthRequiredException("", MagicMock()),
+                response,
+            ],
+        ),
+        patch.object(manager.session.service, "authenticate", side_effect=authenticate),
+        patch.object(manager, "_initialize_devices"),
+        patch.object(manager, "_start_monitor_thread"),
+    ):
+        manager._refresh_client_with_reauth(locate=False)
+
+    assert events == [
+        ("release", {"stale": True}),
+        ("release", None),
+        ("authenticate", {}),
+        ("release", {"repopulated": True}),
+        ("release", None),
+        ("authenticate", {"force_refresh": True}),
+        ("release", {"fresh": True}),
+    ]
 
 
 def test_refresh_client_with_reauth_auth_required(
