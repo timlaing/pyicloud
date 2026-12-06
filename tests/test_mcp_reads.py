@@ -192,6 +192,10 @@ async def test_reminder_handles_preserve_colliding_private_shared_routes() -> No
             client.reminders.list_reminders.call_args.kwargs["include_completed"]
             is True
         )
+        # Bounded reads: one extra reminder proves truncation, no asset fetches.
+        kwargs = client.reminders.list_reminders.call_args.kwargs
+        assert kwargs["max_reminders"] == 51
+        assert kwargs["download_assets"] is False
     with patch("pyicloud.mcp.reads.clock.monotonic", return_value=10**20):
         assert (
             await tools.reminders(handles[0], False, 50)

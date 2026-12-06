@@ -356,11 +356,14 @@ class RemindersReadAPI:
         attachments: dict[str, Attachment],
         hashtags: dict[str, Hashtag],
         recurrence_rules: dict[str, RecurrenceRule],
+        download_assets: bool = True,
     ) -> None:
         """Route one compound reminderList record into its typed collection."""
         record_type = rec.recordType
         if record_type == "Reminder":
-            reminder = self._mapper.record_to_reminder(rec)
+            reminder = self._mapper.record_to_reminder(
+                rec, download_assets=download_assets
+            )
             reminders_map[reminder.id] = reminder
             return
 
@@ -398,6 +401,8 @@ class RemindersReadAPI:
         scope: str = "private",
         zone_name: str = "Reminders",
         zone_owner: str | None = None,
+        max_reminders: int | None = None,
+        download_assets: bool = True,
     ) -> ListRemindersResult:
         """Fetch all records for a list using the compound ``reminderList`` query."""
         query = CKQueryObject(
@@ -464,10 +469,20 @@ class RemindersReadAPI:
                     attachments=attachments,
                     hashtags=hashtags,
                     recurrence_rules=recurrence_rules,
+                    download_assets=download_assets,
                 )
 
             continuation = resp.continuationMarker
             if not continuation:
+                break
+            if max_reminders is not None and (
+                sum(
+                    1
+                    for reminder in reminders_map.values()
+                    if reminder.list_id == list_id and not reminder.deleted
+                )
+                >= max_reminders
+            ):
                 break
 
         scoped_reminders = [
