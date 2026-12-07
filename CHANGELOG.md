@@ -18,6 +18,7 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - Add revision-checked, single-line text replacement for supported private
   Notes protected with a custom Notes password, without removing the lock.
   The CLI supports this through `notes replace-text --unlock`.
+- Expose existing Reminders vehicle alarms and their event codes through the read APIs and CLI.
 
 ### Changed
 
@@ -57,6 +58,7 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   Other errors are not retried, and `erase_device` is never resent.
 - Harden trusted-device bridge websocket frame decoding: validate wire field types before conversion, reject length-delimited push message IDs, and route malformed frames to phase-specific prompt or verification failures (#556).
 - Stop 2FA bridge retries from silently falling back to the legacy verifier: a bridge challenge is single-use, so a rejected code, a consumed challenge, or an ambiguous transport failure retires it and raises `PyiCloudTrustedDeviceChallengeRequiredException`, telling callers to request a fresh code. Cancellation and unexpected verification failures retire the challenge too, then propagate their original exception (`KeyboardInterrupt` on cancellation, `ValueError` for a malformed push frame).
+- Recover reminder titles and notes for display when formatting attributes cannot be decoded, while protecting unreadable documents from updates.
 - Align the minimum Pydantic pin with the declared 2.14.1 runtime lower bound so the minimum-runtime installation check passes again.
 - Keep Apple HTTP 5xx responses from `/validate` and `/accountLogin` as service errors instead of treating them as an invalid cached session or rejected credentials, so a temporary outage no longer triggers a full reauthentication cycle. The CLI reports these as outages and keeps stored keyring passwords intact. File an issue if the underlying session rejection persists.
 - Preserve HTTP 5xx server failures during SRP authentication instead of converting

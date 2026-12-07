@@ -79,6 +79,7 @@ from pyicloud.services.reminders.models import (
     RemindersList,
     UrgentPresentationAlarms,
     URLAttachment,
+    VehicleTrigger,
 )
 from pyicloud.services.reminders.protobuf import reminders_pb2
 
@@ -754,10 +755,33 @@ class TestRemindersReadsBranches:
             records=[
                 _minimal_reminder_record("Reminder/A", "List/A"),
                 _ck_record(
+                    "Alarm",
+                    "Alarm/A",
+                    {
+                        "Reminder": {
+                            "type": "REFERENCE",
+                            "value": {"recordName": "Reminder/A"},
+                        },
+                        "TriggerID": {"type": "STRING", "value": "TRIG-VEHICLE"},
+                    },
+                ),
+                _ck_record(
                     "AlarmTrigger",
-                    "AlarmTrigger/TRIG-VEH",
+                    "AlarmTrigger/TRIG-VEHICLE",
                     {
                         "Type": {"type": "STRING", "value": "Vehicle"},
+                        "Event": {"type": "INT64", "value": 2},
+                        "Alarm": {
+                            "type": "REFERENCE",
+                            "value": {"recordName": "Alarm/A"},
+                        },
+                    },
+                ),
+                _ck_record(
+                    "AlarmTrigger",
+                    "AlarmTrigger/TRIG-UNKNOWN",
+                    {
+                        "Type": {"type": "STRING", "value": "FutureType"},
                         "Alarm": {
                             "type": "REFERENCE",
                             "value": {"recordName": "Alarm/A"},
@@ -778,7 +802,10 @@ class TestRemindersReadsBranches:
         result = api.list_reminders(list_id="List/A", include_completed=True)
 
         assert [r.id for r in result.reminders] == ["Reminder/A"]
-        assert result.triggers == {}
+        assert set(result.triggers) == {"AlarmTrigger/TRIG-VEHICLE"}
+        vehicle_trigger = result.triggers["AlarmTrigger/TRIG-VEHICLE"]
+        assert isinstance(vehicle_trigger, VehicleTrigger)
+        assert vehicle_trigger.event == 2
         assert result.attachments == {}
 
     def test_alarms_for_no_ids_returns_early(self) -> None:
@@ -850,26 +877,20 @@ class TestRemindersReadsBranches:
                         "AlarmTrigger",
                         "AlarmTrigger/TRIG-1",
                         {
-                            "Type": {"type": "STRING", "value": "Location"},
+                            "Type": {"type": "STRING", "value": "Vehicle"},
                             "Alarm": {
                                 "type": "REFERENCE",
                                 "value": {"recordName": "Alarm/AL-1"},
                             },
-                            "Title": {"type": "STRING", "value": "Office"},
-                            "Address": {"type": "STRING", "value": "Addr"},
-                            "Latitude": {"type": "DOUBLE", "value": 48.0},
-                            "Longitude": {"type": "DOUBLE", "value": 2.0},
-                            "Radius": {"type": "DOUBLE", "value": 100.0},
-                            "Proximity": {"type": "INT64", "value": 1},
-                            "LocationUID": {"type": "STRING", "value": "LOC-1"},
+                            "Event": {"type": "INT64", "value": 0},
                         },
                     ),
                     _minimal_reminder_record("Reminder/A", "List/A"),
                     _ck_record(
                         "AlarmTrigger",
-                        "AlarmTrigger/TRIG-VEH",
+                        "AlarmTrigger/TRIG-UNKNOWN",
                         {
-                            "Type": {"type": "STRING", "value": "Vehicle"},
+                            "Type": {"type": "STRING", "value": "FutureType"},
                             "Alarm": {
                                 "type": "REFERENCE",
                                 "value": {"recordName": "Alarm/AL-1"},
@@ -893,6 +914,7 @@ class TestRemindersReadsBranches:
         assert out[0].alarm.id == "Alarm/AL-1"
         assert out[0].trigger is not None
         assert out[0].trigger.id == "AlarmTrigger/TRIG-1"
+        assert out[0].trigger.model_dump()["event"] == 0
 
 
 # ---------------------------------------------------------------------------
