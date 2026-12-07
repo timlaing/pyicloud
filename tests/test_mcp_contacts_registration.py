@@ -96,8 +96,10 @@ async def test_contact_tools_document_discovery_only_handles() -> None:
     listing = tools["icloud_contacts_list"].description or ""
     details = tools["icloud_contact_details"].description or ""
     assert "handle" in listing
-    assert "10 minutes" in listing
+    assert "at most 10 minutes" in listing
+    assert "1,000-entry handle cache" in listing
     assert "icloud_contacts_list" in details
     assert "no stable contact id" in details
+    assert "expired_or_unknown_handle" in details
     properties = tools["icloud_contact_details"].input_schema.get("properties", {})
     assert "id" not in properties
