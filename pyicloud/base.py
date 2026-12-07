@@ -1789,6 +1789,13 @@ class PyiCloudService:
 
         self._devices.monitor.stop()
 
+    def start_monitoring(self) -> None:
+        """Start the Find My background monitor."""
+        if self._devices is None:
+            return
+
+        self._devices.monitor.start()
+
     def is_monitoring(self) -> bool:
         """Check if the Find My background monitor is currently running."""
 
@@ -1796,13 +1803,6 @@ class PyiCloudService:
             return False
 
         return self._devices.monitor.is_running()
-
-    def start_monitoring(self) -> None:
-        """Start the Find My background monitor."""
-        if self._devices is None:
-            return
-
-        self._devices.monitor.start()
 
     @property
     def hidemyemail(self) -> HideMyEmailService:
