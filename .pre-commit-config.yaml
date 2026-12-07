@@ -106,7 +106,7 @@ repos:
           - bbpb
           - mypy
           - prek
-          - pylint>=4.0.8,<4.1
+          - pylint>=4.0.8,<4.2
           - pylint-strict-informational
           - pytest<9.3
           - pytest-asyncio
@@ -147,7 +147,7 @@ repos:
           - bbpb
           - mypy
           - prek
-          - pylint>=4.0.8,<4.1
+          - pylint>=4.0.8,<4.2
           - pylint-strict-informational
           - pytest<9.3
           - pytest-asyncio
@@ -185,7 +185,7 @@ repos:
           - bbpb
           - mypy
           - prek
-          - pylint>=4.0.8,<4.1
+          - pylint>=4.0.8,<4.2
           - pylint-strict-informational
           - pytest<9.3
           - pytest-asyncio
