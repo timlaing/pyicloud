@@ -38,6 +38,15 @@ Selected contact details accept a zero-based `offset` and a per-field `limit`
 of 1–20 (default 20). A truncated page reports `complete: false` and `next_offset`
 in its contact record; use that offset with the same selected fields to continue.
 
+Contact detail access is intentionally handle-only. `icloud_contact_details`
+accepts only a `handle` returned by a recent `icloud_contacts_list` call: it
+selects the contact snapshot from that search, expires after 10 minutes, and is
+not persisted across process restarts. Contacts expose no stable `id` and there
+is no id-based detail lookup, so re-run the search and use the new handle when
+a contact needs to be referenced again. This differs from Notes, Reminders and
+Photos, whose stable ids label records inside a listing; their detail reads also
+require newly discovered handles.
+
 This Photos slice adds explicitly configured SDK library/album/asset discovery,
 bounded filename search and separately opted-in version-bound downloads. Existing
 favorite, album, relation and upload adapters retain scoped account/route/revision
