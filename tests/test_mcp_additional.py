@@ -327,6 +327,24 @@ async def test_notes_folders_continues_by_offset_and_reports_completion() -> Non
 
 
 @pytest.mark.asyncio
+async def test_notes_folders_handles_empty_and_unnamed_sources() -> None:
+    """An empty source completes and a missing folder name projects as empty."""
+    client = MagicMock()
+    client.notes.folders.return_value = []
+    empty = await adapters(client).notes_folders(2)
+    assert empty.records == []
+    assert empty.complete
+
+    client.notes.folders.return_value = [
+        SimpleNamespace(id="Folder/A", name=None, parent_id=None),
+    ]
+    result = await adapters(client).notes_folders(2)
+    assert result.records[0]["title"] == ""
+    assert result.records[0]["parent_id"] is None
+    assert result.complete
+
+
+@pytest.mark.asyncio
 async def test_photo_albums_support_shared_stream_library_without_all() -> None:
     """Shared-stream libraries expose albums but no "All photos" album."""
     client = MagicMock()
