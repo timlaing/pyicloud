@@ -98,9 +98,6 @@ class FindMyiPhoneServiceManager(BaseService):
         self._monitor: threading.Thread | None = None
         self._initialized = False
         self.stop_event: threading.Event = threading.Event()
-        # A permanent stop that refreshes must not undo (unlike stop_event,
-        # which _refresh_client_with_reauth clears when it restarts the thread).
-        self._monitor_stopped: bool = False
         self._monitor_lock: threading.Lock = threading.Lock()
         # Serializes refreshes: the locating monitor and explicit refreshes
         # can overlap in flight, and an older response must not overwrite
@@ -110,21 +107,7 @@ class FindMyiPhoneServiceManager(BaseService):
         self._refresh_client_with_reauth(locate=locate)
         self._initialized = True
 
-    def _refresh_client_with_reauth(self, locate: bool) -> None:
-        """
-        Refreshes the FindMyiPhoneService endpoint with re-authentication.
-        This ensures that the location data is up-to-date.
-        """
-        # Refresh the client (own devices first)
-        self.stop_event.set()
-        self._with_reauth(lambda: self._refresh_client(locate=locate))
-
-        # Initialize devices (including family devices if enabled)
-        self._initialize_devices(locate=locate)
-        if self._refresh_interval is not None:
-            self._start_monitor_thread()
-
-    def _with_reauth(self, request: Callable[[], _T]) -> _T:
+    def with_reauth(self, request: Callable[[], _T]) -> _T:
         """Run a Find My request with bounded recovery from session rejection.
 
         On ``PyiCloudAuthRequiredException`` the saved session is reused (or a
@@ -241,67 +224,63 @@ class FindMyiPhoneServiceManager(BaseService):
 
         _LOGGER.info("Number of devices found: %d", len(self._devices))
 
-    def _start_monitor_thread(self) -> None:
-        """Starts the monitor thread for the FindMyiPhoneServiceManager."""
+    def _refresh_client_with_reauth(self, locate: bool) -> None:
+        """
+        Refreshes the FindMyiPhoneService endpoint with re-authentication.
+        This ensures that the location data is up-to-date.
+        """
+        # Stop and join any running monitor before refreshing (own devices
+        # first). A data call is an explicit use of the manager, so it restarts
+        # the monitor at the end when one is configured.
+        self.stop_monitor()
+
+        self.with_reauth(lambda: self._refresh_client(locate=locate))
+        # Initialize devices (including family devices if enabled)
+        self._initialize_devices(locate=locate)
+
+        if self._refresh_interval is not None:
+            self._start_monitor()
+
+    def _start_monitor(self) -> None:
+        """Start the monitor thread when one is configured and not running."""
         interval = self._refresh_interval
         if interval is None:
             return
         with self._monitor_lock:
-            if self._monitor_stopped:
+            if self._monitor is not None:
                 return
-            monitor = self._monitor
-        # The caller has already set stop_event; wait for any monitor still
-        # finishing an in-flight refresh so the is_alive check below does not
-        # skip starting its replacement. Joins happen outside the lock so a
-        # callback cannot deadlock when it stops the monitor itself.
-        if (
-            monitor is not None
-            and monitor is not threading.current_thread()
-            and monitor.is_alive()
-        ):
-            monitor.join()
-        with self._monitor_lock:
-            if self._monitor_stopped:
-                return
-            if not self.is_alive:
-                self._monitor = threading.Thread(
-                    target=_monitor_thread,
-                    kwargs={
-                        "func": self._refresh_client,
-                        "interval": interval,
-                        "stop_event": self.stop_event,
-                        "locate": self._locate,
-                    },
-                    daemon=True,
-                )
-                self.stop_event.clear()
-                self._monitor.start()
+            self._monitor = threading.Thread(
+                target=_monitor_thread,
+                kwargs={
+                    "func": self._refresh_client,
+                    "interval": interval,
+                    "stop_event": self.stop_event,
+                    "locate": self._locate,
+                },
+                daemon=True,
+            )
+            self.stop_event.clear()
+            self._monitor.start()
 
     def stop_monitor(self) -> None:
-        """Permanently stop the background monitor.
+        """Stop and join the background monitor.
 
-        Unlike clearing ``stop_event``, a refresh does not bring the thread
-        back: it stays stopped until :meth:`start_monitor` is called. Safe to
-        call repeatedly and from a thread other than the monitor itself.
+        The monitor stays stopped until a later data call starts it again
+        through :meth:`_start_monitor`; device actions do not restart it. Safe
+        to call repeatedly and from a thread other than the monitor itself.
         """
-        with self._monitor_lock:
-            already_stopped = self._monitor_stopped
-            self._monitor_stopped = True
-            self.stop_event.set()
-            monitor = self._monitor
-        if (
-            not already_stopped
-            and monitor is not None
-            and monitor is not threading.current_thread()
-            and monitor.is_alive()
-        ):
-            monitor.join()
 
-    def start_monitor(self) -> None:
-        """Restart the background monitor stopped by :meth:`stop_monitor`."""
+        if self._monitor is None:
+            return
+
+        if self._monitor is threading.current_thread():
+            return
+
         with self._monitor_lock:
-            self._monitor_stopped = False
-        self._start_monitor_thread()
+            self.stop_event.set()
+            if self._monitor and self._monitor.is_alive():
+                self._monitor.join()
+            self._monitor = None
 
     def _refresh_client(self, locate: bool) -> None:
         """
@@ -410,12 +389,13 @@ class FindMyiPhoneServiceManager(BaseService):
 
         A manager built with ``refresh_interval=None`` serves the data from
         its construction refresh, so reads must not trigger a fresh refresh
-        (and a locate) each time. A manager with a monitor is live while that
-        thread runs, so a stopped monitor still refreshes on the next read.
+        (and a locate) each time. With a monitor configured the manager is
+        live only while that thread runs, so a stopped or missing monitor
+        refreshes on the next read.
         """
-        if self._monitor is None:
+        if self._refresh_interval is None:
             return self._initialized
-        return self._monitor.is_alive()
+        return self._monitor is not None and self._monitor.is_alive()
 
     @property
     def devices(self) -> "MappingProxyType[str, AppleDevice]":
@@ -460,7 +440,7 @@ class AppleDevice:
 
     def _post(self, url: str, data: dict[str, Any]) -> None:
         """Post a device action, re-authenticating if Find My rejects it."""
-        self._manager._with_reauth(  # pylint: disable=protected-access
+        self._manager.with_reauth(
             lambda: self.session.post(url, params=self._params, json=data)
         )
 

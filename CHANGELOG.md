@@ -19,7 +19,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   Notes protected with a custom Notes password, without removing the lock.
   The CLI supports this through `notes replace-text --unlock`.
 - Expose existing Reminders vehicle alarms and their event codes through the read APIs and CLI.
-- Add `PyiCloudService.stop_monitors()` and `FindMyiPhoneServiceManager.stop_monitor()` to permanently stop the Find My background monitor without building the manager. Refreshes no longer restart a stopped monitor; `start_monitors()` / `start_monitor()` restart it explicitly (#580).
+- Add `PyiCloudService.stop_monitoring()` and
+  `FindMyiPhoneServiceManager.stop_monitor()` to stop the Find My background
+  monitor without building the manager. The next refresh or device read
+  restarts it when `refresh_interval` is configured (#580).
 
 ### Changed
 

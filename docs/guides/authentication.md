@@ -79,15 +79,16 @@ session alive and then stop the background monitor when the client is
 unloaded:
 
 ```python
-api.stop_monitors()
+api.stop_monitoring()
 ```
 
-The stop is permanent: refreshes, including ones already in flight, do not
-start the thread again. It never builds the Find My manager or makes a
-request, so it is safe during cleanup of a session Apple has rejected. It is
-also safe to call more than once and from a thread other than the monitor.
-Call `api.start_monitors()` to restart it, or
-`api.devices.start_monitor()` if you already hold the manager.
+The monitor is stopped and joined. It never builds the Find My manager or
+makes a request, so it is safe during cleanup of a session Apple has rejected.
+It is also safe to call more than once and from a thread other than the
+monitor. Any later data call on the manager (`api.devices.refresh()`,
+iterating `api.devices` or reading one device) restarts the monitor when
+`refresh_interval` is configured; device actions such as `play_sound()` do
+not.
 
 When run through the `icloud` CLI, locating refreshes are always enabled.
 Only `devices list --refresh-interval` starts the monitor, turning the
