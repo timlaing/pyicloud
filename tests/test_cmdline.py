@@ -5116,7 +5116,7 @@ def test_notes_replace_locked_text(case: str) -> None:
             "empty": "requires non-empty single-line text",
             "missing-revision": "--if-match",
         }[case]
-        assert message in result.output or message in str(result.exception)
+        assert message in _plain_output(result) or message in str(result.exception)
         prompt.assert_not_called()
         write.assert_not_called()
 
