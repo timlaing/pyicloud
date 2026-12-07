@@ -1778,6 +1778,21 @@ class PyiCloudService:
                 ) from error
         return self._devices
 
+    def stop_monitors(self) -> None:
+        """Permanently stop the Find My background monitor, if it exists.
+
+        This never builds the manager or makes a request, so it is safe during
+        cleanup of a rejected session. Repeated calls are harmless. Use
+        ``devices.start_monitor()`` to restart the monitor.
+        """
+        if self._devices is not None:
+            self._devices.stop_monitor()
+
+    def start_monitors(self) -> None:
+        """Restart the Find My background monitor, if the manager exists."""
+        if self._devices is not None:
+            self._devices.start_monitor()
+
     @property
     def hidemyemail(self) -> HideMyEmailService:
         """Gets the 'HME' service."""

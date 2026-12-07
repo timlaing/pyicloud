@@ -98,6 +98,10 @@ class FindMyiPhoneServiceManager(BaseService):
         self._monitor: threading.Thread | None = None
         self._initialized = False
         self.stop_event: threading.Event = threading.Event()
+        # A permanent stop that refreshes must not undo (unlike stop_event,
+        # which _refresh_client_with_reauth clears when it restarts the thread).
+        self._monitor_stopped: bool = False
+        self._monitor_lock: threading.Lock = threading.Lock()
         # Serializes refreshes: the locating monitor and explicit refreshes
         # can overlap in flight, and an older response must not overwrite
         # newer server context or device state.
@@ -242,24 +246,62 @@ class FindMyiPhoneServiceManager(BaseService):
         interval = self._refresh_interval
         if interval is None:
             return
+        with self._monitor_lock:
+            if self._monitor_stopped:
+                return
+            monitor = self._monitor
         # The caller has already set stop_event; wait for any monitor still
         # finishing an in-flight refresh so the is_alive check below does not
-        # skip starting its replacement.
-        if self._monitor is not None and self._monitor.is_alive():
-            self._monitor.join()
-        if not self.is_alive:
-            self._monitor = threading.Thread(
-                target=_monitor_thread,
-                kwargs={
-                    "func": self._refresh_client,
-                    "interval": interval,
-                    "stop_event": self.stop_event,
-                    "locate": self._locate,
-                },
-                daemon=True,
-            )
-            self.stop_event.clear()
-            self._monitor.start()
+        # skip starting its replacement. Joins happen outside the lock so a
+        # callback cannot deadlock when it stops the monitor itself.
+        if (
+            monitor is not None
+            and monitor is not threading.current_thread()
+            and monitor.is_alive()
+        ):
+            monitor.join()
+        with self._monitor_lock:
+            if self._monitor_stopped:
+                return
+            if not self.is_alive:
+                self._monitor = threading.Thread(
+                    target=_monitor_thread,
+                    kwargs={
+                        "func": self._refresh_client,
+                        "interval": interval,
+                        "stop_event": self.stop_event,
+                        "locate": self._locate,
+                    },
+                    daemon=True,
+                )
+                self.stop_event.clear()
+                self._monitor.start()
+
+    def stop_monitor(self) -> None:
+        """Permanently stop the background monitor.
+
+        Unlike clearing ``stop_event``, a refresh does not bring the thread
+        back: it stays stopped until :meth:`start_monitor` is called. Safe to
+        call repeatedly and from a thread other than the monitor itself.
+        """
+        with self._monitor_lock:
+            already_stopped = self._monitor_stopped
+            self._monitor_stopped = True
+            self.stop_event.set()
+            monitor = self._monitor
+        if (
+            not already_stopped
+            and monitor is not None
+            and monitor is not threading.current_thread()
+            and monitor.is_alive()
+        ):
+            monitor.join()
+
+    def start_monitor(self) -> None:
+        """Restart the background monitor stopped by :meth:`stop_monitor`."""
+        with self._monitor_lock:
+            self._monitor_stopped = False
+        self._start_monitor_thread()
 
     def _refresh_client(self, locate: bool) -> None:
         """

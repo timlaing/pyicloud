@@ -1622,3 +1622,125 @@ def test_monitor_thread_multiple_intervals() -> None:
         # Should call func twice
         assert mock_func.call_count == 2
         mock_func.assert_has_calls([call(True), call(True)])
+
+
+def test_stop_monitors_without_manager_does_not_build_one(
+    pyicloud_service_working: PyiCloudService,
+) -> None:
+    """Cleanup must not build the manager, or make requests, just to stop it."""
+    service = pyicloud_service_working
+    assert service._devices is None
+
+    with patch("pyicloud.base.FindMyiPhoneServiceManager") as manager_cls:
+        service.stop_monitors()
+        service.start_monitors()
+
+    manager_cls.assert_not_called()
+    assert service._devices is None
+
+
+def test_stop_monitors_stops_an_existing_manager(
+    pyicloud_service_working: PyiCloudService,
+) -> None:
+    """The service stops and restarts the manager it already holds."""
+    service = pyicloud_service_working
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = service.devices
+    old_monitor = MagicMock()
+    # stop: alive -> join; restart: two checks (join candidate and is_alive).
+    old_monitor.is_alive.side_effect = [True, False, False]
+    manager._monitor = old_monitor
+
+    service.stop_monitors()
+
+    assert manager._monitor_stopped is True
+    assert manager.stop_event.is_set()
+    old_monitor.join.assert_called_once_with()
+
+    with patch("threading.Thread") as mock_thread:
+        service.start_monitors()
+
+    assert manager._monitor_stopped is False
+    assert not manager.stop_event.is_set()
+    mock_thread.return_value.start.assert_called_once_with()
+    assert old_monitor.join.call_count == 1
+
+
+def test_stop_monitor_is_permanent_and_idempotent() -> None:
+    """A refresh does not resurrect the monitor that was stopped."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    old_monitor = MagicMock()
+    old_monitor.is_alive.return_value = True
+    manager._monitor = old_monitor
+
+    manager.stop_monitor()
+    manager.stop_monitor()
+
+    old_monitor.join.assert_called_once_with()
+    with (
+        patch.object(manager, "_refresh_client"),
+        patch.object(manager, "_initialize_devices"),
+        patch("threading.Thread") as mock_thread,
+    ):
+        manager.refresh()
+
+    assert manager.stop_event.is_set()
+    mock_thread.assert_not_called()
+
+
+def test_stop_monitor_without_a_thread_only_sets_the_flag() -> None:
+    """Stopping a manager that never had a monitor still prevents starts."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+
+    manager.stop_monitor()
+
+    assert manager._monitor is None
+    assert manager.stop_event.is_set()
+    with patch("threading.Thread") as mock_thread:
+        manager._start_monitor_thread()
+    mock_thread.assert_not_called()
+
+
+def test_stop_monitor_does_not_join_the_calling_monitor_thread() -> None:
+    """Stopping from the monitor thread itself must not deadlock."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    manager._monitor = threading.current_thread()
+
+    manager.stop_monitor()
+
+    assert manager.stop_event.is_set()
+    assert manager._monitor_stopped is True
+
+
+def test_start_monitor_restarts_after_stop() -> None:
+    """An explicit restart clears the permanent flag and launches a thread."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    old_monitor = MagicMock()
+    old_monitor.is_alive.return_value = False
+    manager._monitor = old_monitor
+    manager.stop_monitor()
+
+    with patch("threading.Thread") as mock_thread:
+        manager.start_monitor()
+
+    assert manager._monitor_stopped is False
+    assert not manager.stop_event.is_set()
+    assert manager._monitor is mock_thread.return_value
+    mock_thread.return_value.start.assert_called_once_with()
+
+
+def test_start_monitor_without_interval_does_not_create_a_thread() -> None:
+    """A manager configured without a monitor cannot be restarted into one."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=None)
+
+    manager.stop_monitor()
+    with patch("threading.Thread") as mock_thread:
+        manager.start_monitor()
+
+    assert manager._monitor is None
+    mock_thread.assert_not_called()
