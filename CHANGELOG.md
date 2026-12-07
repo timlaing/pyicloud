@@ -24,6 +24,7 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   stop/restart the Find My background monitor without building the manager.
   An explicit stop is preserved across data calls and device actions until
   the monitor is started again (#580).
+- Expose user-owned structural metadata in MCP reads: reminder parent/flags/dates/recurrence, note folder ids with a folder-discovery tool, and calendar all-day/recurring flags.
 
 ### Changed
 

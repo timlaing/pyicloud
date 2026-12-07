@@ -363,12 +363,36 @@ class AdditionalReads:
                         "title": title,
                         "modified": timestamp(item.modified_at),
                         "locked": item.is_locked,
+                        "folder_id": text(getattr(item, "folder_id", None))
+                        if getattr(item, "folder_id", None)
+                        else None,
                     })
                     if len(records) >= limit:
                         break
             return bounded_result(records, limit, complete=False)
 
         return await self._run("notes", query, limit, read)
+
+    async def notes_folders(self, limit: int) -> ReadResult:
+        """Discover note folder identities and parent links, not note bodies."""
+
+        def read(client: Any) -> ReadResult:
+            records = []
+            with window(client.notes.folders(), limit) as folders:
+                for folder in folders:
+                    records.append({
+                        "handle": self._store("note-folder", folder),
+                        "id": text(folder.id),
+                        "title": text(folder.name or ""),
+                        "parent_id": text(folder.parent_id)
+                        if folder.parent_id
+                        else None,
+                    })
+                    if len(records) >= limit:
+                        break
+            return bounded_result(records, limit, complete=False)
+
+        return await self._run("notes", "", limit, read)
 
     async def photo_libraries(self, limit: int) -> ReadResult:
         """Discover library handles without exposing zone-owner identifiers."""
@@ -546,6 +570,9 @@ class AdditionalReads:
                 "title": name,
                 "modified": timestamp(item.modified_at),
                 "locked": item.is_locked,
+                "folder_id": text(getattr(item, "folder_id", None))
+                if getattr(item, "folder_id", None)
+                else None,
             }
             kind, resource = "note", item.id
         elif service == "photos":

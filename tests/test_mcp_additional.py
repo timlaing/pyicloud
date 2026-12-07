@@ -264,10 +264,39 @@ async def test_notes_scan_recent_titles_only_and_close_generator() -> None:
     assert [
         {key: value for key, value in row.items() if key != "handle"}
         for row in result.records
-    ] == [{"id": "N", "title": "Find", "modified": None, "locked": True}]
+    ] == [
+        {
+            "id": "N",
+            "title": "Find",
+            "modified": None,
+            "locked": True,
+            "folder_id": None,
+        }
+    ]
     assert result.records[0]["handle"]
     assert not result.complete
     assert closed == [True]
+    client.notes.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_notes_folders_exposes_stable_ids_and_parent_links() -> None:
+    """Folder discovery returns structure only, never note bodies."""
+    client = MagicMock()
+    client.notes.folders.return_value = [
+        SimpleNamespace(id="Folder/A", name="Projects", parent_id=None),
+        SimpleNamespace(id="Folder/B", name="Nested", parent_id="Folder/A"),
+    ]
+    result = await adapters(client).notes_folders(2)
+    assert [
+        {key: value for key, value in row.items() if key != "handle"}
+        for row in result.records
+    ] == [
+        {"id": "Folder/A", "title": "Projects", "parent_id": None},
+        {"id": "Folder/B", "title": "Nested", "parent_id": "Folder/A"},
+    ]
+    assert all(row["handle"] for row in result.records)
+    assert not result.complete
     client.notes.get.assert_not_called()
 
 

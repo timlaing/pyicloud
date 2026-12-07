@@ -30,7 +30,7 @@ from pyicloud.services.reminders.exceptions import (
     RemindersAuthError,
     RemindersZoneNotFoundError,
 )
-from pyicloud.services.reminders.models import RemindersList
+from pyicloud.services.reminders.models import RecurrenceFrequency, RemindersList
 
 from .context import SessionOwner, ToolFailure
 
@@ -73,6 +73,31 @@ def calendar_time(value: Any) -> str | None:
         return datetime(year, month, day, hour, minute).isoformat()
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def calendar_flag(row: dict[str, Any], key: str) -> bool:
+    """Expose only genuine upstream booleans, never stringified nested fields."""
+    value = row.get(key, False)
+    if not isinstance(value, bool):
+        raise ToolFailure("upstream_failure")
+    return value
+
+
+def reminder_recurrence(item: Any, snapshot: Any) -> dict[str, Any] | None:
+    """Project one attached recurrence rule's frequency and interval only."""
+    rules = getattr(snapshot, "recurrence_rules", None) or {}
+    for rule_id in item.recurrence_rule_ids or ():
+        rule = rules.get(rule_id)
+        if rule is None:
+            continue
+        try:
+            return {
+                "frequency": RecurrenceFrequency(int(rule.frequency)).name.lower(),
+                "interval": int(rule.interval),
+            }
+        except (TypeError, ValueError, OverflowError):
+            raise ToolFailure("upstream_failure") from None
+    return None
 
 
 class ReadTools:
@@ -185,6 +210,9 @@ class ReadTools:
                         "title": calendar_text(row.get("title", ""))[:4096],
                         "start": calendar_time(row.get("startDate")),
                         "end": calendar_time(row.get("endDate")),
+                        "all_day": calendar_flag(row, "allDay"),
+                        "recurring": calendar_flag(row, "recurrenceMaster")
+                        or calendar_flag(row, "recurrenceException"),
                     }
                     for row in rows
                     if row.get("pGuid") == calendar_id
@@ -251,6 +279,17 @@ class ReadTools:
                         "due_date": item.due_date.isoformat()
                         if item.due_date
                         else None,
+                        "parent_id": item.parent_reminder_id,
+                        "flagged": item.flagged,
+                        "priority": item.priority,
+                        "start_date": item.start_date.isoformat()
+                        if item.start_date
+                        else None,
+                        "all_day": item.all_day,
+                        "completed_date": item.completed_date.isoformat()
+                        if item.completed_date
+                        else None,
+                        "recurrence": reminder_recurrence(item, snapshot),
                     }
                     for item in snapshot.reminders
                     if not item.deleted
