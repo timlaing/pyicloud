@@ -38,9 +38,9 @@ def register(
         )
 
     @server.tool(name="icloud_notes_folders", annotations=annotations)
-    async def notes_folders(limit: int = 50) -> CallToolResult:
+    async def notes_folders(limit: int = 50, offset: int = 0) -> CallToolResult:
         """Discover note folder ids and parent links, not note bodies."""
-        return tool_result(await additional.notes_folders(limit))
+        return tool_result(await additional.notes_folders(limit, offset))
 
     if "notes" in context.config.content_services:
 

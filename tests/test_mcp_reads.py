@@ -257,8 +257,8 @@ async def test_reminder_structural_metadata_and_recurrence_are_exposed() -> None
             )
         ],
         recurrence_rules={
-            "RR": RecurrenceRule(
-                id="RR",
+            "RecurrenceRule/RR": RecurrenceRule(
+                id="RecurrenceRule/RR",
                 reminder_id="R",
                 frequency=RecurrenceFrequency.WEEKLY,
                 interval=2,

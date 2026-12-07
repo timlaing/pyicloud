@@ -87,7 +87,13 @@ def reminder_recurrence(item: Any, snapshot: Any) -> dict[str, Any] | None:
     """Project one attached recurrence rule's frequency and interval only."""
     rules = getattr(snapshot, "recurrence_rules", None) or {}
     for rule_id in item.recurrence_rule_ids or ():
-        rule = rules.get(rule_id)
+        # Reminder references are bare ids; compound rules are keyed by record name.
+        name = (
+            rule_id
+            if rule_id.startswith("RecurrenceRule/")
+            else f"RecurrenceRule/{rule_id}"
+        )
+        rule = rules.get(name)
         if rule is None:
             continue
         try:

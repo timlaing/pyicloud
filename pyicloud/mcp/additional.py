@@ -373,13 +373,26 @@ class AdditionalReads:
 
         return await self._run("notes", query, limit, read)
 
-    async def notes_folders(self, limit: int) -> ReadResult:
+    async def notes_folders(self, limit: int, offset: int = 0) -> ReadResult:
         """Discover note folder identities and parent links, not note bodies."""
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or not 0 <= offset <= 2**31 - 1
+        ):
+            return ReadResult(error="invalid_argument")
 
         def read(client: Any) -> ReadResult:
-            records = []
-            with window(client.notes.folders(), limit) as folders:
-                for folder in folders:
+            records: list[dict[str, Any]] = []
+            truncated = False
+            # One extra folder proves whether the source continues past this page.
+            with window(client.notes.folders(), offset + limit + 1) as folders:
+                for index, folder in enumerate(folders):
+                    if index < offset:
+                        continue
+                    if len(records) >= limit:
+                        truncated = True
+                        break
                     records.append({
                         "handle": self._store("note-folder", folder),
                         "id": text(folder.id),
@@ -388,9 +401,7 @@ class AdditionalReads:
                         if folder.parent_id
                         else None,
                     })
-                    if len(records) >= limit:
-                        break
-            return bounded_result(records, limit, complete=False)
+            return bounded_result(records, limit, complete=not truncated)
 
         return await self._run("notes", "", limit, read)
 

@@ -296,8 +296,34 @@ async def test_notes_folders_exposes_stable_ids_and_parent_links() -> None:
         {"id": "Folder/B", "title": "Nested", "parent_id": "Folder/A"},
     ]
     assert all(row["handle"] for row in result.records)
-    assert not result.complete
+    assert result.complete
     client.notes.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_notes_folders_continues_by_offset_and_reports_completion() -> None:
+    """A truncated folder page is traversable; an exhausted source completes."""
+    client = MagicMock()
+    client.notes.folders.return_value = [
+        SimpleNamespace(id=f"Folder/{index}", name=str(index), parent_id=None)
+        for index in range(3)
+    ]
+    tools = adapters(client)
+
+    first = await tools.notes_folders(2)
+    assert [row["id"] for row in first.records] == ["Folder/0", "Folder/1"]
+    assert not first.complete
+
+    second = await tools.notes_folders(2, offset=2)
+    assert [row["id"] for row in second.records] == ["Folder/2"]
+    assert second.complete
+
+    beyond = await tools.notes_folders(2, offset=4)
+    assert beyond.records == []
+    assert beyond.complete
+
+    assert (await tools.notes_folders(2, offset=-1)).error == "invalid_argument"
+    assert (await tools.notes_folders(2, offset=True)).error == "invalid_argument"
 
 
 @pytest.mark.asyncio
