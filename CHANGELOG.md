@@ -56,6 +56,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   and retry a final time. Previously these actions raised
   `PyiCloudAuthRequiredException` while location polling kept recovering.
   Other errors are not retried, and `erase_device` is never resent.
+- Preserve manual list order when creating a top-level reminder (#571).
+
 - Harden trusted-device bridge websocket frame decoding: validate wire field types before conversion, reject length-delimited push message IDs, and route malformed frames to phase-specific prompt or verification failures (#556).
 - Stop 2FA bridge retries from silently falling back to the legacy verifier: a bridge challenge is single-use, so a rejected code, a consumed challenge, or an ambiguous transport failure retires it and raises `PyiCloudTrustedDeviceChallengeRequiredException`, telling callers to request a fresh code. Cancellation and unexpected verification failures retire the challenge too, then propagate their original exception (`KeyboardInterrupt` on cancellation, `ValueError` for a malformed push frame).
 - Recover reminder titles and notes for display when formatting attributes cannot be decoded, while protecting unreadable documents from updates.

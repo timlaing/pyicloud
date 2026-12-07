@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import logging
 import time
 from typing import Any, cast
@@ -45,7 +46,7 @@ from ._support import (
     _refresh_record_change_tag,
     _response_record_change_tag,
 )
-from .exceptions import CRDTDecodeError, CRDTStructureError
+from .exceptions import CRDTDecodeError, CRDTStructureError, RemindersApiError
 from .models import (
     Alarm,
     EarlyReminder,
@@ -450,6 +451,75 @@ class RemindersWriteAPI:
         _refresh_record_change_tag(modify_response, reminder, reminder_record_name)
         _refresh_record_change_tag(modify_response, child, child_record_name)
 
+    def _manual_list_order_update(
+        self, list_id: str, reminder_uuid: str
+    ) -> CKModifyOperation | None:
+        """Append a top-level reminder to a manual list using its current revision."""
+        raw = self._get_raw()
+        response = raw.lookup(record_names=[list_id], zone_id=self._zone_id)
+        _assert_read_success(response.records, "Look up list before creating reminder")
+        for record in response.records:
+            if (
+                isinstance(record, CKRecord)
+                and record.recordName == list_id
+                and record.recordType == "List"
+            ):
+                if record.fields.get_value("SortingStyle") != "manual":
+                    return None
+                return self._build_list_order_update(record, reminder_uuid)
+        return None
+
+    def _build_list_order_update(
+        self, record: CKRecord, reminder_uuid: str
+    ) -> CKModifyOperation:
+        """Keep the existing order representation and advance its sync token."""
+        if not record.recordChangeTag:
+            raise RemindersApiError(
+                f"Manual reminder list {record.recordName} has no change tag"
+            )
+        reminder_ids = self._mapper.reminder_ids_for_list_record(record)
+        reminder_ids.append(reminder_uuid)
+        payload = json.dumps(reminder_ids, separators=(",", ":"))
+        current_fields = record.fields
+        field_name = "ReminderIDs"
+        token_field_name = "reminderIDs"
+        order_field: dict[str, Any] = {"type": "STRING", "value": payload}
+        if (
+            current_fields.get_value(field_name) is None
+            and current_fields.get_value("ReminderIDsAsset") is not None
+        ):
+            field_name = "ReminderIDsAsset"
+            token_field_name = "reminderIDsAsset"
+            token = self._get_raw().upload_asset(
+                record_type="List",
+                field_name=field_name,
+                record_name=record.recordName,
+                data=payload.encode("utf-8"),
+                zone_id=self._zone_id,
+            )
+            order_field = {
+                "type": "ASSETID",
+                "value": token.model_dump(mode="json", exclude_none=True),
+            }
+        return CKModifyOperation(
+            operationType="update",
+            record=self._write_record(
+                record_name=record.recordName,
+                record_type="List",
+                record_change_tag=record.recordChangeTag,
+                fields={
+                    field_name: order_field,
+                    "ResolutionTokenMap": {
+                        "type": "STRING",
+                        "value": _merge_resolution_token_map(
+                            current_fields.get_value("ResolutionTokenMap"),
+                            [token_field_name],
+                        ),
+                    },
+                },
+            ),
+        )
+
     def create(
         self,
         list_id: str,
@@ -543,9 +613,16 @@ class RemindersWriteAPI:
             ),
         )
 
+        operations = [op]
+        if not parent_reminder_id:
+            order_update = self._manual_list_order_update(list_id, reminder_uuid)
+            if order_update is not None:
+                operations.append(order_update)
+
         modify_response = self._get_raw().modify(
-            operations=[op],
+            operations=operations,
             zone_id=self._zone_id,
+            atomic=len(operations) > 1,
         )
         _assert_modify_success(modify_response, "Create reminder")
 
