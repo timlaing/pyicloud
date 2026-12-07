@@ -8,7 +8,7 @@ import pytest
 
 from pyicloud import AppleDevice, PyiCloudService
 from pyicloud.base import PyiCloudService as CoreService
-from pyicloud.services.findmyiphone import AppleDevice as Device
+from pyicloud.services.find_my import AppleDevice as Device
 from pyicloud.services.reminders.models import Reminder, RemindersList
 from scripts.check.compatibility import check_manifest, compatible_signature
 from tests.fixture_loader import load_fixture

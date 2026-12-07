@@ -18,10 +18,10 @@ from pyicloud.exceptions import (
     PyiCloudNoDevicesException,
     PyiCloudServiceUnavailable,
 )
-from pyicloud.services.findmyiphone import (
-    AppleDevice,
-    FindMyiPhoneServiceManager,
-    _monitor_thread,
+from pyicloud.services.find_my import AppleDevice, FindMyiPhoneServiceManager
+from pyicloud.services.find_my.monitoring import (
+    MonitoringThread,
+    MonitoringThreadManager,
 )
 from tests.const.const_findmyiphone import FMI_FAMILY_WORKING
 
@@ -114,7 +114,7 @@ def test_apple_device_properties(pyicloud_service_working: PyiCloudService) -> N
     assert "latitude" in location
     assert "longitude" in location
     with patch(
-        "pyicloud.services.findmyiphone.AppleDevice.location_available",
+        "pyicloud.services.find_my.find_my.AppleDevice.location_available",
         new_callable=PropertyMock,
     ) as mock_location_available:
         mock_location_available.return_value = False
@@ -137,11 +137,11 @@ def test_apple_device_properties(pyicloud_service_working: PyiCloudService) -> N
     assert "id" in device.data
     with (
         patch(
-            "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager."
+            "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager."
             "_refresh_client_with_reauth"
         ) as mock_refresh,
         patch(
-            "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager.is_alive",
+            "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager.is_alive",
             new_callable=PropertyMock,
         ) as mock_is_alive,
     ):
@@ -159,11 +159,11 @@ def test_apple_device_properties(pyicloud_service_working: PyiCloudService) -> N
     device_id = device.data["id"]
     with (
         patch(
-            "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager."
+            "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager."
             "_refresh_client_with_reauth"
         ) as mock_refresh,
         patch(
-            "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager.is_alive",
+            "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager.is_alive",
             new_callable=PropertyMock,
         ) as mock_is_alive,
     ):
@@ -181,11 +181,11 @@ def test_apple_device_properties(pyicloud_service_working: PyiCloudService) -> N
         _ = device.non_existent_attribute
     with (
         patch(
-            "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager."
+            "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager."
             "_refresh_client_with_reauth"
         ) as mock_refresh,
         patch(
-            "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager.is_alive",
+            "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager.is_alive",
             new_callable=PropertyMock,
         ) as mock_is_alive,
     ):
@@ -297,11 +297,11 @@ def test_findmyiphone_service_manager(
     # Test __getitem__
     with (
         patch(
-            "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager."
+            "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager."
             "_refresh_client_with_reauth"
         ) as mock_refresh,
         patch(
-            "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager.is_alive",
+            "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager.is_alive",
             new_callable=PropertyMock,
         ) as mock_is_alive,
     ):
@@ -327,11 +327,11 @@ def test_findmyiphone_service_manager(
     # Test __iter__
     with (
         patch(
-            "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager."
+            "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager."
             "_refresh_client_with_reauth"
         ) as mock_refresh,
         patch(
-            "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager.is_alive",
+            "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager.is_alive",
             new_callable=PropertyMock,
         ) as mock_is_alive,
     ):
@@ -354,7 +354,7 @@ def test_findmyiphone_service_manager(
 def test_refresh_no_content(pyicloud_service_working: PyiCloudService) -> None:
     """Tests refresh_client handles no content response."""
     with patch(
-        "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager."
+        "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager."
         "_refresh_client_with_reauth",
         return_value=None,
     ):
@@ -386,7 +386,7 @@ def test_refresh_no_content(pyicloud_service_working: PyiCloudService) -> None:
 def test_refresh_with_server_ctx(pyicloud_service_working: PyiCloudService) -> None:
     """Tests refresh_client handles serverContext in response."""
     with patch(
-        "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager."
+        "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager."
         "_refresh_client_with_reauth",
         return_value=None,
     ):
@@ -774,7 +774,7 @@ def test_reauth_clears_server_context_under_refresh_lock(
         ),
         patch.object(manager.session.service, "authenticate", side_effect=authenticate),
         patch.object(manager, "_initialize_devices"),
-        patch.object(manager, "_start_monitor"),
+        patch.object(manager.monitor, "start"),
     ):
         manager._refresh_client_with_reauth(locate=False)
 
@@ -867,7 +867,7 @@ def test_refresh_client_with_reauth_find_my_rejects_valid_token(
         patch.object(service, "_authenticate") as mock_login,
         patch.object(service, "_update_state"),
         patch.object(manager, "_initialize_devices") as mock_initialize,
-        patch.object(manager, "_start_monitor") as mock_monitor,
+        patch.object(manager.monitor, "start") as mock_monitor,
     ):
         events.attach_mock(mock_refresh, "refresh")
         events.attach_mock(mock_validate, "validate")
@@ -916,7 +916,7 @@ def test_refresh_client_with_reauth_saved_session(
         patch.object(service, "_authenticate") as mock_login,
         patch.object(service, "_update_state"),
         patch.object(manager, "_initialize_devices") as mock_initialize,
-        patch.object(manager, "_start_monitor") as mock_monitor,
+        patch.object(manager.monitor, "start") as mock_monitor,
     ):
         manager._refresh_client_with_reauth(locate=True)
 
@@ -957,7 +957,7 @@ def test_refresh_client_with_reauth_authentication_failed(
             side_effect=[None, error] if forced_login else error,
         ) as mock_authenticate,
         patch.object(manager, "_initialize_devices") as mock_initialize,
-        patch.object(manager, "_start_monitor") as mock_monitor,
+        patch.object(manager.monitor, "start") as mock_monitor,
         pytest.raises(type(error)) as exc_info,
     ):
         manager._refresh_client_with_reauth(locate=False)
@@ -1001,7 +1001,7 @@ def test_refresh_client_with_reauth_does_not_force_login_for_other_failures(
             "_initialize_devices",
             side_effect=error if failed_step == "initialize" else None,
         ) as mock_initialize,
-        patch.object(manager, "_start_monitor") as mock_monitor,
+        patch.object(manager.monitor, "start") as mock_monitor,
         pytest.raises(type(error)) as exc_info,
     ):
         manager._refresh_client_with_reauth(locate=False)
@@ -1037,7 +1037,7 @@ def test_refresh_client_with_reauth_with_loading_to_done(
     loading.
     """
     with patch(
-        "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager."
+        "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager."
         "_refresh_client_with_reauth",
         return_value=None,
     ):
@@ -1114,7 +1114,7 @@ def test_refresh_client_with_reauth_with_loading_no_complete(
     Total refresh calls: 1 initial + 2 loop iterations = 3.
     """
     with patch(
-        "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager."
+        "pyicloud.services.find_my.find_my.FindMyiPhoneServiceManager."
         "_refresh_client_with_reauth",
         return_value=None,
     ):
@@ -1326,7 +1326,8 @@ def test_a_probe_manager_refreshes_without_locating_or_monitoring() -> None:
     ) as refresh:
         manager = _make_manager(locate=False, refresh_interval=None)
     refresh.assert_called_once_with(locate=False)
-    assert manager._monitor is None
+    assert manager.monitor.interval is None
+    assert manager.monitor.stopped()
 
 
 def test_a_monitor_less_manager_still_serves_its_construction_data() -> None:
@@ -1351,7 +1352,7 @@ def test_a_positive_refresh_interval_starts_the_monitor_thread() -> None:
     with (
         patch.object(FindMyiPhoneServiceManager, "_refresh_client"),
         patch.object(FindMyiPhoneServiceManager, "_initialize_devices"),
-        patch.object(FindMyiPhoneServiceManager, "_start_monitor") as start,
+        patch.object(MonitoringThreadManager, "start") as start,
     ):
         _make_manager(refresh_interval=30)
     start.assert_called_once_with()
@@ -1362,10 +1363,10 @@ def test_none_refresh_interval_disables_the_monitor_thread() -> None:
     with (
         patch.object(FindMyiPhoneServiceManager, "_refresh_client"),
         patch.object(FindMyiPhoneServiceManager, "_initialize_devices"),
-        patch.object(FindMyiPhoneServiceManager, "_start_monitor") as start,
     ):
-        _make_manager(refresh_interval=None)
-    start.assert_not_called()
+        manager = _make_manager(refresh_interval=None)
+    assert manager.monitor.interval is None
+    assert manager.monitor._thread is None
 
 
 def test_a_service_without_a_monitor_builds_a_passive_manager(
@@ -1377,7 +1378,8 @@ def test_a_service_without_a_monitor_builds_a_passive_manager(
     manager = pyicloud_service_working.devices
 
     assert manager._locate is False
-    assert manager._monitor is None
+    assert manager.monitor.interval is None
+    assert manager.monitor.stopped()
 
 
 def test_locate_defaults_to_passive_automatic_refreshes() -> None:
@@ -1395,36 +1397,33 @@ def test_locate_true_builds_locating_automatic_refreshes() -> None:
 
 
 def test_start_monitor_wires_locate_kwarg() -> None:
-    """_start_monitor should forward locate to the monitor thread."""
+    """The monitor thread forwards locate to the callback."""
     for locate in (True, False):
         with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
             manager = _make_manager(locate=locate)
 
-        with (
-            patch(
-                "pyicloud.services.findmyiphone.FindMyiPhoneServiceManager.is_alive",
-                new_callable=PropertyMock,
-            ) as mock_is_alive,
-            patch("threading.Thread") as mock_thread,
-        ):
-            mock_is_alive.return_value = False
-            manager._start_monitor()
+        with patch.object(MonitoringThread, "start") as mock_start:
+            manager.monitor.start()
 
-        _, kwargs = mock_thread.call_args
-        assert kwargs["kwargs"]["locate"] is locate
+        mock_start.assert_called_once_with()
+        monitor = manager.monitor._thread
+        assert isinstance(monitor, MonitoringThread)
+        assert monitor._locate is locate
         # The monitor refreshes through the lock-protected entry point.
-        assert kwargs["kwargs"]["func"].__name__ == "_refresh_client"
-        mock_thread.return_value.start.assert_called_once_with()
+        # pylint: disable=comparison-with-callable
+        assert monitor._callback == manager._refresh_client
+        # pylint: enable=comparison-with-callable
 
 
 def test_start_monitor_does_not_replace_a_running_monitor() -> None:
-    """A second start is a no-op while a monitor reference exists."""
+    """A second start is a no-op while the monitor is running."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
         manager = _make_manager()
 
-    with patch("threading.Thread") as mock_thread:
-        manager._start_monitor()
-        manager._start_monitor()
+    with patch("pyicloud.services.find_my.monitoring.MonitoringThread") as mock_thread:
+        mock_thread.return_value.stopped.return_value = False
+        manager.monitor.start()
+        manager.monitor.start()
 
     assert mock_thread.call_count == 1
     mock_thread.return_value.start.assert_called_once_with()
@@ -1467,11 +1466,11 @@ def test_refresh_interval_rejects_invalid_values() -> None:
             _make_manager(refresh_interval=1.0e13)
         # None disables the monitor instead of meaning "use the default".
         manager = _make_manager(refresh_interval=None)
-        assert manager._refresh_interval is None
+        assert manager.monitor.interval is None
         manager = _make_manager()
-        assert manager._refresh_interval == 5.0 * 60.0
+        assert manager.monitor.interval == 5.0 * 60.0
         manager = _make_manager(refresh_interval=30)
-        assert manager._refresh_interval == 30.0
+        assert manager.monitor.interval == 30.0
 
 
 def test_refresh_interval_rejects_sub_second_positive_values() -> None:
@@ -1480,7 +1479,7 @@ def test_refresh_interval_rejects_sub_second_positive_values() -> None:
         with pytest.raises(ValueError, match="at least 1s"):
             _make_manager(refresh_interval=0.5)
         manager = _make_manager(refresh_interval=1.0)
-        assert manager._refresh_interval == 1.0
+        assert manager.monitor.interval == 1.0
 
 
 def test_refresh_client_serializes_refreshes_with_lock() -> None:
@@ -1502,18 +1501,24 @@ def test_refresh_client_serializes_refreshes_with_lock() -> None:
     assert manager._refresh_lock.locked() is False
 
 
+def _monitoring_thread(
+    interval: float, callback: MagicMock, waits: list[bool], locate: bool = False
+) -> MonitoringThread:
+    """Build a monitor whose stop event yields ``waits`` without real waiting."""
+    monitor = MonitoringThread(interval=interval, callback=callback, locate=locate)
+    stop_event = MagicMock()
+    stop_event.wait.side_effect = waits
+    monitor._stop_event = stop_event
+    return monitor
+
+
 def test_monitor_thread_calls_func_at_interval() -> None:
-    """Test _monitor_thread calls function at specified interval."""
+    """MonitoringThread calls the callback once the interval has passed."""
 
     mock_func = MagicMock()
-    interval = 0.2
+    monitor = _monitoring_thread(0.2, mock_func, [False, False, True], locate=True)
 
-    with (
-        patch("pyicloud.services.findmyiphone.datetime") as mock_datetime,
-    ):
-        mock_event = MagicMock()
-        mock_event.wait.side_effect = [False, False, True]
-        # Mock datetime.now() to simulate time progression
+    with patch("pyicloud.services.find_my.monitoring.datetime") as mock_datetime:
         base_time = datetime(2023, 1, 1, 12, 0, 0)
         mock_datetime.now.side_effect = [
             base_time,  # Initial next_event calculation
@@ -1523,23 +1528,18 @@ def test_monitor_thread_calls_func_at_interval() -> None:
         ]
         mock_datetime.side_effect = datetime
 
-        _monitor_thread(interval, mock_func, mock_event, locate=True)
+        monitor.run()
 
-        # Should call func once when interval has passed
-        mock_func.assert_called_once_with(True)
+    mock_func.assert_called_once_with(True)
 
 
 def test_monitor_thread_passes_locate_parameter() -> None:
-    """Test _monitor_thread passes locate parameter to function."""
+    """MonitoringThread passes its locate setting to the callback."""
 
     mock_func = MagicMock()
+    monitor = _monitoring_thread(0.5, mock_func, [False, True], locate=False)
 
-    with (
-        patch("pyicloud.services.findmyiphone.datetime") as mock_datetime,
-    ):
-        mock_event = MagicMock()
-        mock_event.wait.side_effect = [False, True]
-
+    with patch("pyicloud.services.find_my.monitoring.datetime") as mock_datetime:
         base_time = datetime(2023, 1, 1, 12, 0, 0)
         mock_datetime.now.side_effect = [
             base_time,  # Initial next_event
@@ -1548,23 +1548,19 @@ def test_monitor_thread_passes_locate_parameter() -> None:
         ]
         mock_datetime.side_effect = datetime
 
-        _monitor_thread(0.5, mock_func, mock_event, locate=False)
+        monitor.run()
 
-        mock_func.assert_called_once_with(False)
+    mock_func.assert_called_once_with(False)
 
 
 def test_monitor_thread_handles_exception() -> None:
-    """Test _monitor_thread handles the function raising an exception."""
+    """MonitoringThread keeps running when the callback raises."""
 
     mock_func = MagicMock()
     mock_func.side_effect = Exception("Test Exception")
+    monitor = _monitoring_thread(0.5, mock_func, [False, True], locate=False)
 
-    with (
-        patch("pyicloud.services.findmyiphone.datetime") as mock_datetime,
-    ):
-        mock_event = MagicMock()
-        mock_event.wait.side_effect = [False, True]
-
+    with patch("pyicloud.services.find_my.monitoring.datetime") as mock_datetime:
         base_time = datetime(2023, 1, 1, 12, 0, 0)
         mock_datetime.now.side_effect = [
             base_time,  # Initial next_event
@@ -1573,23 +1569,20 @@ def test_monitor_thread_handles_exception() -> None:
         ]
         mock_datetime.side_effect = datetime
 
-        _monitor_thread(0.5, mock_func, mock_event, locate=False)
+        monitor.run()
 
-        mock_func.assert_called_once_with(False)
+    mock_func.assert_called_once_with(False)
 
 
 def test_monitor_thread_multiple_intervals() -> None:
-    """Test _monitor_thread calls function multiple times across intervals."""
+    """MonitoringThread calls the callback once per elapsed interval."""
 
     mock_func = MagicMock()
-    interval = 0.1
+    monitor = _monitoring_thread(
+        0.1, mock_func, [False, False, False, True], locate=True
+    )
 
-    with (
-        patch("pyicloud.services.findmyiphone.datetime") as mock_datetime,
-    ):
-        # Main thread alive for multiple iterations
-        mock_event = MagicMock()
-        mock_event.wait.side_effect = [False, False, False, True]
+    with patch("pyicloud.services.find_my.monitoring.datetime") as mock_datetime:
         base_time = datetime(2023, 1, 1, 12, 0, 0)
         mock_datetime.now.side_effect = [
             base_time,  # Initial next_event
@@ -1601,11 +1594,10 @@ def test_monitor_thread_multiple_intervals() -> None:
         ]
         mock_datetime.side_effect = datetime
 
-        _monitor_thread(interval, mock_func, mock_event, locate=True)
+        monitor.run()
 
-        # Should call func twice
-        assert mock_func.call_count == 2
-        mock_func.assert_has_calls([call(True), call(True)])
+    assert mock_func.call_count == 2
+    mock_func.assert_has_calls([call(True), call(True)])
 
 
 def test_stop_monitoring_without_manager_does_not_build_one(
@@ -1625,66 +1617,64 @@ def test_stop_monitoring_without_manager_does_not_build_one(
 def test_stop_monitoring_stops_an_existing_manager(
     pyicloud_service_working: PyiCloudService,
 ) -> None:
-    """The service stops the manager it already holds."""
+    """The service stops the monitor the manager already holds."""
     service = pyicloud_service_working
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
         manager = service.devices
-    old_monitor = MagicMock()
-    old_monitor.is_alive.return_value = True
-    manager._monitor = old_monitor
+    thread = MagicMock()
+    manager.monitor._thread = thread
 
     service.stop_monitoring()
 
-    assert manager.stop_event.is_set()
-    old_monitor.join.assert_called_once_with()
+    thread.stop.assert_called_once_with()
+    assert manager.monitor._thread is None
 
 
 def test_stop_monitor_is_idempotent_and_a_refresh_restarts_it() -> None:
-    """Repeated stops join once; the next data call restarts the monitor."""
+    """Repeated stops are harmless; the next data call starts a new monitor."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
         manager = _make_manager(refresh_interval=30)
     old_monitor = MagicMock()
-    # Each stop joins the live monitor once; the refresh then starts a new one.
-    old_monitor.is_alive.side_effect = [True, False, False, False, False]
-    manager._monitor = old_monitor
+    manager.monitor._thread = old_monitor
 
-    manager.stop_monitor()
-    manager.stop_monitor()
+    manager.monitor.stop()
+    manager.monitor.stop()
 
-    old_monitor.join.assert_called_once_with()
+    old_monitor.stop.assert_called_once_with()
+    assert manager.monitor._thread is None
     with (
         patch.object(manager, "_refresh_client"),
         patch.object(manager, "_initialize_devices"),
-        patch("threading.Thread") as mock_thread,
+        patch.object(MonitoringThread, "start") as mock_start,
     ):
         manager.refresh()
 
-    assert not manager.stop_event.is_set()
-    mock_thread.return_value.start.assert_called_once_with()
+    mock_start.assert_called_once_with()
+    assert manager.monitor._thread is not None
 
 
 def test_stop_monitor_without_a_thread_then_start_restarts() -> None:
-    """Stopping a manager that never had a monitor is a no-op join."""
+    """Stopping a monitor that never started is a no-op."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
         manager = _make_manager(refresh_interval=30)
 
-    manager.stop_monitor()
+    manager.monitor.stop()
 
-    assert manager._monitor is None
-    with patch("threading.Thread") as mock_thread:
-        manager._start_monitor()
-    mock_thread.return_value.start.assert_called_once_with()
+    assert manager.monitor._thread is None
+    with patch.object(MonitoringThread, "start") as mock_start:
+        manager.monitor.start()
+    mock_start.assert_called_once_with()
 
 
 def test_stop_monitor_from_the_monitor_thread_returns_without_joining() -> None:
     """The monitor thread cannot stop or join itself."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
         manager = _make_manager(refresh_interval=30)
-    manager._monitor = threading.current_thread()
+    manager.monitor._thread = threading.current_thread()  # type: ignore[assignment]
 
-    manager.stop_monitor()
+    manager.monitor.stop()
 
-    assert manager._monitor is threading.current_thread()
+    assert manager.monitor._thread is threading.current_thread()
 
 
 def test_refresh_without_interval_does_not_create_a_thread() -> None:
@@ -1692,13 +1682,11 @@ def test_refresh_without_interval_does_not_create_a_thread() -> None:
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
         manager = _make_manager(refresh_interval=None)
 
-    manager.stop_monitor()
+    manager.monitor.stop()
     with (
         patch.object(manager, "_refresh_client"),
         patch.object(manager, "_initialize_devices"),
-        patch("threading.Thread") as mock_thread,
     ):
         manager.refresh()
 
-    assert manager._monitor is None
-    mock_thread.assert_not_called()
+    assert manager.monitor._thread is None

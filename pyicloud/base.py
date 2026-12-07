@@ -75,10 +75,10 @@ from pyicloud.services import (
     RemindersService,
     UbiquityService,
 )
-from pyicloud.services import (  # pylint: disable=useless-import-alias
-    AppleDevice as AppleDevice,
+from pyicloud.services.find_my import (
+    DEFAULT_REFRESH_INTERVAL,
+    AppleDevice,
 )
-from pyicloud.services.findmyiphone import DEFAULT_REFRESH_INTERVAL
 from pyicloud.services.invites import InvitesService
 from pyicloud.services.mail import MailService
 from pyicloud.services.notes import NotesService
@@ -1782,12 +1782,27 @@ class PyiCloudService:
         """Stop the Find My background monitor, if the manager exists.
 
         This never builds the manager or makes a request, so it is safe during
-        cleanup of a rejected session. Repeated calls are harmless. The next
-        refresh or device read on the manager restarts the monitor when
-        ``refresh_interval`` is configured; device actions do not.
+        cleanup of a rejected session. Repeated calls are harmless.
         """
-        if self._devices is not None:
-            self._devices.stop_monitor()
+        if self._devices is None:
+            return
+
+        self._devices.monitor.stop()
+
+    def is_monitoring(self) -> bool:
+        """Check if the Find My background monitor is currently running."""
+
+        if self._devices is None:
+            return False
+
+        return self._devices.monitor.is_running()
+
+    def start_monitoring(self) -> None:
+        """Start the Find My background monitor."""
+        if self._devices is None:
+            return
+
+        self._devices.monitor.start()
 
     @property
     def hidemyemail(self) -> HideMyEmailService:
