@@ -1018,6 +1018,25 @@ def reminders_sync_cursor(
     _sync_cursor_payload(state, cursor)
 
 
+def _alarm_rows(payload: list[AlarmWithTrigger]) -> list[tuple[Any, ...]]:
+    """Build table rows for reminder alarms and their optional triggers."""
+
+    rows: list[tuple[Any, ...]] = []
+    for row in payload:
+        trigger = row.trigger
+        location = trigger if isinstance(trigger, LocationTrigger) else None
+        rows.append((
+            row.alarm.id,
+            trigger.id if trigger else None,
+            type(trigger).__name__.removesuffix("Trigger") if trigger else None,
+            location.title if location else None,
+            location.address if location else None,
+            location.radius if location else None,
+            _proximity_label(location.proximity if location else None),
+        ))
+    return rows
+
+
 @alarm_app.command("list")
 def reminders_alarm_list(
     ctx: typer.Context,
@@ -1050,19 +1069,7 @@ def reminders_alarm_list(
     if state.json_output:
         state.write_json(payload)
         return
-    rows = []
-    for row in payload:
-        trigger = row.trigger
-        location = trigger if isinstance(trigger, LocationTrigger) else None
-        rows.append((
-            row.alarm.id,
-            trigger.id if trigger else None,
-            type(trigger).__name__.removesuffix("Trigger") if trigger else None,
-            location.title if location else None,
-            location.address if location else None,
-            location.radius if location else None,
-            _proximity_label(location.proximity if location else None),
-        ))
+    rows = _alarm_rows(payload)
     state.console.print(
         console_table(
             "Reminder Alarms",
