@@ -96,6 +96,8 @@ def reminder_recurrence(item: Any, snapshot: Any) -> dict[str, Any] | None:
         rule = rules.get(name)
         if rule is None:
             continue
+        if rule.frequency_invalid:
+            raise ToolFailure("upstream_failure")
         try:
             return {
                 "frequency": RecurrenceFrequency(int(rule.frequency)).name.lower(),
@@ -103,6 +105,9 @@ def reminder_recurrence(item: Any, snapshot: Any) -> dict[str, Any] | None:
             }
         except (TypeError, ValueError, OverflowError):
             raise ToolFailure("upstream_failure") from None
+    # References that did not resolve are not the same as no recurrence.
+    if item.recurrence_rule_ids:
+        raise ToolFailure("upstream_failure")
     return None
 
 

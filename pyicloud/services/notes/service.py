@@ -393,11 +393,28 @@ class NotesService(BaseService):
                 reverse=False,
             )
         ):
-            records.extend(
-                record
-                for record in zone.records
-                if isinstance(record, CKRecord) and record.recordType == "Folder"
-            )
+            for record in zone.records:
+                if isinstance(record, CKErrorItem):
+                    details = {
+                        "serverErrorCode": record.serverErrorCode,
+                        "reason": record.reason,
+                        "recordName": record.recordName,
+                    }
+                    LOGGER.error(
+                        "CloudKit error during folder discovery: %s (%s) record=%s",
+                        record.serverErrorCode or "UNKNOWN",
+                        record.reason,
+                        record.recordName,
+                    )
+                    raise NotesApiError(
+                        (
+                            "CloudKit error during folder discovery: "
+                            f"{record.serverErrorCode or 'UNKNOWN'}"
+                        ),
+                        payload=details,
+                    )
+                if isinstance(record, CKRecord) and record.recordType == "Folder":
+                    records.append(record)
         parents: dict[str, str | None] = {}
         for record in records:
             parent = record.fields.get_value("ParentFolder")

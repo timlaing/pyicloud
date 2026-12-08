@@ -1579,6 +1579,7 @@ class TestRecordToRecurrenceRule:
         rr = service._record_to_recurrence_rule(rec)
 
         assert rr.frequency == RecurrenceFrequency.DAILY
+        assert rr.frequency_invalid
 
 
 # ---------------------------------------------------------------------------

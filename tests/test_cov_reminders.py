@@ -1090,6 +1090,7 @@ class TestRecurrenceFrequencyWireValues:
         ):
             rule = mapper.record_to_recurrence_rule(self._rule_record(wire))
             assert rule.frequency == expected
+            assert not rule.frequency_invalid
 
     def test_missing_frequency_defaults_to_daily(self) -> None:
         """A rule without a Frequency field reads as daily, not weekly."""

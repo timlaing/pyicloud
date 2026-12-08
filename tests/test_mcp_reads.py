@@ -279,6 +279,54 @@ async def test_reminder_structural_metadata_and_recurrence_are_exposed() -> None
 
 
 @pytest.mark.asyncio
+async def test_reminder_recurrence_fails_closed_when_unresolved() -> None:
+    """A referenced rule missing from the snapshot is not "no recurrence"."""
+    client = MagicMock()
+    client.reminders.lists.return_value = [RemindersList(id="List/L", title="List")]
+    client.reminders.list_reminders.return_value = SimpleNamespace(
+        reminders=[
+            Reminder(
+                id="R",
+                list_id="List/L",
+                title="Rule missing",
+                recurrence_rule_ids=["MISSING"],
+            )
+        ],
+        recurrence_rules={},
+    )
+    tools = ReadTools(owner_for(client))
+    handle = (await tools.lists(50)).records[0]["handle"]
+    assert (await tools.reminders(handle, False, 50)).error == "upstream_failure"
+
+
+@pytest.mark.asyncio
+async def test_reminder_recurrence_fails_closed_when_frequency_invalid() -> None:
+    """An upstream-invalid frequency is rejected, not reported as daily."""
+    client = MagicMock()
+    client.reminders.lists.return_value = [RemindersList(id="List/L", title="List")]
+    client.reminders.list_reminders.return_value = SimpleNamespace(
+        reminders=[
+            Reminder(
+                id="R",
+                list_id="List/L",
+                title="Invalid rule",
+                recurrence_rule_ids=["RR"],
+            )
+        ],
+        recurrence_rules={
+            "RecurrenceRule/RR": RecurrenceRule(
+                id="RecurrenceRule/RR",
+                reminder_id="R",
+                frequency_invalid=True,
+            )
+        },
+    )
+    tools = ReadTools(owner_for(client))
+    handle = (await tools.lists(50)).records[0]["handle"]
+    assert (await tools.reminders(handle, False, 50)).error == "upstream_failure"
+
+
+@pytest.mark.asyncio
 async def test_protocol_tool_registration_and_shutdown() -> None:
     """Every enabled tool serializes through the SDK and lifespan drains once."""
     client = MagicMock()

@@ -17,6 +17,7 @@ from pyicloud.mcp.reads import ReadTools
 from pyicloud.mcp.server import build_server
 from pyicloud.services.mail.models import MailFolder, MailMessage, MailSearchHit
 from pyicloud.services.notes.exceptions import (
+    NotesApiError,
     NotesAuthError,
     NotesRateLimited,
     NotesZoneNotFoundError,
@@ -324,6 +325,16 @@ async def test_notes_folders_continues_by_offset_and_reports_completion() -> Non
 
     assert (await tools.notes_folders(2, offset=-1)).error == "invalid_argument"
     assert (await tools.notes_folders(2, offset=True)).error == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_notes_folders_reports_upstream_failures() -> None:
+    """A folder retrieval error is reported instead of a completed page."""
+    client = MagicMock()
+    client.notes.folders.side_effect = NotesApiError("boom")
+    result = await adapters(client).notes_folders(2)
+    assert result.error == "upstream_failure"
+    assert not result.complete
 
 
 @pytest.mark.asyncio

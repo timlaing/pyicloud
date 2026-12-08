@@ -503,6 +503,7 @@ class RemindersRecordMapper:
         """
         fields = rec.fields
         freq_raw = fields.get_value("Frequency")
+        freq_invalid = False
         if freq_raw is None:
             freq = RecurrenceFrequency.DAILY
         else:
@@ -515,11 +516,13 @@ class RemindersRecordMapper:
                     rec.recordName,
                 )
                 freq = RecurrenceFrequency.DAILY
+                freq_invalid = True
         return RecurrenceRule(
             **self._route,
             id=rec.recordName,
             reminder_id=_ref_name(fields, "Reminder"),
             frequency=freq,
+            frequency_invalid=freq_invalid,
             interval=fields.get_value("Interval") or 1,
             occurrence_count=fields.get_value("OccurrenceCount") or 0,
             first_day_of_week=fields.get_value("FirstDayOfTheWeek") or 0,
