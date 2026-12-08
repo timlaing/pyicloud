@@ -200,6 +200,34 @@ _RESTORE_BEFORE_EDIT = "Restore the note before editing it"
 # ----------------------------- NotesService ----------------------------------
 
 
+def _folder_records(
+    records: Iterable[CKRecord | CKTombstoneRecord | CKErrorItem],
+) -> Iterator[CKRecord]:
+    """Yield Folder records, raising rather than dropping CloudKit errors."""
+    for record in records:
+        if isinstance(record, CKErrorItem):
+            details = {
+                "serverErrorCode": record.serverErrorCode,
+                "reason": record.reason,
+                "recordName": record.recordName,
+            }
+            LOGGER.error(
+                "CloudKit error during folder discovery: %s (%s) record=%s",
+                record.serverErrorCode or "UNKNOWN",
+                record.reason,
+                record.recordName,
+            )
+            raise NotesApiError(
+                (
+                    "CloudKit error during folder discovery: "
+                    f"{record.serverErrorCode or 'UNKNOWN'}"
+                ),
+                payload=details,
+            )
+        if isinstance(record, CKRecord) and record.recordType == "Folder":
+            yield record
+
+
 class NotesService(BaseService):
     """
     Typed, developer-friendly Notes API.
@@ -393,28 +421,7 @@ class NotesService(BaseService):
                 reverse=False,
             )
         ):
-            for record in zone.records:
-                if isinstance(record, CKErrorItem):
-                    details = {
-                        "serverErrorCode": record.serverErrorCode,
-                        "reason": record.reason,
-                        "recordName": record.recordName,
-                    }
-                    LOGGER.error(
-                        "CloudKit error during folder discovery: %s (%s) record=%s",
-                        record.serverErrorCode or "UNKNOWN",
-                        record.reason,
-                        record.recordName,
-                    )
-                    raise NotesApiError(
-                        (
-                            "CloudKit error during folder discovery: "
-                            f"{record.serverErrorCode or 'UNKNOWN'}"
-                        ),
-                        payload=details,
-                    )
-                if isinstance(record, CKRecord) and record.recordType == "Folder":
-                    records.append(record)
+            records.extend(_folder_records(zone.records))
         parents: dict[str, str | None] = {}
         for record in records:
             parent = record.fields.get_value("ParentFolder")
