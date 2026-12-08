@@ -1574,6 +1574,9 @@ class RemindersWriteAPI:
         recurrence_rule.interval = validated_rule.interval
         recurrence_rule.occurrence_count = validated_rule.occurrence_count
         recurrence_rule.first_day_of_week = validated_rule.first_day_of_week
+        if frequency is not None:
+            # An explicit frequency repairs an unrecognised mapped value.
+            recurrence_rule.frequency_invalid = False
 
     def delete_recurrence_rule(
         self,

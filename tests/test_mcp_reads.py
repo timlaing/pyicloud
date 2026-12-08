@@ -327,6 +327,31 @@ async def test_reminder_recurrence_fails_closed_when_frequency_invalid() -> None
 
 
 @pytest.mark.asyncio
+async def test_reminder_truncation_probe_is_not_projected() -> None:
+    """The extra reminder that only proves truncation cannot fail the read."""
+    client = MagicMock()
+    client.reminders.lists.return_value = [RemindersList(id="List/L", title="List")]
+    client.reminders.list_reminders.return_value = SimpleNamespace(
+        reminders=[
+            Reminder(id="R1", list_id="List/L", title="First"),
+            Reminder(
+                id="R2",
+                list_id="List/L",
+                title="Beyond limit",
+                recurrence_rule_ids=["MISSING"],
+            ),
+        ],
+        recurrence_rules={},
+    )
+    tools = ReadTools(owner_for(client))
+    handle = (await tools.lists(50)).records[0]["handle"]
+    result = await tools.reminders(handle, False, 1)
+    assert result.error is None
+    assert [row["id"] for row in result.records] == ["R1"]
+    assert not result.complete
+
+
+@pytest.mark.asyncio
 async def test_protocol_tool_registration_and_shutdown() -> None:
     """Every enabled tool serializes through the SDK and lifespan drains once."""
     client = MagicMock()

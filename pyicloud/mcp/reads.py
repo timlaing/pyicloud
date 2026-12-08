@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from datetime import date, datetime, time
+from itertools import islice
 import json
 from secrets import token_urlsafe
 import time as clock
@@ -281,6 +282,10 @@ class ReadTools:
                 max_reminders=limit + 1,
                 download_assets=False,
             )
+            # Bound the raw reminders before projecting: the extra record only
+            # proves truncation and never reaches the response.
+            live = (item for item in snapshot.reminders if not item.deleted)
+            page = list(islice(live, limit + 1))
             return bounded_result(
                 (
                     {
@@ -302,10 +307,10 @@ class ReadTools:
                         else None,
                         "recurrence": reminder_recurrence(item, snapshot),
                     }
-                    for item in snapshot.reminders
-                    if not item.deleted
+                    for item in page[:limit]
                 ),
                 limit,
+                complete=len(page) <= limit,
             )
 
         return await self.execute("reminders", limit, read)
