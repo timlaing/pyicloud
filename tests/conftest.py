@@ -767,5 +767,12 @@ def mock_service_with_cookies(
 @pytest.fixture(autouse=True, scope="session")
 def mock_thread() -> Iterator[Any]:
     """Mock threading.Thread to prevent actual thread creation during tests."""
-    with patch("threading.Thread") as mock_thread_class:
+    monitor = "pyicloud.services.find_my.monitoring.MonitoringThread"
+    with (
+        patch("threading.Thread") as mock_thread_class,
+        # MonitoringThread subclasses the real Thread before this patch applies.
+        patch(f"{monitor}.start"),
+        patch(f"{monitor}.join"),
+        patch(f"{monitor}.is_alive", return_value=True),
+    ):
         yield mock_thread_class
