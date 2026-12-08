@@ -23,10 +23,15 @@ async def test_notes_registration_preserves_content_opt_in(
     server = build_server(owner=owner)
     names = {tool.name for tool in await server.list_tools()}
     assert ("icloud_note_content" in names) is content_enabled
-    assert {"icloud_notes_list", "icloud_notes_search"} <= names
+    assert {
+        "icloud_notes_list",
+        "icloud_notes_search",
+        "icloud_notes_folders",
+    } <= names
     for name, arguments in [
         ("icloud_notes_list", {}),
         ("icloud_notes_search", {"query": "Note"}),
+        ("icloud_notes_folders", {}),
         ("icloud_note_content", {"handle": "unknown"}),
     ]:
         if name in names:

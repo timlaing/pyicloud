@@ -582,6 +582,27 @@ class TestRemindersWritesBranches:
         assert "OccurrenceCount" not in fields
         assert "Reminder" not in fields
 
+    def test_update_recurrence_rule_clears_invalid_frequency_only_when_repaired(
+        self,
+    ) -> None:
+        """An explicit frequency clears the invalid status; interval keeps it."""
+        api, raw = _write_api()
+        raw.modify.return_value = CKModifyResponse(records=[], syncToken="tok")
+        rule = RecurrenceRule(
+            id="RecurrenceRule/RR-X",
+            reminder_id="",
+            frequency=RecurrenceFrequency.DAILY,
+            frequency_invalid=True,
+            record_change_tag="ctag",
+        )
+
+        api.update_recurrence_rule(rule, interval=2)
+        assert rule.frequency_invalid
+
+        api.update_recurrence_rule(rule, frequency=RecurrenceFrequency.WEEKLY)
+        assert rule.frequency == RecurrenceFrequency.WEEKLY
+        assert not rule.frequency_invalid
+
 
 # ---------------------------------------------------------------------------
 # _reads.py — read-path branch coverage
@@ -1090,6 +1111,7 @@ class TestRecurrenceFrequencyWireValues:
         ):
             rule = mapper.record_to_recurrence_rule(self._rule_record(wire))
             assert rule.frequency == expected
+            assert not rule.frequency_invalid
 
     def test_missing_frequency_defaults_to_daily(self) -> None:
         """A rule without a Frequency field reads as daily, not weekly."""
