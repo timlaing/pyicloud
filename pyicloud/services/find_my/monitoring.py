@@ -92,39 +92,82 @@ class MonitoringThreadManager:
         self._callback: Callable[[bool], None] = callback
         self._locate: bool = locate
         self._thread: MonitoringThread | None = None
+        self._stopping: MonitoringThread | None = None
+        self._stopped_by_caller: bool = False
         self._thread_lock: threading.Lock = threading.Lock()
+        self._stopping_lock: threading.Lock = threading.Lock()
 
     def start(self) -> None:
-        """Start the monitor thread."""
+        """Start the monitor thread and clear any earlier explicit stop."""
         if self._interval is None:
             return
 
         with self._thread_lock:
-            if self._thread is not None and not self._thread.stopped():
+            self._stopped_by_caller = False
+            self._start_locked(self._interval)
+
+    def _start_locked(self, interval: float) -> None:
+        """Start the monitor; the caller holds ``_thread_lock``."""
+        if self._thread is not None and not self._thread.stopped():
+            return
+        self._thread = MonitoringThread(
+            interval=interval,
+            callback=self._callback,
+            locate=self._locate,
+        )
+        self._thread.start()
+
+    def pause(self) -> None:
+        """Stop and join the monitor for an internal refresh.
+
+        Unlike :meth:`stop`, this is not an explicit stop, so the matching
+        :meth:`resume` restarts the monitor.
+        """
+        self._stop_thread()
+
+    def resume(self) -> None:
+        """Restart the monitor unless the caller explicitly stopped it."""
+        if self._interval is None:
+            return
+
+        with self._thread_lock:
+            if self._stopped_by_caller:
                 return
-            self._thread = MonitoringThread(
-                interval=self._interval,
-                callback=self._callback,
-                locate=self._locate,
-            )
-            self._thread.start()
+            self._start_locked(self._interval)
 
     def stop(self) -> None:
-        """Stop the monitor thread."""
+        """Stop the monitor thread until an explicit :meth:`start`."""
         if self._interval is None:
             return
 
-        thread: MonitoringThread | None = None
         with self._thread_lock:
-            if self._thread is None:
-                return
-            if self._thread is threading.current_thread():
-                return
+            self._stopped_by_caller = True
+        self._stop_thread()
 
-            # Detach the thread from the manager and stop it outside the lock to avoid
-            # deadlocks.
-            thread, self._thread = self._thread, None
+    def _stop_thread(self) -> None:
+        """Detach, stop and join the monitor without holding the thread lock."""
+        if self._interval is None:
+            return
+
+        thread: MonitoringThread | None
+        with self._thread_lock:
+            thread = self._thread
+            if thread is not None:
+                if thread is threading.current_thread():
+                    return
+                self._thread = None
+            with self._stopping_lock:
+                if thread is not None:
+                    self._stopping = thread
+                else:
+                    thread = self._stopping
+                    if thread is None or thread is threading.current_thread():
+                        return
+        # Join outside both locks so the monitor callback can still take them.
         thread.stop()
+        with self._stopping_lock:
+            if self._stopping is thread:
+                self._stopping = None
 
     def stopped(self) -> bool:
         """Check if the monitor thread has been stopped."""

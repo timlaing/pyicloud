@@ -19,10 +19,7 @@ from pyicloud.exceptions import (
     PyiCloudServiceUnavailable,
 )
 from pyicloud.services.find_my import AppleDevice, FindMyiPhoneServiceManager
-from pyicloud.services.find_my.monitoring import (
-    MonitoringThread,
-    MonitoringThreadManager,
-)
+from pyicloud.services.find_my.monitoring import MonitoringThread
 from tests.const.const_findmyiphone import FMI_FAMILY_WORKING
 
 
@@ -867,7 +864,7 @@ def test_refresh_client_with_reauth_find_my_rejects_valid_token(
         patch.object(service, "_authenticate") as mock_login,
         patch.object(service, "_update_state"),
         patch.object(manager, "_initialize_devices") as mock_initialize,
-        patch.object(manager.monitor, "start") as mock_monitor,
+        patch.object(manager.monitor, "resume") as mock_resume,
     ):
         events.attach_mock(mock_refresh, "refresh")
         events.attach_mock(mock_validate, "validate")
@@ -883,7 +880,7 @@ def test_refresh_client_with_reauth_find_my_rejects_valid_token(
     ]
     assert manager._server_ctx is None
     mock_initialize.assert_called_once_with(locate=locate)
-    mock_monitor.assert_called_once_with()
+    mock_resume.assert_called_once_with()
 
 
 @pytest.mark.parametrize("token_state", ["valid", "rejected", "missing"])
@@ -916,7 +913,7 @@ def test_refresh_client_with_reauth_saved_session(
         patch.object(service, "_authenticate") as mock_login,
         patch.object(service, "_update_state"),
         patch.object(manager, "_initialize_devices") as mock_initialize,
-        patch.object(manager.monitor, "start") as mock_monitor,
+        patch.object(manager.monitor, "resume") as mock_resume,
     ):
         manager._refresh_client_with_reauth(locate=True)
 
@@ -928,7 +925,7 @@ def test_refresh_client_with_reauth_saved_session(
         mock_login.assert_called_once_with(pause_2fa=False)
     assert mock_refresh.call_args_list == [call(locate=True), call(locate=True)]
     mock_initialize.assert_called_once_with(locate=True)
-    mock_monitor.assert_called_once_with()
+    mock_resume.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
@@ -957,7 +954,7 @@ def test_refresh_client_with_reauth_authentication_failed(
             side_effect=[None, error] if forced_login else error,
         ) as mock_authenticate,
         patch.object(manager, "_initialize_devices") as mock_initialize,
-        patch.object(manager.monitor, "start") as mock_monitor,
+        patch.object(manager.monitor, "resume") as mock_resume,
         pytest.raises(type(error)) as exc_info,
     ):
         manager._refresh_client_with_reauth(locate=False)
@@ -970,7 +967,7 @@ def test_refresh_client_with_reauth_authentication_failed(
         2 if forced_login else 1
     )
     mock_initialize.assert_not_called()
-    mock_monitor.assert_not_called()
+    mock_resume.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1001,7 +998,7 @@ def test_refresh_client_with_reauth_does_not_force_login_for_other_failures(
             "_initialize_devices",
             side_effect=error if failed_step == "initialize" else None,
         ) as mock_initialize,
-        patch.object(manager.monitor, "start") as mock_monitor,
+        patch.object(manager.monitor, "resume") as mock_resume,
         pytest.raises(type(error)) as exc_info,
     ):
         manager._refresh_client_with_reauth(locate=False)
@@ -1010,7 +1007,7 @@ def test_refresh_client_with_reauth_does_not_force_login_for_other_failures(
     mock_authenticate.assert_called_once_with()
     assert mock_refresh.call_args_list == [call(locate=False)] * 2
     assert mock_initialize.call_count == (failed_step == "initialize")
-    mock_monitor.assert_not_called()
+    mock_resume.assert_not_called()
 
 
 def test_refresh_client_with_reauth_with_locate(
@@ -1352,10 +1349,12 @@ def test_a_positive_refresh_interval_starts_the_monitor_thread() -> None:
     with (
         patch.object(FindMyiPhoneServiceManager, "_refresh_client"),
         patch.object(FindMyiPhoneServiceManager, "_initialize_devices"),
-        patch.object(MonitoringThreadManager, "start") as start,
+        patch.object(MonitoringThread, "start") as start,
     ):
-        _make_manager(refresh_interval=30)
+        manager = _make_manager(refresh_interval=30)
     start.assert_called_once_with()
+    assert isinstance(manager.monitor._thread, MonitoringThread)
+    manager.monitor.stop()
 
 
 def test_none_refresh_interval_disables_the_monitor_thread() -> None:
@@ -1630,8 +1629,8 @@ def test_stop_monitoring_stops_an_existing_manager(
     assert manager.monitor._thread is None
 
 
-def test_stop_monitor_is_idempotent_and_a_refresh_restarts_it() -> None:
-    """Repeated stops are harmless; the next data call starts a new monitor."""
+def test_stop_monitor_is_idempotent_and_a_refresh_keeps_it_stopped() -> None:
+    """Repeated stops are harmless; data calls cannot revive an explicit stop."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
         manager = _make_manager(refresh_interval=30)
     old_monitor = MagicMock()
@@ -1649,8 +1648,82 @@ def test_stop_monitor_is_idempotent_and_a_refresh_restarts_it() -> None:
     ):
         manager.refresh()
 
+    mock_start.assert_not_called()
+    assert manager.monitor._thread is None
+
+
+def test_explicit_start_clears_a_stop() -> None:
+    """Starting the monitor after a stop restarts it."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    manager.monitor.stop()
+
+    with patch.object(MonitoringThread, "start") as mock_start:
+        manager.monitor.start()
+
     mock_start.assert_called_once_with()
     assert manager.monitor._thread is not None
+    manager.monitor.stop()
+
+
+def test_refresh_pause_and_resume_restart_the_monitor() -> None:
+    """An internal pause/resume cycle restarts the monitor it paused."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+
+    with patch.object(MonitoringThread, "start") as mock_start:
+        manager.monitor.pause()
+        manager.monitor.resume()
+
+    mock_start.assert_called_once_with()
+    manager.monitor.stop()
+
+
+def test_stop_during_a_refresh_pause_is_preserved() -> None:
+    """A caller stop between pause and resume is not undone by the resume."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    manager.monitor.pause()
+    manager.monitor.stop()
+
+    with patch.object(MonitoringThread, "start") as mock_start:
+        manager.monitor.resume()
+
+    mock_start.assert_not_called()
+    assert manager.monitor._thread is None
+
+
+def test_stop_from_the_stopping_thread_returns_without_joining() -> None:
+    """The thread already being joined cannot join itself."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    manager.monitor._stopping = threading.current_thread()  # type: ignore[assignment]
+
+    manager.monitor.stop()
+
+    assert manager.monitor._stopping is threading.current_thread()
+
+
+def test_stop_callers_join_the_same_thread() -> None:
+    """A second stop joins the thread the first stop already detached."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    old_monitor = MagicMock()
+    joins: list[int] = []
+
+    def reenter() -> None:
+        joins.append(len(joins))
+        if len(joins) == 1:
+            # A concurrent caller must find and join the same thread.
+            manager.monitor.stop()
+
+    old_monitor.stop.side_effect = reenter
+    manager.monitor._thread = old_monitor
+
+    manager.monitor.stop()
+
+    assert joins == [0, 1]
+    assert manager.monitor._stopping is None
 
 
 def test_stop_monitor_without_a_thread_then_start_restarts() -> None:

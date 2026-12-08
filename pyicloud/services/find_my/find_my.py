@@ -184,16 +184,16 @@ class FindMyiPhoneServiceManager(BaseService):
         Refreshes the FindMyiPhoneService endpoint with re-authentication.
         This ensures that the location data is up-to-date.
         """
-        # Stop and join any running monitor before refreshing (own devices
-        # first). A data call is an explicit use of the manager, so it restarts
-        # the monitor at the end when one is configured.
-        self._monitor.stop()
+        # Pause and join any running monitor before refreshing (own devices
+        # first). This is not an explicit stop: resume restarts the monitor at
+        # the end unless the caller stopped monitoring.
+        self._monitor.pause()
 
         self.with_reauth(lambda: self._refresh_client(locate=locate))
         # Initialize devices (including family devices if enabled)
         self._initialize_devices(locate=locate)
 
-        self._monitor.start()
+        self._monitor.resume()
 
     def _refresh_client(self, locate: bool) -> None:
         """
