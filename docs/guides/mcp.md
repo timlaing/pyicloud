@@ -41,9 +41,10 @@ in its contact record; use that offset with the same selected fields to continue
 Contact detail access is intentionally handle-only. `icloud_contact_details`
 accepts only a `handle` returned by a recent `icloud_contacts_list` call: it
 selects the contact snapshot from that search, lives at most 10 minutes, and is
-not persisted across process restarts. Handles share a 1,000-entry cache, so
-later discovery calls, including calls for other services, can evict one before
-its TTL; re-run the search when a call reports `expired_or_unknown_handle`.
+not persisted across process restarts. Handles share a 1,000-entry cache with
+Drive, Notes, Photos and Mail discovery, so their later discovery calls can
+evict one before its TTL; re-run the search when a call reports
+`expired_or_unknown_handle`.
 Contacts expose no stable `id` and there is no id-based detail lookup, so use
 the new handle when a contact needs to be referenced again. This differs from
 Notes, Reminders and Photos, whose stable ids label records inside a listing;
