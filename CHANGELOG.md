@@ -37,6 +37,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - Allow Pydantic 2.14.1 to match the latest stable Home Assistant runtime pin.
 - Support targeted multiline replacement in ordinary private Notes body
   paragraphs while preserving formatting and linked objects outside the edit.
+- Document that MCP contact details are intentionally restricted to a handle
+  from a recent `icloud_contacts_list` call: handles live at most 10 minutes,
+  can be evicted earlier from the handle cache shared with other discovery
+  tools, are not valid after a process restart, and no stable contact id or
+  id-based lookup is exposed.
 
 ### Removed
 
