@@ -84,6 +84,13 @@ def calendar_flag(row: dict[str, Any], key: str) -> bool:
     return value
 
 
+def calendar_recurring(row: dict[str, Any]) -> bool:
+    """Validate both recurrence flags before combining them."""
+    master = calendar_flag(row, "recurrenceMaster")
+    exception = calendar_flag(row, "recurrenceException")
+    return master or exception
+
+
 def reminder_recurrence(item: Any, snapshot: Any) -> dict[str, Any] | None:
     """Project one attached recurrence rule's frequency and interval only."""
     rules = getattr(snapshot, "recurrence_rules", None) or {}
@@ -223,8 +230,7 @@ class ReadTools:
                         "start": calendar_time(row.get("startDate")),
                         "end": calendar_time(row.get("endDate")),
                         "all_day": calendar_flag(row, "allDay"),
-                        "recurring": calendar_flag(row, "recurrenceMaster")
-                        or calendar_flag(row, "recurrenceException"),
+                        "recurring": calendar_recurring(row),
                     }
                     for row in rows
                     if row.get("pGuid") == calendar_id

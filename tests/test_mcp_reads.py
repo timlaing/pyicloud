@@ -236,6 +236,64 @@ async def test_calendar_boolean_flags_are_exposed() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("master", "exception", "expected"),
+    [(False, False, False), (True, False, True), (False, True, True)],
+)
+async def test_calendar_recurrence_flags_combine(
+    master: bool, exception: bool, expected: bool
+) -> None:
+    """Valid recurrence flag combinations project the combined boolean."""
+    client = MagicMock()
+    client.calendar.get_events.return_value = [
+        {
+            "guid": "E",
+            "pGuid": "C",
+            "title": "Event",
+            "recurrenceMaster": master,
+            "recurrenceException": exception,
+        }
+    ]
+    result = await ReadTools(owner_for(client)).events(
+        "C", "2026-01-01", "2026-01-01", 50
+    )
+    assert result.records[0]["recurring"] is expected
+
+
+@pytest.mark.asyncio
+async def test_calendar_recurrence_exception_is_validated_when_master() -> None:
+    """A truthy master must not short-circuit validation of the exception flag."""
+    client = MagicMock()
+    client.calendar.get_events.return_value = [
+        {
+            "guid": "E",
+            "pGuid": "C",
+            "title": "Event",
+            "recurrenceMaster": True,
+            "recurrenceException": "not-a-boolean",
+        }
+    ]
+    result = await ReadTools(owner_for(client)).events(
+        "C", "2026-01-01", "2026-01-01", 50
+    )
+    assert result.error == "upstream_failure"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["allDay", "recurrenceMaster", "recurrenceException"])
+async def test_calendar_non_boolean_flags_are_rejected(field: str) -> None:
+    """Stringified nested flags never become booleans in the projection."""
+    client = MagicMock()
+    client.calendar.get_events.return_value = [
+        {"guid": "E", "pGuid": "C", "title": "Event", field: "1"}
+    ]
+    result = await ReadTools(owner_for(client)).events(
+        "C", "2026-01-01", "2026-01-01", 50
+    )
+    assert result.error == "upstream_failure"
+
+
+@pytest.mark.asyncio
 async def test_reminder_structural_metadata_and_recurrence_are_exposed() -> None:
     """Parent links and user-owned structure are projected without bodies."""
     client = MagicMock()
