@@ -8,7 +8,7 @@ from typing import Annotated
 
 import typer
 
-from pyicloud.services.findmyiphone import MIN_REFRESH_INTERVAL_SECONDS
+from pyicloud.services.find_my.monitoring import MIN_REFRESH_INTERVAL_SECONDS
 
 from .context import COMMAND_OPTIONS_META_KEY, LogLevel
 from .output import OutputFormat
