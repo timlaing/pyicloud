@@ -294,6 +294,28 @@ async def test_calendar_non_boolean_flags_are_rejected(field: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_calendar_truncation_probe_is_not_validated() -> None:
+    """A malformed event beyond the limit proves truncation without failing."""
+    client = MagicMock()
+    client.calendar.get_events.return_value = [
+        {"guid": "E1", "pGuid": "C", "title": "First"},
+        {
+            "guid": "E2",
+            "pGuid": "C",
+            "title": "Second",
+            "recurrenceMaster": True,
+            "recurrenceException": "not-a-boolean",
+        },
+    ]
+    result = await ReadTools(owner_for(client)).events(
+        "C", "2026-01-01", "2026-01-01", 1
+    )
+    assert result.error is None
+    assert [row["id"] for row in result.records] == ["E1"]
+    assert not result.complete
+
+
+@pytest.mark.asyncio
 async def test_reminder_structural_metadata_and_recurrence_are_exposed() -> None:
     """Parent links and user-owned structure are projected without bodies."""
     client = MagicMock()

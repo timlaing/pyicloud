@@ -221,6 +221,14 @@ class ReadTools:
                 # The public Calendar API treats the end date as inclusive.
                 to_dt=datetime.combine(last, time()),
             )
+            # Bound the raw events before projecting: the extra event only
+            # proves truncation and never reaches the response.
+            page = list(
+                islice(
+                    (row for row in rows if row.get("pGuid") == calendar_id),
+                    limit + 1,
+                )
+            )
             return bounded_result(
                 (
                     {
@@ -232,10 +240,10 @@ class ReadTools:
                         "all_day": calendar_flag(row, "allDay"),
                         "recurring": calendar_recurring(row),
                     }
-                    for row in rows
-                    if row.get("pGuid") == calendar_id
+                    for row in page[:limit]
                 ),
                 limit,
+                complete=len(page) <= limit,
             )
 
         return await self.execute("calendar", limit, read)
