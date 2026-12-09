@@ -359,7 +359,7 @@ async def test_reminder_structural_metadata_and_recurrence_are_exposed() -> None
 
 
 @pytest.mark.asyncio
-async def test_reminder_recurrence_fails_closed_when_unresolved() -> None:
+async def test_reminder_recurrence_reports_unresolved_rules() -> None:
     """A referenced rule missing from the snapshot is not "no recurrence"."""
     client = MagicMock()
     client.reminders.lists.return_value = [RemindersList(id="List/L", title="List")]
@@ -376,7 +376,9 @@ async def test_reminder_recurrence_fails_closed_when_unresolved() -> None:
     )
     tools = ReadTools(owner_for(client))
     handle = (await tools.lists(50)).records[0]["handle"]
-    assert (await tools.reminders(handle, False, 50)).error == "upstream_failure"
+    result = await tools.reminders(handle, False, 50)
+    assert result.error is None
+    assert result.records[0]["recurrence"] == {"unavailable": True}
 
 
 @pytest.mark.asyncio
