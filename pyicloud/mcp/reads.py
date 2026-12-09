@@ -115,7 +115,7 @@ def reminder_recurrence(item: Any, snapshot: Any) -> dict[str, Any] | None:
             raise ToolFailure("upstream_failure") from None
     # References that did not resolve are not the same as no recurrence.
     if item.recurrence_rule_ids:
-        raise ToolFailure("upstream_failure")
+        return {"unavailable": True}
     return None
 
 

@@ -31,7 +31,9 @@ User-owned structure is included in metadata-only reads: calendar events carry
 `all_day` and `recurring`; reminders carry `parent_id`, `flagged`, `priority`,
 `start_date`, `all_day`, `completed_date` and a reduced `recurrence` object;
 notes carry `folder_id`, and `icloud_notes_folders` discovers folder ids and
-parent links. Folder discovery accepts a zero-based `offset`; a page reports
+parent links. `recurrence` is `null` when a reminder does not repeat and
+`{"unavailable": true}` when its attached rule was not returned in this page.
+Folder discovery accepts a zero-based `offset`; a page reports
 `complete: false` when more folders remain, so continue with `offset` increased
 by the returned record count. Bodies, descriptions, emails, phones and
 locations remain behind their existing content-consent gates.
