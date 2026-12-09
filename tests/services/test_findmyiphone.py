@@ -967,7 +967,8 @@ def test_refresh_client_with_reauth_authentication_failed(
         2 if forced_login else 1
     )
     mock_initialize.assert_not_called()
-    mock_resume.assert_not_called()
+    # Monitoring resumes even when the refresh fails.
+    mock_resume.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
@@ -1007,7 +1008,8 @@ def test_refresh_client_with_reauth_does_not_force_login_for_other_failures(
     mock_authenticate.assert_called_once_with()
     assert mock_refresh.call_args_list == [call(locate=False)] * 2
     assert mock_initialize.call_count == (failed_step == "initialize")
-    mock_resume.assert_not_called()
+    # Monitoring resumes even when the refresh fails.
+    mock_resume.assert_called_once_with()
 
 
 def test_refresh_client_with_reauth_with_locate(

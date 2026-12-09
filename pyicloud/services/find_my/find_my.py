@@ -189,11 +189,13 @@ class FindMyiPhoneServiceManager(BaseService):
         # the end unless the caller stopped monitoring.
         self._monitor.pause()
 
-        self.with_reauth(lambda: self._refresh_client(locate=locate))
-        # Initialize devices (including family devices if enabled)
-        self._initialize_devices(locate=locate)
-
-        self._monitor.resume()
+        try:
+            self.with_reauth(lambda: self._refresh_client(locate=locate))
+            # Initialize devices (including family devices if enabled)
+            self._initialize_devices(locate=locate)
+        finally:
+            # A failed refresh must not silently disable monitoring.
+            self._monitor.resume()
 
     def _refresh_client(self, locate: bool) -> None:
         """
