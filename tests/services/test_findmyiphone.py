@@ -1807,6 +1807,24 @@ def test_stop_callers_join_the_same_thread() -> None:
     assert not manager.monitor._stopping
 
 
+def test_stop_joins_a_live_monitor_and_clears_its_liveness() -> None:
+    """Stop joins the shared modelled monitor; a second stop has nothing to join."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    manager.monitor.start()
+    monitor = manager.monitor._thread
+    assert monitor is not None
+    assert monitor.is_alive()
+
+    manager.monitor.stop()
+
+    assert not monitor.is_alive()
+    assert not manager.monitor.is_running()
+    with patch.object(monitor, "join") as join:
+        manager.monitor.stop()
+    join.assert_not_called()
+
+
 def test_stop_monitor_without_a_thread_then_start_restarts() -> None:
     """Stopping a monitor that never started is a no-op."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
