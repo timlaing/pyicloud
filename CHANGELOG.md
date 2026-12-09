@@ -48,6 +48,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Removed
 
+- Move the Find My service into the `pyicloud.services.find_my` package and
+  remove the `pyicloud.services.findmyiphone` module. The
+  `pyicloud.AppleDevice`, `pyicloud.services.AppleDevice` and
+  `pyicloud.services.FindMyiPhoneServiceManager` imports are unchanged; only
+  the module path and the classes' `__module__` metadata changed.
 - Remove scheduled independent CodeQL scans, fork-PR quality-head resolution,
   the consolidated workflow automation test harness, Quality-gated publication
   with release-tag revalidation, and the consolidated Dependabot auto-merge
