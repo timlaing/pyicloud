@@ -289,14 +289,10 @@ async def test_notes_folders_exposes_stable_ids_and_parent_links() -> None:
         SimpleNamespace(id="Folder/B", name="Nested", parent_id="Folder/A"),
     ]
     result = await adapters(client).notes_folders(2)
-    assert [
-        {key: value for key, value in row.items() if key != "handle"}
-        for row in result.records
-    ] == [
+    assert result.records == [
         {"id": "Folder/A", "title": "Projects", "parent_id": None},
         {"id": "Folder/B", "title": "Nested", "parent_id": "Folder/A"},
     ]
-    assert all(row["handle"] for row in result.records)
     assert result.complete
     client.notes.get.assert_not_called()
 

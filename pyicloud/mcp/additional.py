@@ -394,7 +394,6 @@ class AdditionalReads:
                         truncated = True
                         break
                     records.append({
-                        "handle": self._store("note-folder", folder),
                         "id": text(folder.id),
                         "title": text(folder.name or ""),
                         "parent_id": text(folder.parent_id)
