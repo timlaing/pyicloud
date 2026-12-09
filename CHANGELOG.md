@@ -57,6 +57,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Stop the MCP `icloud_notes_folders` tool returning handles that no tool can
+  resolve, which evicted usable handles from the shared handle cache.
 - Stop the MCP `icloud_photos_albums` tool failing with `upstream_failure`
   for shared-stream libraries, which have no "All photos" album.
 - Keep MCP `icloud_reminders_list` reads within the per-call request budget:
