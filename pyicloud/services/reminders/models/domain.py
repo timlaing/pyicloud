@@ -265,8 +265,8 @@ class RecurrenceRule(ZonedRemindersRecord):
     reminder_id: str
     frequency: RecurrenceFrequency = RecurrenceFrequency.DAILY
     # An unrecognised upstream Frequency is kept as a status instead of being
-    # silently reported as daily.
-    frequency_invalid: bool = False
+    # silently reported as daily. It is internal state, so it is not serialized.
+    frequency_invalid: bool = Field(default=False, exclude=True, repr=False)
     interval: int = Field(default=1, ge=1)
     occurrence_count: int = Field(default=0, ge=0)  # 0 == infinite
     first_day_of_week: int = Field(default=0, ge=0, le=6)

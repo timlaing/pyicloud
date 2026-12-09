@@ -1121,6 +1121,18 @@ class TestRecurrenceFrequencyWireValues:
 
         assert rule.frequency == RecurrenceFrequency.DAILY
 
+    def test_invalid_frequency_status_is_internal(self) -> None:
+        """The invalid-frequency status stays readable but is not serialized."""
+        rule = RecurrenceRule(
+            id="RecurrenceRule/RR",
+            reminder_id="Reminder/R",
+            frequency_invalid=True,
+        )
+
+        assert rule.frequency_invalid
+        assert "frequency_invalid" not in rule.model_dump()
+        assert "frequency_invalid" not in repr(rule)
+
     def test_daily_rule_writes_wire_zero(self) -> None:
         """A daily rule writes Frequency=0 rather than dropping the update."""
         api, raw = _write_api()
