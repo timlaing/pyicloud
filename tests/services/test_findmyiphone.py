@@ -1719,6 +1719,21 @@ def test_stop_joins_every_stopping_thread() -> None:
     assert not manager.monitor._stopping
 
 
+def test_monitor_callback_requests_stop_without_joining() -> None:
+    """A callback stop asks other monitors to finish instead of joining them."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    callback_thread = MonitoringThread(interval=30, callback=lambda locate: None)
+    other = MagicMock(spec=MonitoringThread)
+    manager.monitor._stopping = {other, callback_thread}
+
+    with patch.object(threading, "current_thread", return_value=callback_thread):
+        manager.monitor.stop()
+
+    other.request_stop.assert_called_once_with()
+    other.stop.assert_not_called()
+
+
 def test_stop_callers_join_the_same_thread() -> None:
     """A second stop joins the thread the first stop already detached."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):

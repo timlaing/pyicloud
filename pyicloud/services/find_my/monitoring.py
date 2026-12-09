@@ -68,9 +68,13 @@ class MonitoringThread(threading.Thread):
                     _LOGGER.debug("FindMyiPhone monitor thread error: %s", exc)
                 self._next_event = datetime.now() + timedelta(seconds=self._interval)
 
+    def request_stop(self) -> None:
+        """Ask the monitor to finish without waiting for its join."""
+        self._stop_event.set()
+
     def stop(self) -> None:
         """Stop the monitor thread."""
-        self._stop_event.set()
+        self.request_stop()
         if self is not threading.current_thread() and self.is_alive():
             self.join()
 
@@ -160,6 +164,12 @@ class MonitoringThreadManager:
                     self._stopping.add(thread)
         with self._stopping_lock:
             stopping = [item for item in self._stopping if item is not current]
+        if isinstance(current, MonitoringThread):
+            # A monitor callback must never join another monitor: two callbacks
+            # could otherwise wait on each other.
+            for item in stopping:
+                item.request_stop()
+            return
         # Join outside both locks so the monitor callback can still take them.
         for item in stopping:
             item.stop()
