@@ -714,7 +714,9 @@ class NotesService(BaseService):
                 note.recordName, name, "Attachment", record
             )
             aliases = self._attachment_aliases(attachment, name)
-            if aliases[-1] == identifier:
+            # The body identifier may be either the record name or the logical
+            # AttachmentIdentifier; the export datasource indexes both.
+            if identifier in aliases:
                 matches.append(attachment)
         if seen != names.keys() or len(matches) != 1:
             raise NotesError(_UNVERIFIED_LOCKED_ATTACHMENT)

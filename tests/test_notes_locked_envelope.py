@@ -54,6 +54,7 @@ from pyicloud.services.notes.protobuf import notes_pb2
         "duplicate-record",
         "ambiguous-alias",
         "wrong-alias",
+        "record-name-alias",
         "wrong-uti",
     ],
 )
@@ -71,7 +72,9 @@ def test_download_locked_attachment(case: str, monkeypatch: pytest.MonkeyPatch) 
     asset = _plist(
         _encrypted_archive(image if case != "bad-image" else b"not an image")
     )
-    image_name = "image" if case == "jpeg" else "Attachment/IMAGE"
+    image_name = (
+        "image" if case in {"jpeg", "record-name-alias"} else "Attachment/IMAGE"
+    )
     payloads: list[dict[str, Any]] = [
         {
             "recordName": "note",
@@ -114,10 +117,12 @@ def test_download_locked_attachment(case: str, monkeypatch: pytest.MonkeyPatch) 
         },
     ]
     refs = payloads[0]["fields"]["Attachments"]["value"]
-    if image_name != "image":
+    if image_name != "image" or case == "record-name-alias":
         payloads[1]["fields"]["AttachmentIdentifier"] = {
             "type": "STRING",
-            "value": "other" if case == "wrong-alias" else "image",
+            "value": "other"
+            if case in {"wrong-alias", "record-name-alias"}
+            else "image",
         }
     if case == "missing-reference":
         refs.clear()
@@ -147,7 +152,7 @@ def test_download_locked_attachment(case: str, monkeypatch: pytest.MonkeyPatch) 
         "pyicloud.services.notes.service.download_locked_asset", download
     )
     args = ("note", "unlinked" if case == "unlinked" else "image")
-    if case in {"jpeg", "png"}:
+    if case in {"jpeg", "png", "record-name-alias"}:
         assert (
             service.download_locked_attachment(*args, password="synthetic passphrase")
             == image
@@ -158,7 +163,7 @@ def test_download_locked_attachment(case: str, monkeypatch: pytest.MonkeyPatch) 
     if case not in {"unlinked", "missing-reference", "wrong-reference-zone"}:
         assert lookup.call_args_list[1].args == ([ref["recordName"] for ref in refs],)
     assert download.call_count == int(
-        case in {"jpeg", "png", "bad-image", "bad-archive"}
+        case in {"jpeg", "png", "record-name-alias", "bad-image", "bad-archive"}
     )
 
 
