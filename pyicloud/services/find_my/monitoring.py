@@ -171,10 +171,13 @@ class MonitoringThreadManager:
                 item.request_stop()
             return
         # Join outside both locks so the monitor callback can still take them.
-        for item in stopping:
-            item.stop()
+        while stopping:
+            for item in stopping:
+                item.stop()
+                with self._stopping_lock:
+                    self._stopping.discard(item)
             with self._stopping_lock:
-                self._stopping.discard(item)
+                stopping = [item for item in self._stopping if item is not current]
 
     def stopped(self) -> bool:
         """Check if the monitor thread has been stopped."""

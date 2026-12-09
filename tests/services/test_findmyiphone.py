@@ -1734,6 +1734,25 @@ def test_monitor_callback_requests_stop_without_joining() -> None:
     other.stop.assert_not_called()
 
 
+def test_external_stop_joins_monitors_detached_during_the_join() -> None:
+    """A monitor detached while joining is joined before stop returns."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    first, second = MagicMock(), MagicMock()
+    manager.monitor._stopping = {first}
+
+    def detach_second() -> None:
+        manager.monitor._stopping.add(second)
+
+    first.stop.side_effect = detach_second
+
+    manager.monitor.stop()
+
+    first.stop.assert_called_once_with()
+    second.stop.assert_called_once_with()
+    assert not manager.monitor._stopping
+
+
 def test_stop_callers_join_the_same_thread() -> None:
     """A second stop joins the thread the first stop already detached."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
