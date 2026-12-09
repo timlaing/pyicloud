@@ -1697,11 +1697,26 @@ def test_stop_from_the_stopping_thread_returns_without_joining() -> None:
     """The thread already being joined cannot join itself."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
         manager = _make_manager(refresh_interval=30)
-    manager.monitor._stopping = threading.current_thread()  # type: ignore[assignment]
+    stopping = {threading.current_thread()}
+    manager.monitor._stopping = stopping  # type: ignore[assignment]
 
     manager.monitor.stop()
 
-    assert manager.monitor._stopping is threading.current_thread()
+    assert manager.monitor._stopping == stopping
+
+
+def test_stop_joins_every_stopping_thread() -> None:
+    """A stop joins all threads already being stopped, not just the newest."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    first, second = MagicMock(), MagicMock()
+    manager.monitor._stopping = {first, second}
+
+    manager.monitor.stop()
+
+    first.stop.assert_called_once_with()
+    second.stop.assert_called_once_with()
+    assert not manager.monitor._stopping
 
 
 def test_stop_callers_join_the_same_thread() -> None:
@@ -1723,7 +1738,7 @@ def test_stop_callers_join_the_same_thread() -> None:
     manager.monitor.stop()
 
     assert joins == [0, 1]
-    assert manager.monitor._stopping is None
+    assert not manager.monitor._stopping
 
 
 def test_stop_monitor_without_a_thread_then_start_restarts() -> None:

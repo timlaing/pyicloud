@@ -92,7 +92,7 @@ class MonitoringThreadManager:
         self._callback: Callable[[bool], None] = callback
         self._locate: bool = locate
         self._thread: MonitoringThread | None = None
-        self._stopping: MonitoringThread | None = None
+        self._stopping: set[MonitoringThread] = set()
         self._stopped_by_caller: bool = False
         self._thread_lock: threading.Lock = threading.Lock()
         self._stopping_lock: threading.Lock = threading.Lock()
@@ -149,25 +149,22 @@ class MonitoringThreadManager:
         if self._interval is None:
             return
 
-        thread: MonitoringThread | None
+        current = threading.current_thread()
         with self._thread_lock:
             thread = self._thread
             if thread is not None:
-                if thread is threading.current_thread():
+                if thread is current:
                     return
                 self._thread = None
-            with self._stopping_lock:
-                if thread is not None:
-                    self._stopping = thread
-                else:
-                    thread = self._stopping
-                    if thread is None or thread is threading.current_thread():
-                        return
-        # Join outside both locks so the monitor callback can still take them.
-        thread.stop()
+                with self._stopping_lock:
+                    self._stopping.add(thread)
         with self._stopping_lock:
-            if self._stopping is thread:
-                self._stopping = None
+            stopping = [item for item in self._stopping if item is not current]
+        # Join outside both locks so the monitor callback can still take them.
+        for item in stopping:
+            item.stop()
+            with self._stopping_lock:
+                self._stopping.discard(item)
 
     def stopped(self) -> bool:
         """Check if the monitor thread has been stopped."""
