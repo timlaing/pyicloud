@@ -211,6 +211,9 @@ class FindMyiPhoneServiceManager(BaseService):
         """
         with self._refresh_lock:
             self._refresh_client_once(locate=locate)
+        # A successful refresh proves the session recovered, whether it ran from
+        # the monitor or a data call.
+        self._refresh_failed = False
 
     def _refresh_client_once(self, locate: bool) -> None:
         """Request one FMIP refresh and apply the response state."""

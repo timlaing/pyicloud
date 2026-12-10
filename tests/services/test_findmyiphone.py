@@ -1671,11 +1671,9 @@ def test_a_failed_refresh_keeps_reads_retrying() -> None:
     assert manager.monitor.is_running()
     assert not manager.is_alive
 
-    with (
-        patch.object(manager, "_refresh_client"),
-        patch.object(manager, "_initialize_devices"),
-    ):
-        manager.refresh()
+    # The monitor's own successful refresh clears the failure state.
+    with patch.object(manager, "_refresh_client_once"):
+        manager._refresh_client(locate=False)
 
     assert manager.is_alive
     manager.monitor.stop()
