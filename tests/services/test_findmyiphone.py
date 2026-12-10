@@ -967,7 +967,8 @@ def test_refresh_client_with_reauth_authentication_failed(
         2 if forced_login else 1
     )
     mock_initialize.assert_not_called()
-    mock_resume.assert_not_called()
+    # Monitoring resumes even when the refresh fails.
+    mock_resume.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
@@ -1007,7 +1008,8 @@ def test_refresh_client_with_reauth_does_not_force_login_for_other_failures(
     mock_authenticate.assert_called_once_with()
     assert mock_refresh.call_args_list == [call(locate=False)] * 2
     assert mock_initialize.call_count == (failed_step == "initialize")
-    mock_resume.assert_not_called()
+    # Monitoring resumes even when the refresh fails.
+    mock_resume.assert_called_once_with()
 
 
 def test_refresh_client_with_reauth_with_locate(
@@ -1650,6 +1652,36 @@ def test_stop_monitor_is_idempotent_and_a_refresh_keeps_it_stopped() -> None:
 
     mock_start.assert_not_called()
     assert manager.monitor._thread is None
+
+
+def test_a_failed_refresh_keeps_reads_retrying() -> None:
+    """A failed refresh resumes monitoring but leaves reads retrying."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    manager.monitor.start()
+    assert manager.is_alive
+
+    with (
+        patch.object(manager, "_refresh_client", side_effect=RuntimeError("boom")),
+        patch.object(manager, "_initialize_devices"),
+        pytest.raises(RuntimeError),
+    ):
+        manager.refresh()
+
+    assert manager.monitor.is_running()
+    assert not manager.is_alive
+
+    # An empty monitor response does not restore device state.
+    with patch.object(manager, "_refresh_client_once", return_value=False):
+        manager._refresh_client(locate=False)
+    assert not manager.is_alive
+
+    # The monitor's own successful refresh clears the failure state.
+    with patch.object(manager, "_refresh_client_once", return_value=True):
+        manager._refresh_client(locate=False)
+
+    assert manager.is_alive
+    manager.monitor.stop()
 
 
 def test_explicit_start_clears_a_stop() -> None:
