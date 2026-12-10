@@ -81,6 +81,9 @@ class FindMyiPhoneServiceManager(BaseService):
         )
 
         self._initialized = False
+        # Set when the last refresh raised: monitoring stays active, but reads
+        # must not trust the cached devices as live.
+        self._refresh_failed = False
         # Serializes refreshes: the locating monitor and explicit refreshes
         # can overlap in flight, and an older response must not overwrite
         # newer server context or device state.
@@ -189,12 +192,16 @@ class FindMyiPhoneServiceManager(BaseService):
         # the end unless the caller stopped monitoring.
         self._monitor.pause()
 
+        failed = True
         try:
             self.with_reauth(lambda: self._refresh_client(locate=locate))
             # Initialize devices (including family devices if enabled)
             self._initialize_devices(locate=locate)
+            failed = False
         finally:
-            # A failed refresh must not silently disable monitoring.
+            # A failed refresh must not silently disable monitoring, but it must
+            # also not mask the failure from later reads.
+            self._refresh_failed = failed
             self._monitor.resume()
 
     def _refresh_client(self, locate: bool) -> None:
@@ -310,7 +317,7 @@ class FindMyiPhoneServiceManager(BaseService):
         """
         if self._monitor.interval is None:
             return self._initialized
-        return self._monitor.is_running()
+        return self._monitor.is_running() and not self._refresh_failed
 
     @property
     def devices(self) -> "MappingProxyType[str, AppleDevice]":

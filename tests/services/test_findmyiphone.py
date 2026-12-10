@@ -1654,6 +1654,33 @@ def test_stop_monitor_is_idempotent_and_a_refresh_keeps_it_stopped() -> None:
     assert manager.monitor._thread is None
 
 
+def test_a_failed_refresh_keeps_reads_retrying() -> None:
+    """A failed refresh resumes monitoring but leaves reads retrying."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    manager.monitor.start()
+    assert manager.is_alive
+
+    with (
+        patch.object(manager, "_refresh_client", side_effect=RuntimeError("boom")),
+        patch.object(manager, "_initialize_devices"),
+        pytest.raises(RuntimeError),
+    ):
+        manager.refresh()
+
+    assert manager.monitor.is_running()
+    assert not manager.is_alive
+
+    with (
+        patch.object(manager, "_refresh_client"),
+        patch.object(manager, "_initialize_devices"),
+    ):
+        manager.refresh()
+
+    assert manager.is_alive
+    manager.monitor.stop()
+
+
 def test_explicit_start_clears_a_stop() -> None:
     """Starting the monitor after a stop restarts it."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
