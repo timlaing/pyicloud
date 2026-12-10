@@ -694,59 +694,8 @@ class PyiCloudService:
         if self._password_raw is None:
             raise PyiCloudFailedLoginException("No password set")
 
-        auth_headers = self._get_auth_headers()
-
-        response: Response = self.session.get(
-            f"{self._auth_endpoint}/authorize/signin",
-            params={
-                "frame_id": auth_headers["X-Apple-OAuth-State"],
-                "skVersion": "7",
-                "iframeid": auth_headers["X-Apple-OAuth-State"],
-                "client_id": auth_headers["X-Apple-Widget-Key"],
-                "response_type": auth_headers["X-Apple-OAuth-Response-Type"],
-                "redirect_uri": auth_headers["X-Apple-OAuth-Redirect-URI"],
-                "response_mode": auth_headers["X-Apple-OAuth-Response-Mode"],
-                "state": auth_headers["X-Apple-OAuth-State"],
-                "authVersion": "latest",
-            },
-        )
-        response.raise_for_status()
-
         srp_password: SrpPassword = SrpPassword(self._password_raw)
-        srp.rfc5054_enable()
-        srp.no_username_in_x()
-        try:
-            usr = srp.User(
-                self.account_name,
-                srp_password,
-                hash_alg=srp.SHA256,
-                ng_type=srp.NG_2048,
-            )
-            uname, A = usr.start_authentication()  # pylint: disable=invalid-name
-            data: dict[str, Any] = {
-                "a": b64_encode(A),
-                ACCOUNT_NAME: uname,
-                "protocols": [protocol.value for protocol in SrpProtocolType],
-            }
-
-            response = self.session.post(
-                f"{self._auth_endpoint}/signin/init",
-                json=data,
-                headers=self._get_auth_headers(),
-            )
-            response.raise_for_status()
-        except PyiCloudConnectionException:
-            # Not a credentials problem; let it through as itself.
-            raise
-        except (
-            PyiCloudAPIResponseException,
-            HTTPError,
-            PyiCloudPasswordException,
-        ) as error:
-            if _is_server_error(error):
-                raise
-            msg = "Failed to initiate srp authentication."
-            raise PyiCloudFailedLoginException(msg, error) from error
+        usr, uname, data, response = self._srp_begin(srp_password)
 
         body: dict[str, Any] = response.json()
         salt: bytes = base64.b64decode(body["salt"])
@@ -774,6 +723,68 @@ class PyiCloudService:
         if pause_2fa:
             data["pause2FA"] = True
 
+        return self._srp_complete(data, pause_2fa)
+
+    def _srp_begin(
+        self, srp_password: SrpPassword
+    ) -> tuple[Any, str, dict[str, Any], Response]:
+        """Open the SRP exchange and return the init payload and response."""
+        auth_headers = self._get_auth_headers()
+
+        response: Response = self.session.get(
+            f"{self._auth_endpoint}/authorize/signin",
+            params={
+                "frame_id": auth_headers["X-Apple-OAuth-State"],
+                "skVersion": "7",
+                "iframeid": auth_headers["X-Apple-OAuth-State"],
+                "client_id": auth_headers["X-Apple-Widget-Key"],
+                "response_type": auth_headers["X-Apple-OAuth-Response-Type"],
+                "redirect_uri": auth_headers["X-Apple-OAuth-Redirect-URI"],
+                "response_mode": auth_headers["X-Apple-OAuth-Response-Mode"],
+                "state": auth_headers["X-Apple-OAuth-State"],
+                "authVersion": "latest",
+            },
+        )
+        response.raise_for_status()
+
+        srp.rfc5054_enable()
+        srp.no_username_in_x()
+        try:
+            usr = srp.User(
+                self.account_name,
+                srp_password,
+                hash_alg=srp.SHA256,
+                ng_type=srp.NG_2048,
+            )
+            uname, a_public = usr.start_authentication()
+            data: dict[str, Any] = {
+                "a": b64_encode(a_public),
+                ACCOUNT_NAME: uname,
+                "protocols": [protocol.value for protocol in SrpProtocolType],
+            }
+
+            response = self.session.post(
+                f"{self._auth_endpoint}/signin/init",
+                json=data,
+                headers=self._get_auth_headers(),
+            )
+            response.raise_for_status()
+        except PyiCloudConnectionException:
+            # Not a credentials problem; let it through as itself.
+            raise
+        except (
+            PyiCloudAPIResponseException,
+            HTTPError,
+            PyiCloudPasswordException,
+        ) as error:
+            if _is_server_error(error):
+                raise
+            msg = "Failed to initiate srp authentication."
+            raise PyiCloudFailedLoginException(msg, error) from error
+        return usr, uname, data, response
+
+    def _srp_complete(self, data: dict[str, Any], pause_2fa: bool) -> bool:
+        """Post the SRP proof and handle 2FA, returning a paused-login result."""
         try:
             self.session.post(
                 f"{self._auth_endpoint}/signin/complete",

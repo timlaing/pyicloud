@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from typing import Any, Literal, TypeVar, cast
 
@@ -49,6 +49,20 @@ class ListDiscoveryState:
     """Completion outcome owned by one list discovery, never shared by iterators."""
 
     complete: bool = True
+
+
+@dataclass
+class _ListRecords:
+    """Compound records gathered while paging one reminder list."""
+
+    reminders: dict[str, Reminder] = field(default_factory=dict)
+    alarms: dict[str, Alarm] = field(default_factory=dict)
+    triggers: dict[str, LocationTrigger | DateTrigger | VehicleTrigger] = field(
+        default_factory=dict
+    )
+    attachments: dict[str, Attachment] = field(default_factory=dict)
+    hashtags: dict[str, Hashtag] = field(default_factory=dict)
+    recurrence_rules: dict[str, RecurrenceRule] = field(default_factory=dict)
 
 
 class RemindersReadAPI:
@@ -433,13 +447,75 @@ class RemindersReadAPI:
             ],
         )
 
-        reminders_map: dict[str, Reminder] = {}
-        alarms: dict[str, Alarm] = {}
-        triggers: dict[str, LocationTrigger | DateTrigger | VehicleTrigger] = {}
-        attachments: dict[str, Attachment] = {}
-        hashtags: dict[str, Hashtag] = {}
-        recurrence_rules: dict[str, RecurrenceRule] = {}
+        collected = self._collect_list_records(
+            query,
+            list_id,
+            results_limit=results_limit,
+            max_reminders=max_reminders,
+            scope=scope,
+            zone_name=zone_name,
+            zone_owner=zone_owner,
+            download_assets=download_assets,
+        )
 
+        scoped_reminders = [
+            reminder
+            for reminder in collected.reminders.values()
+            if reminder.list_id == list_id
+        ]
+        scoped_reminder_ids = {reminder.id for reminder in scoped_reminders}
+
+        scoped_alarms = self._scope_related_records(
+            collected.alarms,
+            relation_getter=lambda alarm: alarm.reminder_id,
+            allowed_ids=scoped_reminder_ids,
+        )
+        scoped_alarm_ids = set(scoped_alarms.keys())
+
+        scoped_triggers = self._scope_related_records(
+            collected.triggers,
+            relation_getter=lambda trigger: trigger.alarm_id,
+            allowed_ids=scoped_alarm_ids,
+        )
+        scoped_attachments = self._scope_related_records(
+            collected.attachments,
+            relation_getter=lambda attachment: attachment.reminder_id,
+            allowed_ids=scoped_reminder_ids,
+        )
+        scoped_hashtags = self._scope_related_records(
+            collected.hashtags,
+            relation_getter=lambda hashtag: hashtag.reminder_id,
+            allowed_ids=scoped_reminder_ids,
+        )
+        scoped_recurrence_rules = self._scope_related_records(
+            collected.recurrence_rules,
+            relation_getter=lambda recurrence_rule: recurrence_rule.reminder_id,
+            allowed_ids=scoped_reminder_ids,
+        )
+
+        return ListRemindersResult(
+            reminders=scoped_reminders,
+            alarms=scoped_alarms,
+            triggers=scoped_triggers,
+            attachments=scoped_attachments,
+            hashtags=scoped_hashtags,
+            recurrence_rules=scoped_recurrence_rules,
+        )
+
+    def _collect_list_records(
+        self,
+        query: CKQueryObject,
+        list_id: str,
+        *,
+        results_limit: int,
+        max_reminders: int | None,
+        scope: str,
+        zone_name: str,
+        zone_owner: str | None,
+        download_assets: bool,
+    ) -> _ListRecords:
+        """Page the compound query, ingesting every related record type."""
+        collected = _ListRecords()
         continuation: str | None = None
         while True:
             raw = (
@@ -464,70 +540,40 @@ class RemindersReadAPI:
                     continue
                 self._ingest_compound_record(
                     rec,
-                    reminders_map=reminders_map,
-                    alarms=alarms,
-                    triggers=triggers,
-                    attachments=attachments,
-                    hashtags=hashtags,
-                    recurrence_rules=recurrence_rules,
+                    reminders_map=collected.reminders,
+                    alarms=collected.alarms,
+                    triggers=collected.triggers,
+                    attachments=collected.attachments,
+                    hashtags=collected.hashtags,
+                    recurrence_rules=collected.recurrence_rules,
                     download_assets=download_assets,
                 )
 
             continuation = resp.continuationMarker
             if not continuation:
                 break
-            if max_reminders is not None and (
-                sum(
-                    1
-                    for reminder in reminders_map.values()
-                    if reminder.list_id == list_id and not reminder.deleted
-                )
-                >= max_reminders
+            if self._reminder_limit_reached(
+                collected.reminders, list_id, max_reminders
             ):
                 break
+        return collected
 
-        scoped_reminders = [
-            reminder
-            for reminder in reminders_map.values()
-            if reminder.list_id == list_id
-        ]
-        scoped_reminder_ids = {reminder.id for reminder in scoped_reminders}
-
-        scoped_alarms = self._scope_related_records(
-            alarms,
-            relation_getter=lambda alarm: alarm.reminder_id,
-            allowed_ids=scoped_reminder_ids,
-        )
-        scoped_alarm_ids = set(scoped_alarms.keys())
-
-        scoped_triggers = self._scope_related_records(
-            triggers,
-            relation_getter=lambda trigger: trigger.alarm_id,
-            allowed_ids=scoped_alarm_ids,
-        )
-        scoped_attachments = self._scope_related_records(
-            attachments,
-            relation_getter=lambda attachment: attachment.reminder_id,
-            allowed_ids=scoped_reminder_ids,
-        )
-        scoped_hashtags = self._scope_related_records(
-            hashtags,
-            relation_getter=lambda hashtag: hashtag.reminder_id,
-            allowed_ids=scoped_reminder_ids,
-        )
-        scoped_recurrence_rules = self._scope_related_records(
-            recurrence_rules,
-            relation_getter=lambda recurrence_rule: recurrence_rule.reminder_id,
-            allowed_ids=scoped_reminder_ids,
-        )
-
-        return ListRemindersResult(
-            reminders=scoped_reminders,
-            alarms=scoped_alarms,
-            triggers=scoped_triggers,
-            attachments=scoped_attachments,
-            hashtags=scoped_hashtags,
-            recurrence_rules=scoped_recurrence_rules,
+    @staticmethod
+    def _reminder_limit_reached(
+        reminders: dict[str, Reminder],
+        list_id: str,
+        max_reminders: int | None,
+    ) -> bool:
+        """Whether enough live reminders were read to stop paging."""
+        if max_reminders is None:
+            return False
+        return (
+            sum(
+                1
+                for reminder in reminders.values()
+                if reminder.list_id == list_id and not reminder.deleted
+            )
+            >= max_reminders
         )
 
     def alarms_for(self, reminder: Reminder) -> list[AlarmWithTrigger]:  # noqa: S3776
