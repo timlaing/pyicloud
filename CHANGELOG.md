@@ -63,6 +63,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Reject a recurrence rule with an unrecognised upstream frequency in the
+  Reminders CLI instead of displaying it as daily.
 - Stop the MCP `icloud_notes_folders` tool returning handles that no tool can
   resolve, which evicted usable handles from the shared handle cache.
 - Stop the MCP reminders read failing when a reminder's recurrence rule was
