@@ -27,7 +27,7 @@
     "label": "service: findmyiphone",
     "description": "iCloud findmyiphone service",
     "text": "\\b(?:findmyiphone|find my (?:iphone|devices?))\\b",
-    "paths": "^(?:pyicloud/services/findmyiphone(?:[/.]|_)|tests/(?:services/)?(?:test_(?:cov_)?findmyiphone(?:[_.])|(?:fixtures|const)/findmyiphone(?:[/.]))|docs/services/devices\\.md$)"
+    "paths": "^(?:pyicloud/services/find_my(?:[/.]|_)|tests/(?:services/)?(?:test_(?:cov_)?findmyiphone(?:[_.])|(?:fixtures|const)/findmyiphone(?:[/.]))|docs/services/devices\\.md$)"
   },
   {
     "label": "service: hidemyemail",
