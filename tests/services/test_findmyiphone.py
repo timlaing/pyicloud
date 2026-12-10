@@ -1697,11 +1697,60 @@ def test_stop_from_the_stopping_thread_returns_without_joining() -> None:
     """The thread already being joined cannot join itself."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
         manager = _make_manager(refresh_interval=30)
-    manager.monitor._stopping = threading.current_thread()  # type: ignore[assignment]
+    stopping = {threading.current_thread()}
+    manager.monitor._stopping = stopping  # type: ignore[assignment]
 
     manager.monitor.stop()
 
-    assert manager.monitor._stopping is threading.current_thread()
+    assert manager.monitor._stopping == stopping
+
+
+def test_stop_joins_every_stopping_thread() -> None:
+    """A stop joins all threads already being stopped, not just the newest."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    first, second = MagicMock(), MagicMock()
+    manager.monitor._stopping = {first, second}
+
+    manager.monitor.stop()
+
+    first.stop.assert_called_once_with()
+    second.stop.assert_called_once_with()
+    assert not manager.monitor._stopping
+
+
+def test_monitor_callback_requests_stop_without_joining() -> None:
+    """A callback stop asks other monitors to finish instead of joining them."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    callback_thread = MonitoringThread(interval=30, callback=lambda locate: None)
+    other = MagicMock(spec=MonitoringThread)
+    manager.monitor._stopping = {other, callback_thread}
+
+    with patch.object(threading, "current_thread", return_value=callback_thread):
+        manager.monitor.stop()
+
+    other.request_stop.assert_called_once_with()
+    other.stop.assert_not_called()
+
+
+def test_external_stop_joins_monitors_detached_during_the_join() -> None:
+    """A monitor detached while joining is joined before stop returns."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    first, second = MagicMock(), MagicMock()
+    manager.monitor._stopping = {first}
+
+    def detach_second() -> None:
+        manager.monitor._stopping.add(second)
+
+    first.stop.side_effect = detach_second
+
+    manager.monitor.stop()
+
+    first.stop.assert_called_once_with()
+    second.stop.assert_called_once_with()
+    assert not manager.monitor._stopping
 
 
 def test_stop_callers_join_the_same_thread() -> None:
@@ -1723,7 +1772,7 @@ def test_stop_callers_join_the_same_thread() -> None:
     manager.monitor.stop()
 
     assert joins == [0, 1]
-    assert manager.monitor._stopping is None
+    assert not manager.monitor._stopping
 
 
 def test_stop_monitor_without_a_thread_then_start_restarts() -> None:
