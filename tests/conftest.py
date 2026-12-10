@@ -766,13 +766,28 @@ def mock_service_with_cookies(
 
 @pytest.fixture(autouse=True, scope="session")
 def mock_thread() -> Iterator[Any]:
-    """Mock threading.Thread to prevent actual thread creation during tests."""
+    """Mock threading.Thread to prevent actual thread creation during tests.
+
+    ``MonitoringThread`` subclasses the real ``Thread`` before this patch
+    applies, so its lifecycle is modelled explicitly: ``start`` marks the
+    thread alive, ``join`` marks it dead and ``is_alive`` reports that state.
+    No OS thread is ever created.
+    """
+
+    def start(thread: Any) -> None:
+        thread._test_alive = True
+
+    def join(thread: Any, *_: Any) -> None:
+        thread._test_alive = False
+
+    def is_alive(thread: Any) -> bool:
+        return bool(getattr(thread, "_test_alive", False))
+
     monitor = "pyicloud.services.find_my.monitoring.MonitoringThread"
     with (
         patch("threading.Thread") as mock_thread_class,
-        # MonitoringThread subclasses the real Thread before this patch applies.
-        patch(f"{monitor}.start"),
-        patch(f"{monitor}.join"),
-        patch(f"{monitor}.is_alive", return_value=True),
+        patch(f"{monitor}.start", start),
+        patch(f"{monitor}.join", join),
+        patch(f"{monitor}.is_alive", is_alive),
     ):
         yield mock_thread_class

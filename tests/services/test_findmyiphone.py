@@ -2,6 +2,7 @@
 
 # pylint: disable=protected-access
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 import threading
 from typing import Any
@@ -21,6 +22,13 @@ from pyicloud.exceptions import (
 from pyicloud.services.find_my import AppleDevice, FindMyiPhoneServiceManager
 from pyicloud.services.find_my.monitoring import MonitoringThread
 from tests.const.const_findmyiphone import FMI_FAMILY_WORKING
+
+
+class _RealThread(threading.Thread):
+    """A thread that stays real while the session fixture patches threading.Thread."""
+
+    def __init__(self, action: Callable[[], None]) -> None:
+        super().__init__(target=action, daemon=True)
 
 
 def test_devices(pyicloud_service_working: PyiCloudService) -> None:
@@ -1785,6 +1793,42 @@ def test_external_stop_joins_monitors_detached_during_the_join() -> None:
     assert not manager.monitor._stopping
 
 
+def test_external_stop_waits_for_a_pending_join() -> None:
+    """A second external stop does not return while the first join is pending."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    joining = threading.Event()
+    release = threading.Event()
+    second_returned = threading.Event()
+    slow = MagicMock()
+
+    def blocking_stop() -> None:
+        joining.set()
+        release.wait(1)
+
+    slow.stop.side_effect = blocking_stop
+    manager.monitor._thread = slow
+
+    first = _RealThread(manager.monitor.stop)
+    first.start()
+    try:
+        assert joining.wait(0.5)
+
+        def second_stop() -> None:
+            manager.monitor.stop()
+            second_returned.set()
+
+        second = _RealThread(second_stop)
+        second.start()
+        assert not second_returned.wait(0.2)
+        release.set()
+        first.join(1)
+        second.join(1)
+        assert second_returned.is_set()
+    finally:
+        release.set()
+
+
 def test_stop_callers_join_the_same_thread() -> None:
     """A second stop joins the thread the first stop already detached."""
     with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
@@ -1805,6 +1849,24 @@ def test_stop_callers_join_the_same_thread() -> None:
 
     assert joins == [0, 1]
     assert not manager.monitor._stopping
+
+
+def test_stop_joins_a_live_monitor_and_clears_its_liveness() -> None:
+    """Stop joins the shared modelled monitor; a second stop has nothing to join."""
+    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
+        manager = _make_manager(refresh_interval=30)
+    manager.monitor.start()
+    monitor = manager.monitor._thread
+    assert monitor is not None
+    assert monitor.is_alive()
+
+    manager.monitor.stop()
+
+    assert not monitor.is_alive()
+    assert not manager.monitor.is_running()
+    with patch.object(monitor, "join") as join:
+        manager.monitor.stop()
+    join.assert_not_called()
 
 
 def test_stop_monitor_without_a_thread_then_start_restarts() -> None:
