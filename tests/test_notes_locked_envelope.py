@@ -417,7 +417,8 @@ def test_read_locked_note(
     if operation == "render":
         if case in {"zlib", "gzip", "raw", "attachments"}:
             html = service.render_note("locked-note", password=password)
-            assert "<" in html and "Synthetic text" in html
+            assert "<" in html
+            assert "Synthetic text" in html
         else:
             with pytest.raises(NoteLockedError):
                 service.render_note("locked-note", password=password)
@@ -609,10 +610,8 @@ def test_locked_note_edit(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     assert b"New body" not in rewritten
     parsed = parse_locked_note_envelope(rewritten)
     original = parse_locked_note_envelope(_plist(archive))
-    assert (
-        parsed.metadata == original.metadata
-        and parsed.wrapped_key == original.wrapped_key
-    )
+    assert parsed.metadata == original.metadata
+    assert parsed.wrapped_key == original.wrapped_key
     assert parsed.encrypted_data[-48:-16] != original.encrypted_data[-48:-16]
     decrypted = decrypt_locked_note_body(rewritten, "synthetic passphrase")
     assert b"New body" in zlib.decompress(decrypted)
