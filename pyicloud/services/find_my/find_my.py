@@ -81,6 +81,9 @@ class FindMyiPhoneServiceManager(BaseService):
         )
 
         self._initialized = False
+        # Set when the last refresh raised: monitoring stays active, but reads
+        # must not trust the cached devices as live.
+        self._refresh_failed = False
         # Serializes refreshes: the locating monitor and explicit refreshes
         # can overlap in flight, and an older response must not overwrite
         # newer server context or device state.
@@ -189,11 +192,17 @@ class FindMyiPhoneServiceManager(BaseService):
         # the end unless the caller stopped monitoring.
         self._monitor.pause()
 
-        self.with_reauth(lambda: self._refresh_client(locate=locate))
-        # Initialize devices (including family devices if enabled)
-        self._initialize_devices(locate=locate)
-
-        self._monitor.resume()
+        failed = True
+        try:
+            self.with_reauth(lambda: self._refresh_client(locate=locate))
+            # Initialize devices (including family devices if enabled)
+            self._initialize_devices(locate=locate)
+            failed = False
+        finally:
+            # A failed refresh must not silently disable monitoring, but it must
+            # also not mask the failure from later reads.
+            self._refresh_failed = failed
+            self._monitor.resume()
 
     def _refresh_client(self, locate: bool) -> None:
         """
@@ -201,10 +210,18 @@ class FindMyiPhoneServiceManager(BaseService):
         is up-to-date.
         """
         with self._refresh_lock:
-            self._refresh_client_once(locate=locate)
+            restored = self._refresh_client_once(locate=locate)
+        # A successful refresh proves the session recovered, whether it ran from
+        # the monitor or a data call. An empty response does not restore device
+        # state, so it keeps the failure state.
+        if restored:
+            self._refresh_failed = False
 
-    def _refresh_client_once(self, locate: bool) -> None:
-        """Request one FMIP refresh and apply the response state."""
+    def _refresh_client_once(self, locate: bool) -> bool:
+        """Request one FMIP refresh and apply the response state.
+
+        Returns whether the response carried device content to apply.
+        """
         req_json: dict[str, Any] = {
             "clientContext": {
                 "appName": "iCloud Find (Web)",
@@ -241,7 +258,7 @@ class FindMyiPhoneServiceManager(BaseService):
 
         if "content" not in resp:
             _LOGGER.debug("FMIP returned 0 devices")
-            return
+            return False
 
         _LOGGER.debug("FMIP returned %d devices", len(resp["content"]))
         for device_info in resp["content"]:
@@ -261,6 +278,7 @@ class FindMyiPhoneServiceManager(BaseService):
                 self._devices[device_id].update(device_info)
 
         self._devices_names = list(self._devices.keys())
+        return True
 
     def refresh(self, locate: bool = True) -> None:
         """Public method to refresh the FindMyiPhoneService endpoint."""
@@ -308,7 +326,7 @@ class FindMyiPhoneServiceManager(BaseService):
         """
         if self._monitor.interval is None:
             return self._initialized
-        return self._monitor.is_running()
+        return self._monitor.is_running() and not self._refresh_failed
 
     @property
     def devices(self) -> "MappingProxyType[str, AppleDevice]":
