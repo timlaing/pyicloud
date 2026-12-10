@@ -42,6 +42,9 @@ from .models import (
 Attachment = URLAttachment | ImageAttachment
 
 
+_WARNED_UNKNOWN_FREQUENCIES: set[object] = set()
+
+
 class RemindersRecordMapper:
     """Translate CloudKit records into Reminders domain models."""
 
@@ -510,7 +513,10 @@ class RemindersRecordMapper:
             try:
                 freq = RecurrenceFrequency(int(freq_raw))
             except ValueError:
-                self._logger.warning(
+                first_time = freq_raw not in _WARNED_UNKNOWN_FREQUENCIES
+                _WARNED_UNKNOWN_FREQUENCIES.add(freq_raw)
+                self._logger.log(
+                    logging.WARNING if first_time else logging.DEBUG,
                     "Unknown Recurrence frequency %r on %s; defaulting to daily",
                     freq_raw,
                     rec.recordName,

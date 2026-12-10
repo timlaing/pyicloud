@@ -38,6 +38,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - Disable CodeRabbit automatic reviews; the dedicated after-checks review
   workflow is no longer used to request them.
 - Allow Pydantic 2.14.1 to match the latest stable Home Assistant runtime pin.
+
+- Warn once per unknown reminders recurrence frequency value; log repeated values at debug level.
 - Support targeted multiline replacement in ordinary private Notes body
   paragraphs while preserving formatting and linked objects outside the edit.
 - Document that MCP contact details are intentionally restricted to a handle
@@ -60,7 +62,6 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   workflow.
 - Remove the component-label and Sonar-workflow test steps from the action
   reference check and delete their test files.
-
 ### Fixed
 
 - Reject a recurrence rule with an unrecognised upstream frequency in the
