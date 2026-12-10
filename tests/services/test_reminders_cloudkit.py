@@ -18,6 +18,7 @@ from pydantic import ValidationError
 import pytest
 
 from pyicloud.common.cloudkit import (
+    CKAssetToken,
     CKErrorItem,
     CKLookupRequest,
     CKLookupResponse,
@@ -77,6 +78,7 @@ from pyicloud.services.reminders.models import (
     ReminderChangeEvent,
     RemindersList,
     URLAttachment,
+    VehicleTrigger,
 )
 from pyicloud.services.reminders.protobuf import (
     reminders_pb2,
@@ -1193,8 +1195,10 @@ class TestRecordToAlarmTrigger:
 
         assert "Unsupported AlarmTrigger" not in caplog.text
 
-    def test_vehicle_trigger_is_ignored(self, service: RemindersService) -> None:
-        """Vehicle triggers are ignored."""
+    def test_vehicle_trigger_preserves_event(
+        self, service: RemindersService, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Vehicle triggers retain their event code without a warning."""
         rec = _ck_record(
             "AlarmTrigger",
             "AlarmTrigger/TRIG-003",
@@ -1207,7 +1211,14 @@ class TestRecordToAlarmTrigger:
                 },
             },
         )
-        assert service._record_to_alarm_trigger(rec) is None
+        with caplog.at_level(logging.WARNING):
+            trigger = service._record_to_alarm_trigger(rec)
+
+        assert isinstance(trigger, VehicleTrigger)
+        assert trigger.trigger_type == "Vehicle"
+        assert trigger.event == 1
+        assert trigger.alarm_id == "Alarm/ALARM-003"
+        assert not caplog.records
 
     def test_unknown_type_returns_none(self, service: RemindersService) -> None:
         """Unknown trigger types return None."""
@@ -1571,6 +1582,7 @@ class TestRecordToRecurrenceRule:
         rr = service._record_to_recurrence_rule(rec)
 
         assert rr.frequency == RecurrenceFrequency.DAILY
+        assert rr.frequency_invalid
 
     def test_unknown_frequency_warns_once(
         self, service: RemindersService, caplog: pytest.LogCaptureFixture
@@ -1819,6 +1831,108 @@ class TestMutationErrorHandling:
         assert parent_field.value.recordName == "Reminder/PARENT-001"
         assert created.parent_reminder_id == "Reminder/PARENT-001"
 
+    @pytest.mark.parametrize("storage", ["inline", "asset", "empty", "automatic"])
+    def test_create_updates_manual_list_order(self, storage: str) -> None:
+        """Create preserves existing order and writes the new bare UUID atomically."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        raw = MagicMock()
+        svc._raw = raw
+        fields: dict[str, Any] = {
+            "SortingStyle": {
+                "type": "STRING",
+                "value": "title" if storage == "automatic" else "manual",
+            },
+        }
+        existing = '["REM-1","REM-2"]'
+        if storage in {"inline", "automatic"}:
+            fields["ReminderIDs"] = {"type": "STRING", "value": existing}
+        if storage == "asset":
+            fields["ReminderIDsAsset"] = {
+                "type": "ASSET",
+                "value": {
+                    "downloadedData": base64.b64encode(existing.encode()).decode()
+                },
+            }
+        list_record = _ck_record(
+            "List", "List/LIST-001", fields, recordChangeTag="list-revision"
+        )
+        reminder = _ck_record("Reminder", "Reminder/NEW", {})
+        records = {record.recordName: record for record in (list_record, reminder)}
+        raw.lookup.side_effect = lambda *, record_names, zone_id: CKLookupResponse(
+            records=[records[name] for name in record_names]
+        )
+        raw.modify.return_value = CKModifyResponse(records=[], syncToken="mock")
+        raw.upload_asset.return_value = CKAssetToken(fileChecksum="checksum")
+        with patch("uuid.uuid4", return_value="NEW"):
+            assert svc.create(list_id="List/LIST-001", title="New").id == "Reminder/NEW"
+
+        kwargs = raw.modify.call_args.kwargs
+        if storage == "automatic":
+            assert len(kwargs["operations"]) == 1
+            raw.upload_asset.assert_not_called()
+            return
+
+        create, update = kwargs["operations"]
+        assert create.operationType == "create"
+        assert update.operationType == "update"
+        assert kwargs["atomic"] is True
+        assert update.record.recordName == list_record.recordName
+        assert update.record.recordChangeTag == list_record.recordChangeTag
+        if storage == "asset":
+            assert (
+                update.record.fields["ReminderIDsAsset"].value.fileChecksum
+                == "checksum"
+            )
+            payload = raw.upload_asset.call_args.kwargs["data"]
+        else:
+            raw.upload_asset.assert_not_called()
+            payload = update.record.fields["ReminderIDs"].value
+        assert json.loads(payload) == (
+            ["NEW"]
+            if storage == "empty"
+            else [
+                "REM-1",
+                "REM-2",
+                "NEW",
+            ]
+        )
+
+    @pytest.mark.parametrize("change_tag", [None, "stale"])
+    def test_create_rejects_unusable_manual_list_revision(
+        self, change_tag: str | None
+    ) -> None:
+        """A missing or stale revision cannot overwrite the manual order."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        raw = MagicMock()
+        svc._raw = raw
+        list_id = "List/LIST-001"
+        record = _ck_record(
+            "List",
+            list_id,
+            {"SortingStyle": {"type": "STRING", "value": "manual"}},
+            recordChangeTag=change_tag,
+        )
+        raw.lookup.return_value = CKLookupResponse(records=[record])
+        raw.modify.return_value = CKModifyResponse(
+            records=[
+                CKErrorItem(
+                    recordName=list_id,
+                    serverErrorCode="CONFLICT",
+                    reason="Stale revision",
+                )
+            ]
+        )
+        with pytest.raises(
+            RemindersApiError, match="CONFLICT" if change_tag else "change tag"
+        ):
+            svc.create(list_id=RemindersList(id=list_id, title="Manual"), title="New")
+
+        assert raw.lookup.call_count == 1
+        if change_tag:
+            assert raw.modify.call_args.kwargs["atomic"] is True
+        else:
+            raw.modify.assert_not_called()
+
     def test_create_completed_reminder_sets_completion_date(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1870,7 +1984,6 @@ class TestAdditionalWriteApis:
         """Creating and deleting hashtags updates local and remote state."""
         svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
         svc._raw = MagicMock()
-        svc._raw.modify.return_value = self._ok_modify()
 
         reminder = Reminder(
             id="Reminder/REM-TAG",
@@ -1880,28 +1993,125 @@ class TestAdditionalWriteApis:
             hashtag_ids=[],
         )
 
+        existing_token = {"counter": 12, "replicaID": "OTHER"}
+        existing_tokens = {
+            "titleDocument": existing_token,
+            "hashtagIDs": {"counter": 7},
+            "lastModifiedDate": {"counter": 3},
+        }
+
+        def lookup_response(token_map: str) -> CKLookupResponse:
+            return CKLookupResponse(
+                records=[
+                    _ck_record(
+                        "Reminder",
+                        reminder.id,
+                        {"ResolutionTokenMap": {"type": "STRING", "value": token_map}},
+                    ),
+                ]
+            )
+
+        svc._raw.lookup.return_value = lookup_response(
+            json.dumps({"map": existing_tokens})
+        )
+        svc._raw.modify.return_value = CKModifyResponse(
+            records=[self._ack(reminder.id, "Reminder", "ctag-rem-created")]
+        )
         hashtag = svc.create_hashtag(reminder, "travel")
         assert hashtag.id.startswith("Hashtag/")
         assert hashtag.name == "travel"
-        assert len(reminder.hashtag_ids) == 1
+        assert reminder.hashtag_ids == [hashtag.id.split("/")[1]]
 
-        create_ops = svc._raw.modify.call_args.kwargs["operations"]
-        assert len(create_ops) == 2
-        assert create_ops[1].record.recordType == "Hashtag"
-        name_field = create_ops[1].record.fields["Name"].root
-        assert name_field.type == "ENCRYPTED_BYTES"
-        assert name_field.value == b"travel"
-        assert svc._raw.modify.call_args.kwargs["atomic"] is True
+        create_call = svc._raw.modify.call_args.kwargs
+        reminder_op, hashtag_op = [
+            op.model_dump(mode="json", exclude_none=True)
+            for op in create_call["operations"]
+        ]
+        assert create_call["atomic"] is True
+        assert hashtag_op["operationType"] == "create"
+        record = hashtag_op["record"]
+        assert record["recordName"] == hashtag.id
+        assert record["recordType"] == "Hashtag"
+        assert "parent" not in record
+        assert record["fields"] == {
+            "Name": {"type": "STRING", "value": "travel", "isEncrypted": True},
+            "Type": {"type": "INT64", "value": 0},
+            "Imported": {"type": "INT64", "value": 0},
+            "Deleted": {"type": "INT64", "value": 0},
+            "CreationDate": record["fields"]["CreationDate"],
+            "Reminder": {
+                "type": "REFERENCE",
+                "value": {"recordName": reminder.id, "action": "VALIDATE"},
+            },
+        }
+        assert record["fields"]["CreationDate"]["type"] == "TIMESTAMP"
+        assert reminder_op["record"]["fields"]["HashtagIDs"]["value"] == (
+            reminder.hashtag_ids
+        )
 
-        svc._raw.modify.reset_mock()
-        svc._raw.modify.return_value = self._ok_modify()
+        assert reminder.record_change_tag == "ctag-rem-created"
+        saved_token_map = reminder_op["record"]["fields"]["ResolutionTokenMap"]["value"]
+        svc._raw.lookup.return_value = lookup_response(saved_token_map)
+        hashtag.record_change_tag = "ctag-tag"
+        svc._raw.modify.side_effect = [
+            CKModifyResponse(
+                records=[
+                    CKErrorItem(
+                        recordName=reminder.id,
+                        serverErrorCode="CONFLICT",
+                        reason="Stale change tag",
+                    ),
+                ]
+            ),
+            CKModifyResponse(
+                records=[
+                    self._ack(reminder.id, "Reminder", "ctag-rem-new"),
+                    CKTombstoneRecord(recordName=hashtag.id, deleted=True),
+                ]
+            ),
+        ]
+        with pytest.raises(RemindersApiError, match="CONFLICT"):
+            svc.delete_hashtag(reminder, hashtag)
+        assert reminder.hashtag_ids == [hashtag.id.split("/")[1]]
+        assert reminder.record_change_tag == "ctag-rem-created"
+
         svc.delete_hashtag(reminder, hashtag)
+        assert reminder.record_change_tag == "ctag-rem-new"
 
         assert reminder.hashtag_ids == []
-        delete_ops = svc._raw.modify.call_args.kwargs["operations"]
-        assert len(delete_ops) == 2
-        assert delete_ops[1].record.fields["Deleted"].value == 1
-        assert svc._raw.modify.call_args.kwargs["atomic"] is True
+        delete_call = svc._raw.modify.call_args.kwargs
+        delete_reminder_op, delete_hashtag_op = delete_call["operations"]
+        assert delete_call["atomic"] is True
+        assert delete_hashtag_op.operationType == "delete"
+        assert delete_hashtag_op.record.recordName == hashtag.id
+        assert delete_hashtag_op.record.recordChangeTag == "ctag-tag"
+        assert not delete_hashtag_op.record.fields
+        delete_reminder = delete_reminder_op.model_dump(mode="json", exclude_none=True)
+        assert delete_reminder["record"]["fields"]["HashtagIDs"]["value"] == []
+
+        conflict_reminder = svc._raw.modify.call_args_list[1].kwargs["operations"][0]
+        assert svc._raw.lookup.call_count == 3
+        for update, change_tag, hashtag_counter, modified_counter in (
+            (reminder_op, "ctag-rem", 8, 4),
+            (
+                conflict_reminder.model_dump(mode="json", exclude_none=True),
+                "ctag-rem-created",
+                9,
+                5,
+            ),
+            (delete_reminder, "ctag-rem-created", 9, 5),
+        ):
+            assert update["record"]["recordChangeTag"] == change_tag
+            fields = update["record"]["fields"]
+            assert set(fields) == {
+                "HashtagIDs",
+                "LastModifiedDate",
+                "ResolutionTokenMap",
+            }
+            tokens = json.loads(fields["ResolutionTokenMap"]["value"])["map"]
+            assert tokens["titleDocument"] == existing_token
+            assert tokens["hashtagIDs"]["counter"] == hashtag_counter
+            assert tokens["lastModifiedDate"]["counter"] == modified_counter
 
     def test_delete_hashtag_rejects_mismatched_parent(self) -> None:
         """Deleting a hashtag with a mismatched parent raises ValueError."""
@@ -2419,7 +2629,8 @@ class TestAdditionalWriteApis:
                 {
                     "Name": {
                         "type": name_field.type,
-                        "value": base64.b64encode(name_field.value).decode("ascii"),
+                        "value": name_field.value,
+                        "isEncrypted": name_field.isEncrypted,
                     },
                     "Reminder": {
                         "type": "REFERENCE",
@@ -2552,8 +2763,8 @@ class TestAdditionalWriteApis:
         svc.update_recurrence_rule(recurrence_rule, interval=2)
         assert recurrence_rule.record_change_tag == "new-recurrencerule-tag"
 
-    def test_update_hashtag_writes_encoded_name_field(self) -> None:
-        """Updating a hashtag writes an encoded name field."""
+    def test_update_hashtag_writes_encrypted_string_name_field(self) -> None:
+        """Updating a hashtag writes an encrypted string name field."""
         svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
         svc._raw = MagicMock()
         svc._raw.modify.return_value = self._ok_modify()
@@ -2568,8 +2779,9 @@ class TestAdditionalWriteApis:
 
         operation = svc._raw.modify.call_args.kwargs["operations"][0]
         name_field = operation.record.fields["Name"].root
-        assert name_field.type == "ENCRYPTED_BYTES"
-        assert name_field.value == b"chores"
+        assert name_field.type == "STRING"
+        assert name_field.value == "chores"
+        assert name_field.isEncrypted is True
 
         parsed = svc._record_to_hashtag(
             _ck_record(
@@ -2578,7 +2790,8 @@ class TestAdditionalWriteApis:
                 {
                     "Name": {
                         "type": name_field.type,
-                        "value": base64.b64encode(name_field.value).decode("ascii"),
+                        "value": name_field.value,
+                        "isEncrypted": name_field.isEncrypted,
                     },
                     "Reminder": {
                         "type": "REFERENCE",
@@ -2600,7 +2813,9 @@ class TestReminderReadPaths:
     LIST_B = "List/LIST-B"
 
     @staticmethod
-    def _reminder_record(reminder_id: str, list_id: str) -> CKRecord:
+    def _reminder_record(
+        reminder_id: str, list_id: str, **fields: dict[str, Any]
+    ) -> CKRecord:
         return _ck_record(
             "Reminder",
             reminder_id,
@@ -2614,6 +2829,7 @@ class TestReminderReadPaths:
                 "Flagged": {"type": "INT64", "value": 0},
                 "AllDay": {"type": "INT64", "value": 0},
                 "Deleted": {"type": "INT64", "value": 0},
+                **fields,
             },
         )
 
@@ -3300,6 +3516,97 @@ class TestReminderReadPaths:
         second_call = svc._raw.query.call_args_list[1].kwargs
         assert first_call["continuation"] is None
         assert second_call["continuation"] == "page-2"
+
+    def test_list_reminders_stops_paging_at_max_reminders(self) -> None:
+        """max_reminders bounds the number of pages fetched for large lists."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        svc._raw = MagicMock()
+        svc._raw.query.side_effect = [
+            CKQueryResponse(
+                records=[self._reminder_record("Reminder/A", self.LIST_A)],
+                continuationMarker="page-2",
+            ),
+            CKQueryResponse(
+                records=[self._reminder_record("Reminder/B", self.LIST_A)],
+                continuationMarker="page-3",
+            ),
+            AssertionError("third page must not be requested"),
+        ]
+
+        result = svc.list_reminders(
+            list_id=RemindersList(id=self.LIST_A, title=""),
+            results_limit=1,
+            max_reminders=2,
+        )
+
+        assert {r.id for r in result.reminders} == {"Reminder/A", "Reminder/B"}
+        assert svc._raw.query.call_count == 2
+
+    def test_list_reminders_max_reminders_counts_only_live_list_members(self) -> None:
+        """Deleted and other-list reminders do not satisfy max_reminders."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        svc._raw = MagicMock()
+        svc._raw.query.side_effect = [
+            CKQueryResponse(
+                records=[
+                    self._reminder_record(
+                        "Reminder/DELETED",
+                        self.LIST_A,
+                        Deleted={"type": "INT64", "value": 1},
+                    ),
+                    self._reminder_record("Reminder/OTHER", self.LIST_B),
+                ],
+                continuationMarker="page-2",
+            ),
+            CKQueryResponse(
+                records=[self._reminder_record("Reminder/A", self.LIST_A)],
+                continuationMarker="page-3",
+            ),
+            AssertionError("third page must not be requested"),
+        ]
+
+        result = svc.list_reminders(
+            list_id=RemindersList(id=self.LIST_A, title=""),
+            results_limit=2,
+            max_reminders=1,
+        )
+
+        # Page 1 held no live reminder of the list, so paging continued; the
+        # deleted record is still returned, the other list's record is not.
+        assert {r.id for r in result.reminders} == {"Reminder/DELETED", "Reminder/A"}
+        assert svc._raw.query.call_count == 2
+
+    def test_list_reminders_without_asset_downloads(self) -> None:
+        """download_assets=False reaches the mapper through the service."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        svc._raw = MagicMock()
+        svc._raw.query.return_value = CKQueryResponse(
+            records=[
+                self._reminder_record(
+                    "Reminder/URGENT",
+                    self.LIST_A,
+                    UrgentPresentationAlarmsAsData={
+                        "type": "ASSETID",
+                        "value": {"downloadURL": "https://example.com/urgent"},
+                    },
+                    UrgentPresentationAlarmsChecksum={
+                        "type": "STRING",
+                        "value": "abc",
+                    },
+                )
+            ],
+            continuationMarker=None,
+        )
+
+        result = svc.list_reminders(
+            list_id=RemindersList(id=self.LIST_A, title=""),
+            download_assets=False,
+        )
+
+        urgent = result.reminders[0].urgent
+        assert urgent is not None
+        assert urgent.checksum == "abc"
+        svc._raw.download_asset_bytes.assert_not_called()
 
     def test_list_reminders_raises_on_error_item(self) -> None:
         """list_reminders() raises on a per-record error item."""

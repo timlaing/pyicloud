@@ -79,6 +79,7 @@ from pyicloud.services.reminders.models import (
     RemindersList,
     UrgentPresentationAlarms,
     URLAttachment,
+    VehicleTrigger,
 )
 from pyicloud.services.reminders.protobuf import reminders_pb2
 
@@ -537,22 +538,22 @@ class TestRemindersWritesBranches:
             id="Reminder/R",
             list_id="List/A",
             title="T",
-            hashtag_ids=["H-1"],
+            attachment_ids=["H-1"],
         )
-        child = SimpleNamespace(id="Hashtag/H-1", record_change_tag=None)
+        child = SimpleNamespace(id="Attachment/H-1", record_change_tag=None)
 
         api._delete_linked_child(
             reminder=reminder,
-            reminder_ids_attr="hashtag_ids",
+            reminder_ids_attr="attachment_ids",
             child=child,
-            prefix="Hashtag",
-            record_type="Hashtag",
-            field_name="HashtagIDs",
-            token_field_name="hashtagIDs",
-            operation_name="Delete hashtag",
+            prefix="Attachment",
+            record_type="Attachment",
+            field_name="AttachmentIDs",
+            token_field_name="attachmentIDs",
+            operation_name="Delete attachment",
         )
 
-        assert reminder.hashtag_ids == []
+        assert reminder.attachment_ids == []
         fields = raw.modify.call_args.kwargs["operations"][1].record.fields
         assert "Reminder" not in fields
 
@@ -580,6 +581,27 @@ class TestRemindersWritesBranches:
         assert "Interval" not in fields
         assert "OccurrenceCount" not in fields
         assert "Reminder" not in fields
+
+    def test_update_recurrence_rule_clears_invalid_frequency_only_when_repaired(
+        self,
+    ) -> None:
+        """An explicit frequency clears the invalid status; interval keeps it."""
+        api, raw = _write_api()
+        raw.modify.return_value = CKModifyResponse(records=[], syncToken="tok")
+        rule = RecurrenceRule(
+            id="RecurrenceRule/RR-X",
+            reminder_id="",
+            frequency=RecurrenceFrequency.DAILY,
+            frequency_invalid=True,
+            record_change_tag="ctag",
+        )
+
+        api.update_recurrence_rule(rule, interval=2)
+        assert rule.frequency_invalid
+
+        api.update_recurrence_rule(rule, frequency=RecurrenceFrequency.WEEKLY)
+        assert rule.frequency == RecurrenceFrequency.WEEKLY
+        assert not rule.frequency_invalid
 
 
 # ---------------------------------------------------------------------------
@@ -754,10 +776,33 @@ class TestRemindersReadsBranches:
             records=[
                 _minimal_reminder_record("Reminder/A", "List/A"),
                 _ck_record(
+                    "Alarm",
+                    "Alarm/A",
+                    {
+                        "Reminder": {
+                            "type": "REFERENCE",
+                            "value": {"recordName": "Reminder/A"},
+                        },
+                        "TriggerID": {"type": "STRING", "value": "TRIG-VEHICLE"},
+                    },
+                ),
+                _ck_record(
                     "AlarmTrigger",
-                    "AlarmTrigger/TRIG-VEH",
+                    "AlarmTrigger/TRIG-VEHICLE",
                     {
                         "Type": {"type": "STRING", "value": "Vehicle"},
+                        "Event": {"type": "INT64", "value": 2},
+                        "Alarm": {
+                            "type": "REFERENCE",
+                            "value": {"recordName": "Alarm/A"},
+                        },
+                    },
+                ),
+                _ck_record(
+                    "AlarmTrigger",
+                    "AlarmTrigger/TRIG-UNKNOWN",
+                    {
+                        "Type": {"type": "STRING", "value": "FutureType"},
                         "Alarm": {
                             "type": "REFERENCE",
                             "value": {"recordName": "Alarm/A"},
@@ -778,7 +823,10 @@ class TestRemindersReadsBranches:
         result = api.list_reminders(list_id="List/A", include_completed=True)
 
         assert [r.id for r in result.reminders] == ["Reminder/A"]
-        assert result.triggers == {}
+        assert set(result.triggers) == {"AlarmTrigger/TRIG-VEHICLE"}
+        vehicle_trigger = result.triggers["AlarmTrigger/TRIG-VEHICLE"]
+        assert isinstance(vehicle_trigger, VehicleTrigger)
+        assert vehicle_trigger.event == 2
         assert result.attachments == {}
 
     def test_alarms_for_no_ids_returns_early(self) -> None:
@@ -850,26 +898,20 @@ class TestRemindersReadsBranches:
                         "AlarmTrigger",
                         "AlarmTrigger/TRIG-1",
                         {
-                            "Type": {"type": "STRING", "value": "Location"},
+                            "Type": {"type": "STRING", "value": "Vehicle"},
                             "Alarm": {
                                 "type": "REFERENCE",
                                 "value": {"recordName": "Alarm/AL-1"},
                             },
-                            "Title": {"type": "STRING", "value": "Office"},
-                            "Address": {"type": "STRING", "value": "Addr"},
-                            "Latitude": {"type": "DOUBLE", "value": 48.0},
-                            "Longitude": {"type": "DOUBLE", "value": 2.0},
-                            "Radius": {"type": "DOUBLE", "value": 100.0},
-                            "Proximity": {"type": "INT64", "value": 1},
-                            "LocationUID": {"type": "STRING", "value": "LOC-1"},
+                            "Event": {"type": "INT64", "value": 0},
                         },
                     ),
                     _minimal_reminder_record("Reminder/A", "List/A"),
                     _ck_record(
                         "AlarmTrigger",
-                        "AlarmTrigger/TRIG-VEH",
+                        "AlarmTrigger/TRIG-UNKNOWN",
                         {
-                            "Type": {"type": "STRING", "value": "Vehicle"},
+                            "Type": {"type": "STRING", "value": "FutureType"},
                             "Alarm": {
                                 "type": "REFERENCE",
                                 "value": {"recordName": "Alarm/AL-1"},
@@ -893,6 +935,7 @@ class TestRemindersReadsBranches:
         assert out[0].alarm.id == "Alarm/AL-1"
         assert out[0].trigger is not None
         assert out[0].trigger.id == "AlarmTrigger/TRIG-1"
+        assert out[0].trigger.model_dump()["event"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1068,6 +1111,7 @@ class TestRecurrenceFrequencyWireValues:
         ):
             rule = mapper.record_to_recurrence_rule(self._rule_record(wire))
             assert rule.frequency == expected
+            assert not rule.frequency_invalid
 
     def test_missing_frequency_defaults_to_daily(self) -> None:
         """A rule without a Frequency field reads as daily, not weekly."""
@@ -1076,6 +1120,18 @@ class TestRecurrenceFrequencyWireValues:
         rule = mapper.record_to_recurrence_rule(self._rule_record(None))
 
         assert rule.frequency == RecurrenceFrequency.DAILY
+
+    def test_invalid_frequency_status_is_internal(self) -> None:
+        """The invalid-frequency status stays readable but is not serialized."""
+        rule = RecurrenceRule(
+            id="RecurrenceRule/RR",
+            reminder_id="Reminder/R",
+            frequency_invalid=True,
+        )
+
+        assert rule.frequency_invalid
+        assert "frequency_invalid" not in rule.model_dump()
+        assert "frequency_invalid" not in repr(rule)
 
     def test_daily_rule_writes_wire_zero(self) -> None:
         """A daily rule writes Frequency=0 rather than dropping the update."""
@@ -1483,6 +1539,31 @@ class TestUrgentReads:
         assert reminder.urgent is not None
         assert reminder.urgent.enabled is True
         raw.download_asset_bytes.assert_called_once_with("https://example.com/urgent")
+
+    def test_urgent_download_skipped_when_assets_disabled(self) -> None:
+        """Metadata-only reads keep the checksum without an asset request."""
+        raw = MagicMock()
+        rec = _ck_record(
+            "Reminder",
+            "Reminder/R-1",
+            {
+                "UrgentPresentationAlarmsAsData": {
+                    "type": "ASSETID",
+                    "value": {"downloadURL": "https://example.com/urgent"},
+                },
+                "UrgentPresentationAlarmsChecksum": {
+                    "type": "STRING",
+                    "value": "abc",
+                    "isEncrypted": True,
+                },
+            },
+        )
+
+        reminder = self._mapper(raw).record_to_reminder(rec, download_assets=False)
+
+        assert reminder.urgent is not None
+        assert reminder.urgent.checksum == "abc"
+        raw.download_asset_bytes.assert_not_called()
 
     def test_asset_without_data_or_url(self) -> None:
         """An asset with neither bytes nor a URL degrades to the checksum."""

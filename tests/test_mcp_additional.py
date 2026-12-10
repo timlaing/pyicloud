@@ -17,6 +17,7 @@ from pyicloud.mcp.reads import ReadTools
 from pyicloud.mcp.server import build_server
 from pyicloud.services.mail.models import MailFolder, MailMessage, MailSearchHit
 from pyicloud.services.notes.exceptions import (
+    NotesApiError,
     NotesAuthError,
     NotesRateLimited,
     NotesZoneNotFoundError,
@@ -264,11 +265,110 @@ async def test_notes_scan_recent_titles_only_and_close_generator() -> None:
     assert [
         {key: value for key, value in row.items() if key != "handle"}
         for row in result.records
-    ] == [{"id": "N", "title": "Find", "modified": None, "locked": True}]
+    ] == [
+        {
+            "id": "N",
+            "title": "Find",
+            "modified": None,
+            "locked": True,
+            "folder_id": None,
+        }
+    ]
     assert result.records[0]["handle"]
     assert not result.complete
     assert closed == [True]
     client.notes.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_notes_folders_exposes_stable_ids_and_parent_links() -> None:
+    """Folder discovery returns structure only, never note bodies."""
+    client = MagicMock()
+    client.notes.folders.return_value = [
+        SimpleNamespace(id="Folder/A", name="Projects", parent_id=None),
+        SimpleNamespace(id="Folder/B", name="Nested", parent_id="Folder/A"),
+    ]
+    result = await adapters(client).notes_folders(2)
+    assert result.records == [
+        {"id": "Folder/A", "title": "Projects", "parent_id": None},
+        {"id": "Folder/B", "title": "Nested", "parent_id": "Folder/A"},
+    ]
+    assert result.complete
+    client.notes.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_notes_folders_continues_by_offset_and_reports_completion() -> None:
+    """A truncated folder page is traversable; an exhausted source completes."""
+    client = MagicMock()
+    client.notes.folders.return_value = [
+        SimpleNamespace(id=f"Folder/{index}", name=str(index), parent_id=None)
+        for index in range(3)
+    ]
+    tools = adapters(client)
+
+    first = await tools.notes_folders(2)
+    assert [row["id"] for row in first.records] == ["Folder/0", "Folder/1"]
+    assert not first.complete
+
+    second = await tools.notes_folders(2, offset=2)
+    assert [row["id"] for row in second.records] == ["Folder/2"]
+    assert second.complete
+
+    beyond = await tools.notes_folders(2, offset=4)
+    assert beyond.records == []
+    assert beyond.complete
+
+    assert (await tools.notes_folders(2, offset=-1)).error == "invalid_argument"
+    assert (await tools.notes_folders(2, offset=True)).error == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_notes_folders_reports_upstream_failures() -> None:
+    """A folder retrieval error is reported instead of a completed page."""
+    client = MagicMock()
+    client.notes.folders.side_effect = NotesApiError("boom")
+    result = await adapters(client).notes_folders(2)
+    assert result.error == "upstream_failure"
+    assert not result.complete
+
+
+@pytest.mark.asyncio
+async def test_notes_folders_handles_empty_and_unnamed_sources() -> None:
+    """An empty source completes and a missing folder name projects as empty."""
+    client = MagicMock()
+    client.notes.folders.return_value = []
+    empty = await adapters(client).notes_folders(2)
+    assert empty.records == []
+    assert empty.complete
+
+    client.notes.folders.return_value = [
+        SimpleNamespace(id="Folder/A", name=None, parent_id=None),
+    ]
+    result = await adapters(client).notes_folders(2)
+    assert result.records[0]["title"] == ""
+    assert result.records[0]["parent_id"] is None
+    assert result.complete
+
+
+@pytest.mark.asyncio
+async def test_photo_albums_support_shared_stream_library_without_all() -> None:
+    """Shared-stream libraries expose albums but no "All photos" album."""
+    client = MagicMock()
+    album = SimpleNamespace(title="Stream")
+    client.photos.libraries = {
+        "shared": SimpleNamespace(albums=[album]),
+        "root": SimpleNamespace(all=MagicMock(), albums=[]),
+    }
+    tools = adapters(client)
+    libraries = await tools.photo_libraries(50)
+
+    shared = await tools.photo_albums(libraries.records[0]["handle"], 50)
+    root = await tools.photo_albums(libraries.records[1]["handle"], 50)
+
+    assert shared.error is None
+    assert [row["title"] for row in shared.records] == ["Stream"]
+    assert [row["title"] for row in root.records] == ["All photos"]
 
 
 @pytest.mark.asyncio

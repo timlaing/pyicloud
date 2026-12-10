@@ -23,6 +23,8 @@ from typer.testing import CliRunner, Result
 from pyicloud.cli.app import app
 from pyicloud.cli.commands import photos as photos_cmd
 from pyicloud.cli.commands import reminders as reminders_cmd
+from pyicloud.cli.context import CLIAbort
+from pyicloud.services.notes.exceptions import NotesApiError
 from pyicloud.services.notes.models import Note
 from pyicloud.services.photos import PhotoSyncOptions, PhotoSyncResult
 from pyicloud.services.reminders.models import (
@@ -30,6 +32,7 @@ from pyicloud.services.reminders.models import (
     EarlyReminderUnit,
     ImageAttachment,
     ListRemindersResult,
+    RecurrenceRule,
     RemindersList,
     UrgentPresentationAlarms,
 )
@@ -422,6 +425,29 @@ def test_reminders_subgroup_text_output_paths() -> None:
     )
 
 
+def test_reminders_recurrence_list_rejects_invalid_frequency() -> None:
+    """An unrecognised upstream frequency is not rendered as daily."""
+
+    fake_api = FakeAPI()
+    rule = RecurrenceRule(
+        id="RecurrenceRule/RR",
+        reminder_id="Reminder/A",
+        frequency_invalid=True,
+    )
+    with patch.object(fake_api.reminders, "recurrence_rules_for", return_value=[rule]):
+        result = invoke(
+            fake_api,
+            "reminders",
+            "recurrence",
+            "list",
+            "Reminder/A",
+            output_format="json",
+        )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, CLIAbort)
+
+
 def test_reminders_attachment_update_branches() -> None:
     """Attachment updates should cover image-style and URL-style attributes."""
 
@@ -537,6 +563,18 @@ def test_notes_text_output_paths() -> None:
     changes = invoke(fake_api, "notes", "changes")
     assert changes.exit_code == 0
     assert "Note Changes" in changes.stdout
+
+
+def test_notes_folders_reports_service_errors() -> None:
+    """A folder discovery error is rendered as a controlled CLI abort."""
+    fake_api = FakeAPI()
+    error = NotesApiError("CloudKit error during folder discovery: SERVER_FAILURE")
+    with patch.object(fake_api.notes, "folders", side_effect=error):
+        result = invoke(fake_api, "notes", "folders")
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, CLIAbort)
+    assert "CloudKit error during folder discovery" in str(result.exception)
 
 
 def test_notes_validation_errors() -> None:

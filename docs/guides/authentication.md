@@ -72,6 +72,23 @@ api = PyiCloudService(
 
 Call `refresh(locate=True)` at any time to request a fix on demand.
 
+### Stopping the monitor
+
+Long-lived clients can use a positive `refresh_interval` to keep the Find My
+session alive and then stop the background monitor when the client is
+unloaded:
+
+```python
+api.stop_monitoring()
+```
+
+The monitor is stopped and joined. It never builds the Find My manager or
+makes a request, so it is safe during cleanup of a session Apple has rejected.
+It is also safe to call more than once and from a thread other than the
+monitor. The stop is preserved across later data calls and device actions:
+the monitor restarts only through an explicit start, `api.start_monitoring()`
+(or `api.devices.monitor.start()` if you already hold the manager).
+
 When run through the `icloud` CLI, locating refreshes are always enabled.
 Only `devices list --refresh-interval` starts the monitor, turning the
 command into a watch loop that re-locates and re-lists at that cadence

@@ -6,6 +6,7 @@
 from collections.abc import Generator, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
+import functools
 import io
 import os
 import pathlib
@@ -16,9 +17,12 @@ import tempfile
 from types import FrameType
 from typing import Any
 from unittest.mock import MagicMock, mock_open, patch
+import warnings
 
 import pytest
 from requests.cookies import RequestsCookieJar
+import typer
+import typer.testing
 
 from pyicloud.base import PyiCloudService
 from pyicloud.services.contacts import ContactsService
@@ -557,6 +561,44 @@ def block_shutil_file_system() -> Iterator[None]:
         yield
 
 
+@pytest.fixture(autouse=True, scope="session")
+def reuse_cli_command_tree() -> Iterator[None]:
+    """Build the production CLI's command tree once per session, not per invoke.
+
+    ``typer.testing.CliRunner.invoke`` calls ``typer.main.get_command(app)`` on
+    every invocation, which rebuilds every group and command of the ``icloud``
+    app from its signature. That rebuild dominates most CLI tests. The tree
+    depends only on what the app registers at import time, and click commands
+    keep no state between invocations, so one build serves every test. Apps a
+    test builds itself are still rebuilt on every call.
+
+    ``_get_command`` is Typer's private name for the build step. If a Typer
+    release removes it, the tests run uncached, as they would without this
+    fixture, and a warning says the speed-up is inactive.
+    """
+
+    build = getattr(typer.testing, "_get_command", None)
+    if not callable(build):
+        warnings.warn(
+            "typer.testing._get_command is gone, so CLI tests rebuild the "
+            "command tree on every invoke; update reuse_cli_command_tree in "
+            "tests/conftest.py to restore the speed-up.",
+            stacklevel=1,
+        )
+        yield
+        return
+    build_once = functools.lru_cache(maxsize=1)(build)
+
+    def get_command(app: typer.Typer, *args: Any, **kwargs: Any) -> Any:
+        cli_app = sys.modules.get("pyicloud.cli.app")
+        if args or kwargs or cli_app is None or app is not cli_app.app:
+            return build(app, *args, **kwargs)
+        return build_once(app)
+
+    with patch.object(typer.testing, "_get_command", get_command):
+        yield
+
+
 @pytest.fixture
 def pyicloud_service() -> PyiCloudService:
     """Create a PyiCloudService instance with mocked authenticate method."""
@@ -725,5 +767,12 @@ def mock_service_with_cookies(
 @pytest.fixture(autouse=True, scope="session")
 def mock_thread() -> Iterator[Any]:
     """Mock threading.Thread to prevent actual thread creation during tests."""
-    with patch("threading.Thread") as mock_thread_class:
+    monitor = "pyicloud.services.find_my.monitoring.MonitoringThread"
+    with (
+        patch("threading.Thread") as mock_thread_class,
+        # MonitoringThread subclasses the real Thread before this patch applies.
+        patch(f"{monitor}.start"),
+        patch(f"{monitor}.join"),
+        patch(f"{monitor}.is_alive", return_value=True),
+    ):
         yield mock_thread_class

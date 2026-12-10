@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import logging
 import time
 from typing import Any, cast
@@ -31,7 +32,6 @@ from ._protocol import (
     _decode_crdt_document,
     _decode_due_date_delta_alerts,
     _edit_crdt_document,
-    _encode_cloudkit_text_field,
     _encode_crdt_document,
     _encode_due_date_delta_alerts,
     _encode_urgent_presentation_alarms,
@@ -45,7 +45,7 @@ from ._support import (
     _refresh_record_change_tag,
     _response_record_change_tag,
 )
-from .exceptions import CRDTDecodeError, CRDTStructureError
+from .exceptions import CRDTDecodeError, CRDTStructureError, RemindersApiError
 from .models import (
     Alarm,
     EarlyReminder,
@@ -255,11 +255,18 @@ class RemindersWriteAPI:
     ) -> CKModifyOperation:
         """Build a Reminder update operation for an ID-list field."""
         now_ms = int(time.time() * 1000)
-        token_map = _generate_resolution_token_map([
-            token_field_name,
-            "lastModifiedDate",
-        ])
+        modified_fields = [token_field_name, "lastModifiedDate"]
         reminder_record_name = self._reminder_record_name(reminder.id)
+        if field_name == "HashtagIDs":
+            current_fields = self._lookup_current_fields(reminder_record_name)
+            token_map = _merge_resolution_token_map(
+                current_fields.get_value("ResolutionTokenMap")
+                if current_fields is not None
+                else None,
+                modified_fields,
+            )
+        else:
+            token_map = _generate_resolution_token_map(modified_fields)
         return CKModifyOperation(
             operationType="update",
             record=self._write_record(
@@ -349,7 +356,9 @@ class RemindersWriteAPI:
                 record_name=child_record_name,
                 record_type=record_type,
                 fields=child_fields,
-                parent_record_name=reminder_record_name,
+                parent_record_name=None
+                if record_type == "Hashtag"
+                else reminder_record_name,
             ),
         )
 
@@ -376,7 +385,7 @@ class RemindersWriteAPI:
         token_field_name: str,
         operation_name: str,
     ) -> None:
-        """Soft-delete a linked child record and update the reminder ID list."""
+        """Delete a linked child record and update the reminder ID list."""
         child_record_name = _as_record_name(child.id, prefix)
         child_uuid = _as_raw_id(child_record_name, prefix)
         reminder_record_name = self._reminder_record_name(reminder.id)
@@ -417,20 +426,21 @@ class RemindersWriteAPI:
             raw_ids=linked_ids,
         )
 
-        child_fields: dict[str, Any] = {
-            "Deleted": {"type": "INT64", "value": 1},
-        }
-        if child_reminder_id:
-            child_fields["Reminder"] = {
-                "type": "REFERENCE",
-                "value": {
-                    "recordName": self._reminder_record_name(child_reminder_id),
-                    "action": "VALIDATE",
-                },
-            }
+        hard_delete = record_type == "Hashtag"
+        child_fields: dict[str, Any] = {}
+        if not hard_delete:
+            child_fields["Deleted"] = {"type": "INT64", "value": 1}
+            if child_reminder_id:
+                child_fields["Reminder"] = {
+                    "type": "REFERENCE",
+                    "value": {
+                        "recordName": self._reminder_record_name(child_reminder_id),
+                        "action": "VALIDATE",
+                    },
+                }
 
         child_op = CKModifyOperation(
-            operationType="update",
+            operationType="delete" if hard_delete else "update",
             record=self._write_record(
                 record_name=child_record_name,
                 record_type=record_type,
@@ -449,6 +459,75 @@ class RemindersWriteAPI:
         setattr(reminder, reminder_ids_attr, linked_ids)
         _refresh_record_change_tag(modify_response, reminder, reminder_record_name)
         _refresh_record_change_tag(modify_response, child, child_record_name)
+
+    def _manual_list_order_update(
+        self, list_id: str, reminder_uuid: str
+    ) -> CKModifyOperation | None:
+        """Append a top-level reminder to a manual list using its current revision."""
+        raw = self._get_raw()
+        response = raw.lookup(record_names=[list_id], zone_id=self._zone_id)
+        _assert_read_success(response.records, "Look up list before creating reminder")
+        for record in response.records:
+            if (
+                isinstance(record, CKRecord)
+                and record.recordName == list_id
+                and record.recordType == "List"
+            ):
+                if record.fields.get_value("SortingStyle") != "manual":
+                    return None
+                return self._build_list_order_update(record, reminder_uuid)
+        return None
+
+    def _build_list_order_update(
+        self, record: CKRecord, reminder_uuid: str
+    ) -> CKModifyOperation:
+        """Keep the existing order representation and advance its sync token."""
+        if not record.recordChangeTag:
+            raise RemindersApiError(
+                f"Manual reminder list {record.recordName} has no change tag"
+            )
+        reminder_ids = self._mapper.reminder_ids_for_list_record(record)
+        reminder_ids.append(reminder_uuid)
+        payload = json.dumps(reminder_ids, separators=(",", ":"))
+        current_fields = record.fields
+        field_name = "ReminderIDs"
+        token_field_name = "reminderIDs"
+        order_field: dict[str, Any] = {"type": "STRING", "value": payload}
+        if (
+            current_fields.get_value(field_name) is None
+            and current_fields.get_value("ReminderIDsAsset") is not None
+        ):
+            field_name = "ReminderIDsAsset"
+            token_field_name = "reminderIDsAsset"
+            token = self._get_raw().upload_asset(
+                record_type="List",
+                field_name=field_name,
+                record_name=record.recordName,
+                data=payload.encode("utf-8"),
+                zone_id=self._zone_id,
+            )
+            order_field = {
+                "type": "ASSETID",
+                "value": token.model_dump(mode="json", exclude_none=True),
+            }
+        return CKModifyOperation(
+            operationType="update",
+            record=self._write_record(
+                record_name=record.recordName,
+                record_type="List",
+                record_change_tag=record.recordChangeTag,
+                fields={
+                    field_name: order_field,
+                    "ResolutionTokenMap": {
+                        "type": "STRING",
+                        "value": _merge_resolution_token_map(
+                            current_fields.get_value("ResolutionTokenMap"),
+                            [token_field_name],
+                        ),
+                    },
+                },
+            ),
+        )
 
     def create(
         self,
@@ -543,9 +622,16 @@ class RemindersWriteAPI:
             ),
         )
 
+        operations = [op]
+        if not parent_reminder_id:
+            order_update = self._manual_list_order_update(list_id, reminder_uuid)
+            if order_update is not None:
+                operations.append(order_update)
+
         modify_response = self._get_raw().modify(
-            operations=[op],
+            operations=operations,
             zone_id=self._zone_id,
+            atomic=len(operations) > 1,
         )
         _assert_modify_success(modify_response, "Create reminder")
 
@@ -1143,7 +1229,9 @@ class RemindersWriteAPI:
             field_name="HashtagIDs",
             token_field_name="hashtagIDs",
             child_fields={
-                "Name": _encode_cloudkit_text_field(name),
+                "Name": {"type": "STRING", "value": name, "isEncrypted": True},
+                "Type": {"type": "INT64", "value": 0},
+                "Imported": {"type": "INT64", "value": 0},
                 "Deleted": {"type": "INT64", "value": 0},
                 "Reminder": {
                     "type": "REFERENCE",
@@ -1170,7 +1258,7 @@ class RemindersWriteAPI:
     def update_hashtag(self, hashtag: Hashtag, name: str) -> None:
         """Update an existing hashtag name."""
         fields: dict[str, Any] = {
-            "Name": _encode_cloudkit_text_field(name),
+            "Name": {"type": "STRING", "value": name, "isEncrypted": True},
         }
         if hashtag.reminder_id:
             fields["Reminder"] = {
@@ -1193,7 +1281,7 @@ class RemindersWriteAPI:
         hashtag.name = name
 
     def delete_hashtag(self, reminder: Reminder, hashtag: Hashtag) -> None:
-        """Soft-delete a hashtag and remove it from Reminder.HashtagIDs."""
+        """Delete a hashtag and remove it from Reminder.HashtagIDs."""
         self._delete_linked_child(
             reminder=reminder,
             reminder_ids_attr="hashtag_ids",
@@ -1486,6 +1574,9 @@ class RemindersWriteAPI:
         recurrence_rule.interval = validated_rule.interval
         recurrence_rule.occurrence_count = validated_rule.occurrence_count
         recurrence_rule.first_day_of_week = validated_rule.first_day_of_week
+        if frequency is not None:
+            # An explicit frequency repairs an unrecognised mapped value.
+            recurrence_rule.frequency_invalid = False
 
     def delete_recurrence_rule(
         self,

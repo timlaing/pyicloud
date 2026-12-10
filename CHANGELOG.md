@@ -10,9 +10,23 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Added
 
+- Add keyword-only `max_reminders` and `download_assets` options to
+  `RemindersService.list_reminders()`. `max_reminders` stops paging once that
+  many live reminders of the list were read; `download_assets=False` skips the
+  per-reminder Urgent alarm asset download and keeps only its checksum. Both
+  default to the previous behaviour.
 - Add revision-checked, single-line text replacement for supported private
   Notes protected with a custom Notes password, without removing the lock.
   The CLI supports this through `notes replace-text --unlock`.
+- Expose existing Reminders vehicle alarms and their event codes through the read APIs and CLI.
+- Add `PyiCloudService.stop_monitoring()` and `start_monitoring()`, plus
+  `FindMyiPhoneServiceManager.monitor.stop()` and `monitor.start()`, to
+  stop/restart the Find My background monitor without building the manager.
+  An explicit stop is preserved across data calls and device actions until
+  the monitor is started again (#580).
+- Expose user-owned structural metadata in MCP reads: reminder parent/flags/dates/recurrence, note folder ids with a continuable folder-discovery tool, and calendar all-day/recurring flags.
+- Discover and read supported JPEG and PNG attachments on custom-password
+  locked Notes through the Python API.
 
 ### Changed
 
@@ -28,9 +42,20 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - Warn once per unknown reminders recurrence frequency value; log repeated values at debug level.
 - Support targeted multiline replacement in ordinary private Notes body
   paragraphs while preserving formatting and linked objects outside the edit.
+- Document that MCP contact details are intentionally restricted to a handle
+  from a recent `icloud_contacts_list` call: handles live at most 10 minutes,
+  can be evicted earlier from the handle cache shared with other discovery
+  tools, are not valid after a process restart, and no stable contact id or
+  id-based lookup is exposed.
 
 ### Removed
 
+- Move the Find My service into the `pyicloud.services.find_my` package and
+  remove the `pyicloud.services.findmyiphone` module. The
+  `pyicloud.AppleDevice`, `pyicloud.services.AppleDevice` and
+  `pyicloud.services.FindMyiPhoneServiceManager` imports are unchanged, but
+  `from pyicloud.services.findmyiphone import ...` now fails and pickles of
+  the moved classes that reference the old module no longer load.
 - Remove scheduled independent CodeQL scans, fork-PR quality-head resolution,
   the consolidated workflow automation test harness, Quality-gated publication
   with release-tag revalidation, and the consolidated Dependabot auto-merge
@@ -39,8 +64,30 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   reference check and delete their test files.
 ### Fixed
 
+- Reject a recurrence rule with an unrecognised upstream frequency in the
+  Reminders CLI instead of displaying it as daily.
+- Stop the MCP `icloud_notes_folders` tool returning handles that no tool can
+  resolve, which evicted usable handles from the shared handle cache.
+- Stop the MCP reminders read failing when a reminder's recurrence rule was
+  not returned on a truncated page: an unresolved rule is reported as
+  `{"unavailable": true}` instead of failing the whole call.
+- Stop the MCP `icloud_photos_albums` tool failing with `upstream_failure`
+  for shared-stream libraries, which have no "All photos" album.
+- Keep MCP `icloud_reminders_list` reads within the per-call request budget:
+  stop paging once the requested number of reminders is known, and skip
+  per-reminder asset downloads the tool never returns. Medium-sized lists
+  previously failed with `request_budget_exceeded`.
+- Recover Find My device actions (`play_sound`, `display_message`,
+  `lost_device`) from a rejected session the same way device refreshes do:
+  re-authenticate with the saved session and retry, then force one full login
+  and retry a final time. Previously these actions raised
+  `PyiCloudAuthRequiredException` while location polling kept recovering.
+  Other errors are not retried, and `erase_device` is never resent.
+- Preserve manual list order when creating a top-level reminder (#571).
+
 - Harden trusted-device bridge websocket frame decoding: validate wire field types before conversion, reject length-delimited push message IDs, and route malformed frames to phase-specific prompt or verification failures (#556).
 - Stop 2FA bridge retries from silently falling back to the legacy verifier: a bridge challenge is single-use, so a rejected code, a consumed challenge, or an ambiguous transport failure retires it and raises `PyiCloudTrustedDeviceChallengeRequiredException`, telling callers to request a fresh code. Cancellation and unexpected verification failures retire the challenge too, then propagate their original exception (`KeyboardInterrupt` on cancellation, `ValueError` for a malformed push frame).
+- Recover reminder titles and notes for display when formatting attributes cannot be decoded, while protecting unreadable documents from updates.
 - Align the minimum Pydantic pin with the declared 2.14.1 runtime lower bound so the minimum-runtime installation check passes again.
 - Keep Apple HTTP 5xx responses from `/validate` and `/accountLogin` as service errors instead of treating them as an invalid cached session or rejected credentials, so a temporary outage no longer triggers a full reauthentication cycle. The CLI reports these as outages and keeps stored keyring passwords intact. File an issue if the underlying session rejection persists.
 - Preserve HTTP 5xx server failures during SRP authentication instead of converting
@@ -49,6 +96,15 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   repeatedly prompting for Advanced Data Protection consent during polling.
   Refresh expired queries, clear cached results on authentication reset, and
   leave failed queries uncached so subsequent service access can try again.
+- Write native-compatible Reminders hashtags and delete their CloudKit records when removing them, preserving unrelated reminder sync tokens (#559).
+
+### Tests
+
+- Build the CLI's Typer command tree once per test session instead of on every
+  `CliRunner.invoke`, so CLI tests with many invocations stay well inside the
+  2-second per-test timeout on slower machines.
+- Skip parsing source files that cannot contain a webservice lookup in the
+  endpoint inventory test.
 
 ## [2026.11.2] - 2026-11-13
 

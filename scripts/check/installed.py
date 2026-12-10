@@ -176,7 +176,7 @@ def main() -> None:
         "calendar",
         "contacts",
         "drive",
-        "findmyiphone",
+        "find_my",
         "hidemyemail",
         "invites",
         "mail",

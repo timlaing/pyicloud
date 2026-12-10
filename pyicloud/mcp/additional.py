@@ -363,12 +363,46 @@ class AdditionalReads:
                         "title": title,
                         "modified": timestamp(item.modified_at),
                         "locked": item.is_locked,
+                        "folder_id": text(getattr(item, "folder_id", None))
+                        if getattr(item, "folder_id", None)
+                        else None,
                     })
                     if len(records) >= limit:
                         break
             return bounded_result(records, limit, complete=False)
 
         return await self._run("notes", query, limit, read)
+
+    async def notes_folders(self, limit: int, offset: int = 0) -> ReadResult:
+        """Discover note folder identities and parent links, not note bodies."""
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or not 0 <= offset <= 2**31 - 1
+        ):
+            return ReadResult(error="invalid_argument")
+
+        def read(client: Any) -> ReadResult:
+            records: list[dict[str, Any]] = []
+            truncated = False
+            # One extra folder proves whether the source continues past this page.
+            with window(client.notes.folders(), offset + limit + 1) as folders:
+                for index, folder in enumerate(folders):
+                    if index < offset:
+                        continue
+                    if len(records) >= limit:
+                        truncated = True
+                        break
+                    records.append({
+                        "id": text(folder.id),
+                        "title": text(folder.name or ""),
+                        "parent_id": text(folder.parent_id)
+                        if folder.parent_id
+                        else None,
+                    })
+            return bounded_result(records, limit, complete=not truncated)
+
+        return await self._run("notes", "", limit, read)
 
     async def photo_libraries(self, limit: int) -> ReadResult:
         """Discover library handles without exposing zone-owner identifiers."""
@@ -391,12 +425,14 @@ class AdditionalReads:
 
         def read(_client: Any) -> ReadResult:
             library = self._get("photo-library", library_handle)
-            records = [
-                {
-                    "handle": self._store("photo-album", library.all),
+            records = []
+            # Shared-stream libraries (PhotoStreamLibrary) have no "All photos".
+            all_photos = getattr(library, "all", None)
+            if all_photos is not None:
+                records.append({
+                    "handle": self._store("photo-album", all_photos),
                     "title": "All photos",
-                }
-            ]
+                })
             with window(library.albums, limit) as albums:
                 for album in albums:
                     if len(records) >= limit:
@@ -544,6 +580,9 @@ class AdditionalReads:
                 "title": name,
                 "modified": timestamp(item.modified_at),
                 "locked": item.is_locked,
+                "folder_id": text(getattr(item, "folder_id", None))
+                if getattr(item, "folder_id", None)
+                else None,
             }
             kind, resource = "note", item.id
         elif service == "photos":

@@ -23,6 +23,8 @@ from tests.conftest import allow_source_reads
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "pyicloud"
 
+# Every resolver method's name ends in this, e.g. get_webservice_url.
+RESOLVER_SUFFIX = "webservice_url"
 
 # Matches get_webservice_url("key") and any future sibling resolver, so adding a
 # tolerant variant does not silently escape this check.
@@ -42,7 +44,7 @@ def _resolved_key(call: ast.Call) -> str | None:
     """Return the literal webservice key ``call`` resolves, if it resolves one."""
 
     func = call.func
-    if not isinstance(func, ast.Attribute) or not func.attr.endswith("webservice_url"):
+    if not isinstance(func, ast.Attribute) or not func.attr.endswith(RESOLVER_SUFFIX):
         return None
     if not call.args or not isinstance(call.args[0], ast.Constant):
         return None
@@ -66,7 +68,12 @@ def _powers_derived_from_source() -> dict[str, set[str]]:
 
     derived: dict[str, set[str]] = {}
     for source in PACKAGE_ROOT.rglob("*.py"):
-        tree = ast.parse(source.read_text(encoding="utf-8"))
+        text = source.read_text(encoding="utf-8")
+        # _resolved_key only matches attribute names ending in RESOLVER_SUFFIX,
+        # so a file without the text has nothing to find; skip parsing it.
+        if RESOLVER_SUFFIX not in text:
+            continue
+        tree = ast.parse(text)
         for node in ast.walk(tree):
             if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 continue

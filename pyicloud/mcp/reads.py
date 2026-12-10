@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from datetime import date, datetime, time
+from itertools import islice
 import json
 from secrets import token_urlsafe
 import time as clock
@@ -30,7 +31,7 @@ from pyicloud.services.reminders.exceptions import (
     RemindersAuthError,
     RemindersZoneNotFoundError,
 )
-from pyicloud.services.reminders.models import RemindersList
+from pyicloud.services.reminders.models import RecurrenceFrequency, RemindersList
 
 from .context import SessionOwner, ToolFailure
 
@@ -73,6 +74,49 @@ def calendar_time(value: Any) -> str | None:
         return datetime(year, month, day, hour, minute).isoformat()
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def calendar_flag(row: dict[str, Any], key: str) -> bool:
+    """Expose only genuine upstream booleans, never stringified nested fields."""
+    value = row.get(key, False)
+    if not isinstance(value, bool):
+        raise ToolFailure("upstream_failure")
+    return value
+
+
+def calendar_recurring(row: dict[str, Any]) -> bool:
+    """Validate both recurrence flags before combining them."""
+    master = calendar_flag(row, "recurrenceMaster")
+    exception = calendar_flag(row, "recurrenceException")
+    return master or exception
+
+
+def reminder_recurrence(item: Any, snapshot: Any) -> dict[str, Any] | None:
+    """Project one attached recurrence rule's frequency and interval only."""
+    rules = getattr(snapshot, "recurrence_rules", None) or {}
+    for rule_id in item.recurrence_rule_ids or ():
+        # Reminder references are bare ids; compound rules are keyed by record name.
+        name = (
+            rule_id
+            if rule_id.startswith("RecurrenceRule/")
+            else f"RecurrenceRule/{rule_id}"
+        )
+        rule = rules.get(name)
+        if rule is None:
+            continue
+        if rule.frequency_invalid:
+            raise ToolFailure("upstream_failure")
+        try:
+            return {
+                "frequency": RecurrenceFrequency(int(rule.frequency)).name.lower(),
+                "interval": int(rule.interval),
+            }
+        except (TypeError, ValueError, OverflowError):
+            raise ToolFailure("upstream_failure") from None
+    # References that did not resolve are not the same as no recurrence.
+    if item.recurrence_rule_ids:
+        return {"unavailable": True}
+    return None
 
 
 class ReadTools:
@@ -177,6 +221,14 @@ class ReadTools:
                 # The public Calendar API treats the end date as inclusive.
                 to_dt=datetime.combine(last, time()),
             )
+            # Bound the raw events before projecting: the extra event only
+            # proves truncation and never reaches the response.
+            page = list(
+                islice(
+                    (row for row in rows if row.get("pGuid") == calendar_id),
+                    limit + 1,
+                )
+            )
             return bounded_result(
                 (
                     {
@@ -185,11 +237,13 @@ class ReadTools:
                         "title": calendar_text(row.get("title", ""))[:4096],
                         "start": calendar_time(row.get("startDate")),
                         "end": calendar_time(row.get("endDate")),
+                        "all_day": calendar_flag(row, "allDay"),
+                        "recurring": calendar_recurring(row),
                     }
-                    for row in rows
-                    if row.get("pGuid") == calendar_id
+                    for row in page[:limit]
                 ),
                 limit,
+                complete=len(page) <= limit,
             )
 
         return await self.execute("calendar", limit, read)
@@ -237,7 +291,15 @@ class ReadTools:
                 list_id=route[0],
                 include_completed=include_completed,
                 results_limit=limit + 1,
+                # Stop paging once one extra live reminder proves truncation, and
+                # skip per-reminder asset downloads: only metadata is projected.
+                max_reminders=limit + 1,
+                download_assets=False,
             )
+            # Bound the raw reminders before projecting: the extra record only
+            # proves truncation and never reaches the response.
+            live = (item for item in snapshot.reminders if not item.deleted)
+            page = list(islice(live, limit + 1))
             return bounded_result(
                 (
                     {
@@ -247,11 +309,22 @@ class ReadTools:
                         "due_date": item.due_date.isoformat()
                         if item.due_date
                         else None,
+                        "parent_id": item.parent_reminder_id,
+                        "flagged": item.flagged,
+                        "priority": item.priority,
+                        "start_date": item.start_date.isoformat()
+                        if item.start_date
+                        else None,
+                        "all_day": item.all_day,
+                        "completed_date": item.completed_date.isoformat()
+                        if item.completed_date
+                        else None,
+                        "recurrence": reminder_recurrence(item, snapshot),
                     }
-                    for item in snapshot.reminders
-                    if not item.deleted
+                    for item in page[:limit]
                 ),
                 limit,
+                complete=len(page) <= limit,
             )
 
         return await self.execute("reminders", limit, read)

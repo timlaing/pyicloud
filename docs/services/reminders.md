@@ -122,6 +122,20 @@ print(result.attachments.keys())
 print(result.hashtags.keys())
 ```
 
+`results_limit` is the CloudKit page size, not a cap: by default every page of
+the list is fetched. For bounded reads, pass `max_reminders` to stop paging once
+that many live reminders of the list were read (related records such as alarms
+may then be partial), and `download_assets=False` to skip the per-reminder
+Urgent alarm asset download (`urgent` then carries only its checksum):
+
+```python
+preview = api.reminders.list_reminders(
+    list_id=target_list,
+    max_reminders=20,
+    download_assets=False,
+)
+```
+
 `list_reminders()` returns a `ListRemindersResult` containing:
 
 - `reminders`
@@ -179,6 +193,9 @@ alarm, trigger = reminders.add_location_trigger(
 for row in reminders.alarms_for(reminder):
     print(row.alarm.id, row.trigger.id if row.trigger else None)
 ```
+
+Existing vehicle alarms are returned as `VehicleTrigger` records. Their optional
+`event` is the CloudKit integer code. The API supports reading these triggers.
 
 _Add hashtags, URL attachments, and recurrence rules:_
 

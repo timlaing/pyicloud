@@ -38,6 +38,7 @@ from pyicloud.services.reminders.models import (
     EarlyReminder,
     EarlyReminderUnit,
     ImageAttachment,
+    LocationTrigger,
     Proximity,
     RecurrenceFrequency,
     Reminder,
@@ -1017,6 +1018,25 @@ def reminders_sync_cursor(
     _sync_cursor_payload(state, cursor)
 
 
+def _alarm_rows(payload: list[AlarmWithTrigger]) -> list[tuple[Any, ...]]:
+    """Build table rows for reminder alarms and their optional triggers."""
+
+    rows: list[tuple[Any, ...]] = []
+    for row in payload:
+        trigger = row.trigger
+        location = trigger if isinstance(trigger, LocationTrigger) else None
+        rows.append((
+            row.alarm.id,
+            trigger.id if trigger else None,
+            type(trigger).__name__.removesuffix("Trigger") if trigger else None,
+            location.title if location else None,
+            location.address if location else None,
+            location.radius if location else None,
+            _proximity_label(location.proximity if location else None),
+        ))
+    return rows
+
+
 @alarm_app.command("list")
 def reminders_alarm_list(
     ctx: typer.Context,
@@ -1049,28 +1069,20 @@ def reminders_alarm_list(
     if state.json_output:
         state.write_json(payload)
         return
+    rows = _alarm_rows(payload)
     state.console.print(
         console_table(
             "Reminder Alarms",
             [
                 "Alarm ID",
                 "Trigger ID",
+                "Type",
                 "Title",
                 "Address",
                 "Radius",
                 "Proximity",
             ],
-            [
-                (
-                    row.alarm.id,
-                    row.trigger.id if row.trigger else None,
-                    row.trigger.title if row.trigger else None,
-                    row.trigger.address if row.trigger else None,
-                    row.trigger.radius if row.trigger else None,
-                    _proximity_label(row.trigger.proximity if row.trigger else None),
-                )
-                for row in payload
-            ],
+            rows,
         )
     )
 
@@ -1556,6 +1568,10 @@ def reminders_recurrence_list(
     reminders = _reminders_service(api)
     reminder = _resolve_reminder(api, reminder_id)
     payload = _reminders_call(api, lambda: reminders.recurrence_rules_for(reminder))
+    if any(row.frequency_invalid for row in payload):
+        raise CLIAbort(
+            "iCloud returned a recurrence rule with an unrecognised frequency."
+        )
     if state.json_output:
         state.write_json(payload)
         return

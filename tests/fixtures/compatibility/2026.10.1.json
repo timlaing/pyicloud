@@ -5,12 +5,12 @@
   },
   "class_modules": {
     "pyicloud.PyiCloudService": "pyicloud.base",
-    "pyicloud.AppleDevice": "pyicloud.services.findmyiphone",
+    "pyicloud.AppleDevice": "pyicloud.services.find_my.apple_device",
     "pyicloud.services.AccountService": "pyicloud.services.account",
     "pyicloud.services.CalendarService": "pyicloud.services.calendar",
     "pyicloud.services.ContactsService": "pyicloud.services.contacts",
     "pyicloud.services.DriveService": "pyicloud.services.drive",
-    "pyicloud.services.FindMyiPhoneServiceManager": "pyicloud.services.findmyiphone",
+    "pyicloud.services.FindMyiPhoneServiceManager": "pyicloud.services.find_my.find_my",
     "pyicloud.services.HideMyEmailService": "pyicloud.services.hidemyemail",
     "pyicloud.services.NotesService": "pyicloud.services.notes.service",
     "pyicloud.services.PhotosService": "pyicloud.services.photos.service",
@@ -20,7 +20,8 @@
   "cli": { "lists_exit": 0, "usage_exit": 2 },
   "cookie_header": "#LWP-Cookies-2.0",
   "decisions": [
-    "PhotosService module metadata intentionally changed from pyicloud.services.photos_cloudkit.service to pyicloud.services.photos.service in PR #472; the supported facade constructor remains unchanged. Mail and Invites are later additions, not removals from this released baseline."
+    "PhotosService module metadata intentionally changed from pyicloud.services.photos_cloudkit.service to pyicloud.services.photos.service in PR #472; the supported facade constructor remains unchanged. Mail and Invites are later additions, not removals from this released baseline.",
+    "AppleDevice and FindMyiPhoneServiceManager module metadata intentionally changed from pyicloud.services.findmyiphone to pyicloud.services.find_my.apple_device and pyicloud.services.find_my.find_my respectively in the Find My package split; the pyicloud.AppleDevice and pyicloud.services.FindMyiPhoneServiceManager facade imports and their constructors remain unchanged."
   ],
   "exceptions": {
     "pyicloud.exceptions.PyiCloudException": ["builtins.Exception"],

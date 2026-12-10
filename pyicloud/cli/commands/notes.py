@@ -35,7 +35,7 @@ from pyicloud.cli.options import (
 )
 from pyicloud.cli.output import console_table
 from pyicloud.services.notes.encoding import MAX_INLINE_NOTE_BYTES
-from pyicloud.services.notes.exceptions import NoteLockedError, NoteNotFound, NotesError
+from pyicloud.services.notes.exceptions import NotesError
 from pyicloud.services.notes.models.rich import RichNoteBody
 
 app = typer.Typer(help="Inspect, render, export, and manage Notes.")
@@ -95,7 +95,7 @@ def _notes_call(api: PyiCloudService, fn: Callable[[], Any]) -> Any:
 
     try:
         return service_call(NOTES, fn, account_name=api.account_name)
-    except (NoteNotFound, NoteLockedError) as err:
+    except NotesError as err:
         raise CLIAbort(str(err)) from err
 
 

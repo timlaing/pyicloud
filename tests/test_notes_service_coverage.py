@@ -232,6 +232,25 @@ class NotesListingCoverageTest(NotesServiceSetupMixin, unittest.TestCase):
         self.assertEqual(folders[1].parent_id, "Folder/1")
         self.assertEqual(service._folder_name_cache["Folder/1"], "Inbox")
 
+    def test_folders_raises_on_error_item(self) -> None:
+        """Folder discovery raises NotesApiError for per-record CloudKit errors."""
+        service = self._service()
+        service._raw.changes.return_value = [
+            _zone(
+                _note_record("Folder/1", title="Inbox", record_type="Folder"),
+                CKErrorItem(
+                    serverErrorCode="SERVER_FAILURE",
+                    reason="boom",
+                    recordName="Folder/2",
+                ),
+            )
+        ]
+
+        with self.assertRaises(NotesApiError) as ctx:
+            list(service.folders())
+
+        self.assertIn("SERVER_FAILURE", str(ctx.exception))
+
     def test_in_folder_filters_and_uppercases_folder_match(self) -> None:
         """in_folder yields only matching, non-deleted notes newest-first."""
         service = self._service()

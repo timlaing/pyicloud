@@ -45,6 +45,7 @@ async def test_company_discovery_and_selected_details_are_pageable() -> None:
     assert isinstance(listed, CallToolResult)
     assert listed.structured_content is not None
     row = listed.structured_content["records"][0]
+    assert set(row) == {"handle", "first_name", "last_name", "company_name"}
     assert row["company_name"] == "Synthetic Company"
     assert "emails" not in row
     assert "phones" not in row
@@ -85,3 +86,20 @@ async def test_contact_detail_paging_arguments_fail_closed(
         "unknown", True, True, offset, limit
     )
     assert result.error == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_contact_tools_document_discovery_only_handles() -> None:
+    """MCP descriptions state that details are bound to a recent discovery."""
+    server = build_server(owner=owner_for(MagicMock(), services=("contacts",)))
+    tools = {tool.name: tool for tool in await server.list_tools()}
+    listing = tools["icloud_contacts_list"].description or ""
+    details = tools["icloud_contact_details"].description or ""
+    assert "handle" in listing
+    assert "at most 10 minutes" in listing
+    assert "1,000-entry handle cache" in listing
+    assert "icloud_contacts_list" in details
+    assert "no stable contact id" in details
+    assert "expired_or_unknown_handle" in details
+    properties = tools["icloud_contact_details"].input_schema.get("properties", {})
+    assert "id" not in properties

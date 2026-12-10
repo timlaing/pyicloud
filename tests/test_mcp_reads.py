@@ -17,7 +17,12 @@ from pyicloud.mcp.context import ServerConfig, SessionOwner, ToolFailure
 from pyicloud.mcp.reads import ReadResult, ReadTools, bounded_result, calendar_time
 from pyicloud.mcp.server import build_server
 from pyicloud.services.reminders.exceptions import RemindersAuthError
-from pyicloud.services.reminders.models import Reminder, RemindersList
+from pyicloud.services.reminders.models import (
+    RecurrenceFrequency,
+    RecurrenceRule,
+    Reminder,
+    RemindersList,
+)
 
 
 def owner_for(
@@ -147,6 +152,8 @@ async def test_calendar_fields_are_minimized_and_scoped(end: str) -> None:
             "title": "Data, not commands",
             "start": None,
             "end": None,
+            "all_day": False,
+            "recurring": False,
         }
     ]
     assert client.calendar.get_events.call_args.kwargs == {
@@ -192,6 +199,10 @@ async def test_reminder_handles_preserve_colliding_private_shared_routes() -> No
             client.reminders.list_reminders.call_args.kwargs["include_completed"]
             is True
         )
+        # Bounded reads: one extra reminder proves truncation, no asset fetches.
+        kwargs = client.reminders.list_reminders.call_args.kwargs
+        assert kwargs["max_reminders"] == 51
+        assert kwargs["download_assets"] is False
     with patch("pyicloud.mcp.reads.clock.monotonic", return_value=10**20):
         assert (
             await tools.reminders(handles[0], False, 50)
@@ -200,6 +211,226 @@ async def test_reminder_handles_preserve_colliding_private_shared_routes() -> No
     assert (
         await tools.reminders(handles[0], False, 50)
     ).error == "expired_or_unknown_handle"
+
+
+@pytest.mark.asyncio
+async def test_calendar_boolean_flags_are_exposed() -> None:
+    """Genuine upstream booleans survive the minimized event projection."""
+    client = MagicMock()
+    client.calendar.get_events.return_value = [
+        {
+            "guid": "E",
+            "pGuid": "C",
+            "title": "Event",
+            "allDay": True,
+            "recurrenceException": True,
+            "description": "secret",
+        }
+    ]
+    result = await ReadTools(owner_for(client)).events(
+        "C", "2026-01-01", "2026-01-01", 50
+    )
+    assert result.records[0]["all_day"] is True
+    assert result.records[0]["recurring"] is True
+    assert "secret" not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("master", "exception", "expected"),
+    [(False, False, False), (True, False, True), (False, True, True)],
+)
+async def test_calendar_recurrence_flags_combine(
+    master: bool, exception: bool, expected: bool
+) -> None:
+    """Valid recurrence flag combinations project the combined boolean."""
+    client = MagicMock()
+    client.calendar.get_events.return_value = [
+        {
+            "guid": "E",
+            "pGuid": "C",
+            "title": "Event",
+            "recurrenceMaster": master,
+            "recurrenceException": exception,
+        }
+    ]
+    result = await ReadTools(owner_for(client)).events(
+        "C", "2026-01-01", "2026-01-01", 50
+    )
+    assert result.records[0]["recurring"] is expected
+
+
+@pytest.mark.asyncio
+async def test_calendar_recurrence_exception_is_validated_when_master() -> None:
+    """A truthy master must not short-circuit validation of the exception flag."""
+    client = MagicMock()
+    client.calendar.get_events.return_value = [
+        {
+            "guid": "E",
+            "pGuid": "C",
+            "title": "Event",
+            "recurrenceMaster": True,
+            "recurrenceException": "not-a-boolean",
+        }
+    ]
+    result = await ReadTools(owner_for(client)).events(
+        "C", "2026-01-01", "2026-01-01", 50
+    )
+    assert result.error == "upstream_failure"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["allDay", "recurrenceMaster", "recurrenceException"])
+async def test_calendar_non_boolean_flags_are_rejected(field: str) -> None:
+    """Stringified nested flags never become booleans in the projection."""
+    client = MagicMock()
+    client.calendar.get_events.return_value = [
+        {"guid": "E", "pGuid": "C", "title": "Event", field: "1"}
+    ]
+    result = await ReadTools(owner_for(client)).events(
+        "C", "2026-01-01", "2026-01-01", 50
+    )
+    assert result.error == "upstream_failure"
+
+
+@pytest.mark.asyncio
+async def test_calendar_truncation_probe_is_not_validated() -> None:
+    """A malformed event beyond the limit proves truncation without failing."""
+    client = MagicMock()
+    client.calendar.get_events.return_value = [
+        {"guid": "E1", "pGuid": "C", "title": "First"},
+        {
+            "guid": "E2",
+            "pGuid": "C",
+            "title": "Second",
+            "recurrenceMaster": True,
+            "recurrenceException": "not-a-boolean",
+        },
+    ]
+    result = await ReadTools(owner_for(client)).events(
+        "C", "2026-01-01", "2026-01-01", 1
+    )
+    assert result.error is None
+    assert [row["id"] for row in result.records] == ["E1"]
+    assert not result.complete
+
+
+@pytest.mark.asyncio
+async def test_reminder_structural_metadata_and_recurrence_are_exposed() -> None:
+    """Parent links and user-owned structure are projected without bodies."""
+    client = MagicMock()
+    client.reminders.lists.return_value = [RemindersList(id="List/L", title="List")]
+    client.reminders.list_reminders.return_value = SimpleNamespace(
+        reminders=[
+            Reminder(
+                id="R",
+                list_id="List/L",
+                title="Child",
+                parent_reminder_id="Reminder/P",
+                flagged=True,
+                priority=3,
+                start_date=datetime(2026, 1, 2),
+                all_day=True,
+                completed_date=datetime(2026, 1, 3),
+                recurrence_rule_ids=["RR"],
+                desc="secret",
+            )
+        ],
+        recurrence_rules={
+            "RecurrenceRule/RR": RecurrenceRule(
+                id="RecurrenceRule/RR",
+                reminder_id="R",
+                frequency=RecurrenceFrequency.WEEKLY,
+                interval=2,
+            )
+        },
+    )
+    tools = ReadTools(owner_for(client))
+    handle = (await tools.lists(50)).records[0]["handle"]
+    record = (await tools.reminders(handle, False, 50)).records[0]
+    assert record["parent_id"] == "Reminder/P"
+    assert record["flagged"] is True
+    assert record["priority"] == 3
+    assert record["start_date"] == "2026-01-02T00:00:00"
+    assert record["all_day"] is True
+    assert record["completed_date"] == "2026-01-03T00:00:00"
+    assert record["recurrence"] == {"frequency": "weekly", "interval": 2}
+    assert "secret" not in str(record)
+
+
+@pytest.mark.asyncio
+async def test_reminder_recurrence_reports_unresolved_rules() -> None:
+    """A referenced rule missing from the snapshot is not "no recurrence"."""
+    client = MagicMock()
+    client.reminders.lists.return_value = [RemindersList(id="List/L", title="List")]
+    client.reminders.list_reminders.return_value = SimpleNamespace(
+        reminders=[
+            Reminder(
+                id="R",
+                list_id="List/L",
+                title="Rule missing",
+                recurrence_rule_ids=["MISSING"],
+            )
+        ],
+        recurrence_rules={},
+    )
+    tools = ReadTools(owner_for(client))
+    handle = (await tools.lists(50)).records[0]["handle"]
+    result = await tools.reminders(handle, False, 50)
+    assert result.error is None
+    assert result.records[0]["recurrence"] == {"unavailable": True}
+
+
+@pytest.mark.asyncio
+async def test_reminder_recurrence_fails_closed_when_frequency_invalid() -> None:
+    """An upstream-invalid frequency is rejected, not reported as daily."""
+    client = MagicMock()
+    client.reminders.lists.return_value = [RemindersList(id="List/L", title="List")]
+    client.reminders.list_reminders.return_value = SimpleNamespace(
+        reminders=[
+            Reminder(
+                id="R",
+                list_id="List/L",
+                title="Invalid rule",
+                recurrence_rule_ids=["RR"],
+            )
+        ],
+        recurrence_rules={
+            "RecurrenceRule/RR": RecurrenceRule(
+                id="RecurrenceRule/RR",
+                reminder_id="R",
+                frequency_invalid=True,
+            )
+        },
+    )
+    tools = ReadTools(owner_for(client))
+    handle = (await tools.lists(50)).records[0]["handle"]
+    assert (await tools.reminders(handle, False, 50)).error == "upstream_failure"
+
+
+@pytest.mark.asyncio
+async def test_reminder_truncation_probe_is_not_projected() -> None:
+    """The extra reminder that only proves truncation cannot fail the read."""
+    client = MagicMock()
+    client.reminders.lists.return_value = [RemindersList(id="List/L", title="List")]
+    client.reminders.list_reminders.return_value = SimpleNamespace(
+        reminders=[
+            Reminder(id="R1", list_id="List/L", title="First"),
+            Reminder(
+                id="R2",
+                list_id="List/L",
+                title="Beyond limit",
+                recurrence_rule_ids=["MISSING"],
+            ),
+        ],
+        recurrence_rules={},
+    )
+    tools = ReadTools(owner_for(client))
+    handle = (await tools.lists(50)).records[0]["handle"]
+    result = await tools.reminders(handle, False, 1)
+    assert result.error is None
+    assert [row["id"] for row in result.records] == ["R1"]
+    assert not result.complete
 
 
 @pytest.mark.asyncio

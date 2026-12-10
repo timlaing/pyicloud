@@ -67,6 +67,7 @@ from .models import (
     ReminderChangeEvent,
     RemindersList,
     URLAttachment,
+    VehicleTrigger,
 )
 from .models.domain import ZonedRemindersRecord
 
@@ -544,12 +545,21 @@ class RemindersService(BaseService):
         list_id: str | RemindersList,
         include_completed: bool = False,
         results_limit: int = 200,
+        *,
+        max_reminders: int | None = None,
+        download_assets: bool = True,
     ) -> ListRemindersResult:
         """
         Return a compound reminder snapshot for one list.
 
         The result includes the list's reminders plus related alarms,
         triggers, attachments, hashtags, and recurrence rules keyed by ID.
+
+        ``results_limit`` is the CloudKit page size; all pages are fetched
+        unless ``max_reminders`` is given, in which case paging stops once that
+        many live reminders of the list were read (related records may then be
+        partial). ``download_assets=False`` skips per-reminder asset downloads
+        (Urgent alarm details keep only their checksum).
         """
         if isinstance(list_id, RemindersList):
             scope, zone_name, zone_owner = (
@@ -573,6 +583,8 @@ class RemindersService(BaseService):
             list_id=list_id,
             include_completed=include_completed,
             results_limit=results_limit,
+            max_reminders=max_reminders,
+            download_assets=download_assets,
             scope=scope,
             zone_name=zone_name,
             zone_owner=zone_owner,
@@ -615,7 +627,7 @@ class RemindersService(BaseService):
 
     def _record_to_alarm_trigger(
         self, rec: CKRecord
-    ) -> LocationTrigger | DateTrigger | None:
+    ) -> LocationTrigger | DateTrigger | VehicleTrigger | None:
         return self._mapper.record_to_alarm_trigger(rec)
 
     def _record_to_attachment(self, rec: CKRecord) -> Attachment | None:

@@ -34,7 +34,7 @@ from pyicloud.exceptions import (
     is_server_error,
 )
 from pyicloud.services.drive import DriveNode, DriveService
-from pyicloud.services.findmyiphone import AppleDevice
+from pyicloud.services.find_my import AppleDevice
 from pyicloud.ssl_context import configurable_ssl_verification
 
 from .account_index import (
