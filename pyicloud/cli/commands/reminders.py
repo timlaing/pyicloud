@@ -1568,6 +1568,10 @@ def reminders_recurrence_list(
     reminders = _reminders_service(api)
     reminder = _resolve_reminder(api, reminder_id)
     payload = _reminders_call(api, lambda: reminders.recurrence_rules_for(reminder))
+    if any(row.frequency_invalid for row in payload):
+        raise CLIAbort(
+            "iCloud returned a recurrence rule with an unrecognised frequency."
+        )
     if state.json_output:
         state.write_json(payload)
         return
