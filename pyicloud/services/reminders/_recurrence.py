@@ -66,6 +66,9 @@ def decode_days_of_week(value: object) -> list[RecurrenceDayOfWeek]:
             day, week = entry, 0
         if day is None or isinstance(day, bool) or isinstance(week, bool):
             raise ValueError("day-of-week entries must be integers")
+        if isinstance(day, float) or isinstance(week, float):
+            # int() would truncate 2.9 silently or raise OverflowError on inf.
+            raise ValueError("day-of-week entries must be integers")
         try:
             days.append(
                 RecurrenceDayOfWeek(
@@ -73,7 +76,7 @@ def decode_days_of_week(value: object) -> list[RecurrenceDayOfWeek]:
                     week_number=0 if week is None else int(week),
                 )
             )
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"invalid day-of-week entry {entry!r}: {exc}") from exc
     return days
 

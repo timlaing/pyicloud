@@ -56,6 +56,8 @@ class TestDecodeDaysOfWeek:
             [True],
             [{"dayOfTheWeek": 9}],
             [{"dayOfTheWeek": "x"}],
+            [{"dayOfTheWeek": 2.9, "weekNumber": 1.9}],
+            [{"dayOfTheWeek": 1e999}],
         ],
     )
     def test_invalid_entries_raise(self, raw: object) -> None:
