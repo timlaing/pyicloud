@@ -1744,6 +1744,12 @@ def reminders_recurrence_create(
 ) -> None:
     """Create a recurrence rule on one reminder."""
 
+    parsed_days_of_week = _parse_days_of_week(selectors.days_of_week)
+    parsed_days_of_month = _parse_int_csv(selectors.days_of_month)
+    parsed_months_of_year = _parse_int_csv(selectors.months_of_year)
+    parsed_weeks_of_year = _parse_int_csv(selectors.weeks_of_year)
+    parsed_days_of_year = _parse_int_csv(selectors.days_of_year)
+    parsed_set_positions = _parse_int_csv(selectors.set_positions)
     common.store(ctx)
     state = get_state(ctx)
     api = state.get_api()
@@ -1757,12 +1763,12 @@ def reminders_recurrence_create(
             interval=interval,
             occurrence_count=occurrence_count,
             first_day_of_week=first_day_of_week,
-            days_of_the_week=_parse_days_of_week(selectors.days_of_week),
-            days_of_the_month=_parse_int_csv(selectors.days_of_month),
-            months_of_the_year=_parse_int_csv(selectors.months_of_year),
-            weeks_of_the_year=_parse_int_csv(selectors.weeks_of_year),
-            days_of_the_year=_parse_int_csv(selectors.days_of_year),
-            set_positions=_parse_int_csv(selectors.set_positions),
+            days_of_the_week=parsed_days_of_week,
+            days_of_the_month=parsed_days_of_month,
+            months_of_the_year=parsed_months_of_year,
+            weeks_of_the_year=parsed_weeks_of_year,
+            days_of_the_year=parsed_days_of_year,
+            set_positions=parsed_set_positions,
         ),
     )
     if state.json_output:
