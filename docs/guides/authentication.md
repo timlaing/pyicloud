@@ -29,6 +29,15 @@ api = PyiCloudService("jappleseed@apple.com", "password")
 In the event that the username/password combination is invalid, a
 `PyiCloudFailedLoginException` exception is thrown.
 
+The Apple Account identifier is trimmed and lower-cased before use. If your
+account uses an iCloud+ custom-domain Mail address, sign in with the account's
+primary `@me.com` or `@icloud.com` address: Apple may reject the custom-domain
+address at `signin/complete`. When that call fails,
+`PyiCloudFailedLoginException` keeps the HTTP status or Apple error code in its
+`code` attribute and the response (when available) in `response`, so callers can
+distinguish a rejected alias from a wrong password, a locked account or a rate
+limit.
+
 If the country/region setting of your Apple ID is China mainland, you
 should pass `china_mainland=True` to the `PyiCloudService` class:
 
