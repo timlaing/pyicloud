@@ -579,3 +579,27 @@ def test_session_path_uses_canonical_name_without_an_original_identifier() -> No
 
     with patch("pyicloud.session.path.exists", return_value=False):
         assert session.session_path == "/cookies/timexamplecom.session"
+
+
+def test_clear_persistence_removes_canonical_and_legacy_files() -> None:
+    """A logout removes both the current and the pre-normalisation session files."""
+    service = MagicMock()
+    service.account_name = "tim@example.com"
+    service._apple_id_input = "Tim@Example.COM"
+    session = PyiCloudSession.__new__(PyiCloudSession)
+    session._service = service
+    session._cookie_directory = "/cookies"
+    session.cookies = MagicMock()
+    session._logger = MagicMock()
+    session._data = {"session_token": "token"}
+
+    with patch("pyicloud.session.os.remove") as remove:
+        session.clear_persistence(remove_files=True)
+
+    assert {entry.args[0] for entry in remove.call_args_list} == {
+        "/cookies/timexamplecom.cookiejar",
+        "/cookies/TimExampleCOM.cookiejar",
+        "/cookies/timexamplecom.session",
+        "/cookies/TimExampleCOM.session",
+    }
+    assert session._data == {}
