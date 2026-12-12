@@ -8,6 +8,15 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [Unreleased]
 
+### Added
+
+- Preserve Reminders recurrence selector fields: `RecurrenceRule` now carries
+  `days_of_the_week` (structured `RecurrenceDayOfWeek` entries),
+  `days_of_the_month`, `months_of_the_year`, `weeks_of_the_year`,
+  `days_of_the_year`, and `set_positions`. Create/update accept them, MCP
+  projections expose non-empty selectors, and the CLI can set them and shows
+  them in `recurrence list` (#608).
+
 ### Fixed
 
 - Preserve the HTTP status or Apple error code and response when

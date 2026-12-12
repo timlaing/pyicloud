@@ -426,6 +426,25 @@ def test_reminders_subgroup_text_output_paths() -> None:
     )
 
 
+def test_reminders_recurrence_create_rejects_invalid_selector() -> None:
+    """An invalid selector aborts before any recurrence write."""
+
+    fake_api = FakeAPI()
+    result = invoke(
+        fake_api,
+        "reminders",
+        "recurrence",
+        "create",
+        "Reminder/A",
+        "--days-of-week",
+        "not-a-day",
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, CLIAbort)
+    assert "Invalid day-of-week entry" in str(result.exception)
+
+
 def test_reminders_recurrence_list_rejects_invalid_frequency() -> None:
     """An unrecognised upstream frequency is not rendered as daily."""
 

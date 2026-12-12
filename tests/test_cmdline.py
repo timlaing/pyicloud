@@ -75,6 +75,7 @@ from pyicloud.services.reminders.models import (
     ListRemindersResult,
     LocationTrigger,
     Proximity,
+    RecurrenceDayOfWeek,
     RecurrenceFrequency,
     RecurrenceRule,
     Reminder,
@@ -844,6 +845,11 @@ class FakeReminders:
                 interval=1,
                 occurrence_count=0,
                 first_day_of_week=1,
+                days_of_the_week=[
+                    RecurrenceDayOfWeek(day_of_the_week=2),
+                    RecurrenceDayOfWeek(day_of_the_week=3),
+                ],
+                days_of_the_month=[1, 15],
             )
         }
         self.snapshot_requests: list[dict[str, Any]] = []
@@ -1084,6 +1090,12 @@ class FakeReminders:
         interval: int = 1,
         occurrence_count: int = 0,
         first_day_of_week: int = 0,
+        days_of_the_week: list[RecurrenceDayOfWeek] | None = None,
+        days_of_the_month: list[int] | None = None,
+        months_of_the_year: list[int] | None = None,
+        weeks_of_the_year: list[int] | None = None,
+        days_of_the_year: list[int] | None = None,
+        set_positions: list[int] | None = None,
     ) -> RecurrenceRule:
         """Create and attach a recurrence rule, returning it."""
         rule = RecurrenceRule(
@@ -1093,6 +1105,12 @@ class FakeReminders:
             interval=interval,
             occurrence_count=occurrence_count,
             first_day_of_week=first_day_of_week,
+            days_of_the_week=days_of_the_week or [],
+            days_of_the_month=days_of_the_month or [],
+            months_of_the_year=months_of_the_year or [],
+            weeks_of_the_year=weeks_of_the_year or [],
+            days_of_the_year=days_of_the_year or [],
+            set_positions=set_positions or [],
         )
         self.recurrence_rows[rule.id] = rule
         reminder.recurrence_rule_ids.append(rule.id)
@@ -1106,6 +1124,12 @@ class FakeReminders:
         interval: int | None = None,
         occurrence_count: int | None = None,
         first_day_of_week: int | None = None,
+        days_of_the_week: list[RecurrenceDayOfWeek] | None = None,
+        days_of_the_month: list[int] | None = None,
+        months_of_the_year: list[int] | None = None,
+        weeks_of_the_year: list[int] | None = None,
+        days_of_the_year: list[int] | None = None,
+        set_positions: list[int] | None = None,
     ) -> None:
         """Update the recurrence rule's fields if provided."""
         if frequency is not None:
@@ -1116,6 +1140,18 @@ class FakeReminders:
             recurrence_rule.occurrence_count = occurrence_count
         if first_day_of_week is not None:
             recurrence_rule.first_day_of_week = first_day_of_week
+        if days_of_the_week is not None:
+            recurrence_rule.days_of_the_week = days_of_the_week
+        if days_of_the_month is not None:
+            recurrence_rule.days_of_the_month = days_of_the_month
+        if months_of_the_year is not None:
+            recurrence_rule.months_of_the_year = months_of_the_year
+        if weeks_of_the_year is not None:
+            recurrence_rule.weeks_of_the_year = weeks_of_the_year
+        if days_of_the_year is not None:
+            recurrence_rule.days_of_the_year = days_of_the_year
+        if set_positions is not None:
+            recurrence_rule.set_positions = set_positions
 
     def delete_recurrence_rule(
         self, reminder: Reminder, recurrence_rule: RecurrenceRule
@@ -6242,6 +6278,18 @@ def test_reminders_subgroup_commands() -> None:
     recurrence_list_payload = json.loads(recurrence_list_result.stdout)
     assert recurrence_list_result.exit_code == 0
     assert recurrence_list_payload[0]["id"] == "Recurrence/WEEKLY"
+    assert recurrence_list_payload[0]["days_of_the_month"] == [1, 15]
+
+    recurrence_table_result = _invoke(
+        fake_api,
+        "reminders",
+        "recurrence",
+        "list",
+        "Reminder/A",
+    )
+    assert recurrence_table_result.exit_code == 0
+    assert "Selectors" in recurrence_table_result.stdout
+    assert "Mon,Tue" in recurrence_table_result.stdout
 
     recurrence_create_result = _invoke(
         fake_api,
@@ -6253,11 +6301,22 @@ def test_reminders_subgroup_commands() -> None:
         "monthly",
         "--interval",
         "2",
+        "--days-of-week",
+        "2:1,4",
+        "--days-of-month",
+        "1,15",
+        "--set-positions=-1",
         output_format="json",
     )
     recurrence_create_payload = json.loads(recurrence_create_result.stdout)
     recurrence_suffix = recurrence_create_payload["id"].split("/", 1)[1]
     assert recurrence_create_result.exit_code == 0
+    assert recurrence_create_payload["days_of_the_week"] == [
+        {"day_of_the_week": 2, "week_number": 1},
+        {"day_of_the_week": 4, "week_number": 0},
+    ]
+    assert recurrence_create_payload["days_of_the_month"] == [1, 15]
+    assert recurrence_create_payload["set_positions"] == [-1]
 
     recurrence_update_result = _invoke(
         fake_api,
@@ -6272,12 +6331,18 @@ def test_reminders_subgroup_commands() -> None:
         "3",
         "--occurrence-count",
         "4",
+        "--days-of-month",
+        "",
+        "--months-of-year",
+        "3",
         output_format="json",
     )
     recurrence_update_payload = json.loads(recurrence_update_result.stdout)
     assert recurrence_update_result.exit_code == 0
     assert recurrence_update_payload["interval"] == 3
     assert recurrence_update_payload["occurrence_count"] == 4
+    assert recurrence_update_payload["days_of_the_month"] == []
+    assert recurrence_update_payload["months_of_the_year"] == [3]
 
     recurrence_delete_result = _invoke(
         fake_api,
@@ -6341,6 +6406,34 @@ def test_reminders_commands_report_errors() -> None:
     )
     assert zero_alert_result.exit_code != 0
     assert "must be positive" in zero_alert_result.stderr
+
+    bad_day_result = _invoke(
+        fake_api,
+        "reminders",
+        "recurrence",
+        "update",
+        "Reminder/A",
+        "WEEKLY",
+        "--days-of-week",
+        "nope",
+    )
+    assert bad_day_result.exit_code != 0
+    assert bad_day_result.exception is not None
+    assert "Invalid day-of-week entry" in bad_day_result.exception.args[0]
+
+    bad_selector_result = _invoke(
+        fake_api,
+        "reminders",
+        "recurrence",
+        "update",
+        "Reminder/A",
+        "WEEKLY",
+        "--days-of-month",
+        "nope",
+    )
+    assert bad_selector_result.exit_code != 0
+    assert bad_selector_result.exception is not None
+    assert "Invalid integer list" in bad_selector_result.exception.args[0]
 
     hashtag_result = _invoke(
         fake_api,
