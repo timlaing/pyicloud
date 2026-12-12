@@ -32,7 +32,11 @@ from pyicloud.cli.options import (
     store_command_options,
 )
 from pyicloud.cli.output import console_kv_table, console_table, format_color_value
-from pyicloud.services.reminders.exceptions import RemindersApiError, RemindersAuthError
+from pyicloud.services.reminders.exceptions import (
+    RemindersApiError,
+    RemindersAuthError,
+    RemindersZoneNotFoundError,
+)
 from pyicloud.services.reminders.models import (
     AlarmWithTrigger,
     EarlyReminder,
@@ -169,6 +173,27 @@ def _reminders_call(api: PyiCloudService, fn: Callable[[], Any]) -> Any:
         raise CLIAbort(str(err)) from err
 
 
+def _reminders_read_call(
+    api: PyiCloudService,
+    fn: Callable[[], TRelated],
+    *,
+    default: TRelated,
+) -> TRelated:
+    """Wrap read-only reminder calls, returning ``default`` if the zone is missing."""
+
+    try:
+        return cast(TRelated, service_call(REMINDERS, fn, account_name=api.account_name))
+    except RemindersZoneNotFoundError:
+        return default
+    except (
+        LookupError,
+        ValidationError,
+        RemindersApiError,
+        RemindersAuthError,
+    ) as err:
+        raise CLIAbort(str(err)) from err
+
+
 def _shared_reminder_matches(reminders: Any, reminder_id: str) -> list[Reminder]:
     """Probe explicit shared contexts, retaining all matching zone identities."""
     matches: dict[tuple[str, str, str | None, str], Reminder] = {}
@@ -225,19 +250,24 @@ def _list_reminder_rows(
     reminders = _reminders_service(api)
     results_limit = max(limit, 200)
     if list_id:
-        snapshot = _reminders_call(
+        snapshot = _reminders_read_call(
             api,
             lambda: reminders.list_reminders(
                 list_id=_normalize_prefixed_id(list_id, "List"),
                 include_completed=include_completed,
                 results_limit=results_limit,
             ),
+            default=None,
         )
+        if snapshot is None:
+            return []
         return cast(list[Reminder], snapshot.reminders[:limit])
 
     rows: list[Reminder] = []
     seen_ids: set[tuple[str, str, str | None, str]] = set()
-    for reminder_list in _reminders_call(api, lambda: list(reminders.lists())):
+    for reminder_list in _reminders_read_call(
+        api, lambda: list(reminders.lists()), default=[]
+    ):
         snapshot = _reminders_call(
             api,
             partial(
@@ -399,7 +429,7 @@ def reminders_lists(
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
-    payload = _reminders_call(api, lambda: list(reminders.lists()))
+    payload = _reminders_read_call(api, lambda: list(reminders.lists()), default=[])
     if state.json_output:
         state.write_json(payload)
         return
@@ -964,9 +994,10 @@ def reminders_changes(
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
-    payload = _reminders_call(
+    payload = _reminders_read_call(
         api,
         lambda: list(reminders.iter_changes(since=since))[:limit],
+        default=[],
     )
     if state.json_output:
         state.write_json(payload)
@@ -1014,7 +1045,7 @@ def reminders_sync_cursor(
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
-    cursor = _reminders_call(api, reminders.sync_cursor)
+    cursor = _reminders_read_call(api, reminders.sync_cursor, default="")
     _sync_cursor_payload(state, cursor)
 
 

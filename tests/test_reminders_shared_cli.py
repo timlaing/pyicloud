@@ -7,9 +7,17 @@ from unittest.mock import MagicMock
 import pytest
 
 from pyicloud import PyiCloudService
-from pyicloud.cli.commands.reminders import _list_reminder_rows, _resolve_reminder
+from pyicloud.cli.commands.reminders import (
+    _list_reminder_rows,
+    _reminders_read_call,
+    _resolve_reminder,
+)
 from pyicloud.cli.context import CLIAbort
-from pyicloud.services.reminders.exceptions import RemindersApiError, RemindersAuthError
+from pyicloud.services.reminders.exceptions import (
+    RemindersApiError,
+    RemindersAuthError,
+    RemindersZoneNotFoundError,
+)
 from pyicloud.services.reminders.models import Reminder, RemindersList
 
 
@@ -142,3 +150,20 @@ def test_global_listing_preserves_private_and_shared_list_contexts() -> None:
     assert [
         call.kwargs["list_id"] for call in reminders.list_reminders.call_args_list
     ] == contexts
+
+
+def test_read_commands_return_empty_when_reminders_zone_not_found() -> None:
+    """Missing CloudKit Reminders zone returns empty defaults instead of aborting."""
+    reminders = MagicMock()
+    err = RemindersZoneNotFoundError("Zone does not exist", zone_name="Reminders")
+    reminders.lists.side_effect = err
+    reminders.list_reminders.side_effect = err
+    reminders.iter_changes.side_effect = err
+    reminders.sync_cursor.side_effect = err
+    api = api_for(reminders)
+
+    assert _list_reminder_rows(api, include_completed=False, limit=10) == []
+    assert _list_reminder_rows(api, list_id="List/L", include_completed=False, limit=10) == []
+    assert _reminders_read_call(api, lambda: list(reminders.lists()), default=[]) == []
+    assert _reminders_read_call(api, lambda: list(reminders.iter_changes()), default=[]) == []
+    assert _reminders_read_call(api, reminders.sync_cursor, default="") == ""
