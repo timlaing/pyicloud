@@ -345,6 +345,11 @@ class PyiCloudService:
         upload_hydration_interval: float = UPLOAD_HYDRATION_INTERVAL,
     ) -> None:
         """Initialize a service session for one Apple ID account."""
+        # Apple Account identifiers are case-insensitive and may be pasted with
+        # surrounding whitespace; use one canonical form for authentication. The
+        # identifier as given is kept so existing session files still resolve.
+        self._apple_id_input: str = apple_id
+        apple_id = apple_id.strip().lower()
         self._is_china_mainland: bool = (
             environ.get("ICLOUD_CHINA", "0") == "1"
             if china_mainland is None
@@ -818,8 +823,13 @@ class PyiCloudService:
         except (PyiCloudAPIResponseException, HTTPError) as error:
             if _is_server_error(error):
                 raise
-            msg = "Invalid email/password combination."
-            raise PyiCloudFailedLoginException(msg) from error
+            response = getattr(error, "response", None)
+            code = getattr(error, "code", None)
+            if code is None and response is not None:
+                code = response.status_code
+            raise PyiCloudFailedLoginException(
+                "Invalid email/password combination.", code=code, response=response
+            ) from error
         return False
 
     def _login_with_paused_token(self) -> bool:

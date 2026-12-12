@@ -43,7 +43,7 @@ class PyiCloudAPIResponseException(PyiCloudException):
         if code:
             message += f" ({code})"
 
-        if response is not None and response.text:
+        if response is not None and response.text and response.text != reason:
             message += f": {response.text}"
 
         super().__init__(message)
@@ -133,13 +133,20 @@ class PyiCloudFailedLoginException(PyiCloudException):
         msg: str,
         *args: Any,
         response: Response | None = None,
+        code: int | str | None = None,
     ) -> None:
-        """Initialize a login failure with optional HTTP response details."""
+        """Initialize a login failure with optional HTTP response details.
+
+        ``code`` and ``response`` preserve Apple's failure context (HTTP status
+        or Apple error code, plus the response when available) so callers can
+        map a rejected sign-in to a distinct user-facing error without parsing
+        the message.
+        """
         self.response: Response | None = response
-        message: str = msg or "Failed login to iCloud"
-        if response is not None and response.text:
-            message = f"{message} ({response.status_code}): {response.text}"
-        super().__init__(message, *args)
+        self.code: int | str | None = (
+            code if code is not None else getattr(response, "status_code", None)
+        )
+        super().__init__(msg or "Failed login to iCloud", *args)
 
 
 # Keep the recovery URL whole so its query parameters are unambiguous.
@@ -155,9 +162,11 @@ class PyiCloudAccountLockedException(PyiCloudFailedLoginException):
 
     def __init__(self, code: int | str, response: Response) -> None:
         """Keep the service error and response available without logging its body."""
-        self.code: int | str = code
-        super().__init__("Apple Account is locked for security reasons")
-        self.response = response
+        super().__init__(
+            "Apple Account is locked for security reasons",
+            code=code,
+            response=response,
+        )
 
 
 # pylint: enable=line-too-long

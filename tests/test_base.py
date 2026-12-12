@@ -147,6 +147,27 @@ def test_constructor_skips_authentication_when_requested() -> None:
         get_from_keyring.assert_not_called()
 
 
+def test_constructor_normalizes_account_name() -> None:
+    """Whitespace and case are stripped from the Apple Account identifier."""
+    with (
+        patch("pyicloud.PyiCloudService.authenticate") as mock_authenticate,
+        patch(
+            "pyicloud.base.get_password_from_keyring", return_value="secret"
+        ) as get_from_keyring,
+        patch(
+            "pyicloud.PyiCloudService._setup_cookie_directory",
+            return_value="/tmp/pyicloud/cookies",
+        ),
+        patch("builtins.open", new_callable=mock_open),
+        patch("os.path.exists", return_value=False),
+    ):
+        service = PyiCloudService("  Tim@Example.COM ")
+
+    assert service.account_name == "tim@example.com"
+    get_from_keyring.assert_called_once_with("tim@example.com")
+    mock_authenticate.assert_called_once()
+
+
 def test_china_mainland_uses_global_idmsa_and_cn_icloud_endpoints() -> None:
     """China mainland accounts use global IDMS auth and China iCloud services."""
     with (
@@ -3456,7 +3477,7 @@ def test_request_forbidden_without_lock_keeps_body_reason(
         )
 
     assert str(excinfo.value) == "<html>Access denied</html> (403)"
-    assert excinfo.value.response is None
+    assert excinfo.value.response is response
 
 
 def test_account_locked_bypasses_authentication_fallbacks(
@@ -5401,6 +5422,65 @@ def test_srp_authentication_pause_2fa_includes_pause2fa_flag(
         args, kwargs = mock_session.post.call_args
         assert kwargs["json"]["pause2FA"] is True
         assert args[0] == f"{pyicloud_service._auth_endpoint}/signin/complete"
+
+
+@pytest.mark.parametrize(
+    ("error_type", "status_code"),
+    [
+        ("api_response", 401),
+        ("api_response", 429),
+        ("http_error", 403),
+    ],
+)
+def test_srp_complete_preserves_apple_error_context(
+    pyicloud_service: PyiCloudService, error_type: str, status_code: int
+) -> None:
+    """A rejected SRP proof keeps Apple's status and response on the exception."""
+    init_response = MagicMock()
+    init_response.raise_for_status = MagicMock()
+    init_response.json.return_value = {
+        "salt": base64.b64encode(b"\x00" * 32).decode(),
+        "b": base64.b64encode(b"\x01" * 256).decode(),
+        "c": "session_context",
+        "iteration": 1000,
+        "protocol": "s2k",
+    }
+    authorize_response = MagicMock()
+    authorize_response.raise_for_status = MagicMock()
+    response = MagicMock()
+    response.status_code = status_code
+    response.text = "rejected"
+    error: Exception
+    if error_type == "api_response":
+        error = PyiCloudAPIResponseException(
+            "rejected", code=status_code, response=response
+        )
+    else:
+        error = HTTPError(response=response)
+
+    with (
+        patch("pyicloud.base.PyiCloudSession") as mock_session,
+        patch("pyicloud.base.srp.rfc5054_enable"),
+        patch("pyicloud.base.srp.no_username_in_x"),
+        patch("pyicloud.base.srp.User") as mock_srp_user_cls,
+    ):
+        mock_usr = MagicMock()
+        mock_usr.start_authentication.return_value = ("uname", b"\x02" * 32)
+        mock_usr.process_challenge.return_value = b"\x03" * 32
+        mock_usr.H_AMK = b"\x04" * 32
+        mock_srp_user_cls.return_value = mock_usr
+
+        pyicloud_service._session = mock_session
+        mock_session.data = {}
+        mock_session.get.return_value = authorize_response
+        mock_session.post.side_effect = [init_response, error]
+
+        with pytest.raises(PyiCloudFailedLoginException) as excinfo:
+            pyicloud_service._srp_authentication()
+
+    assert excinfo.value.code == status_code
+    assert excinfo.value.response is response
+    assert excinfo.value.__cause__ is error
 
 
 def test_srp_authentication_without_pause_2fa_omits_pause2fa_flag(

@@ -217,11 +217,12 @@ class PyiCloudSession(requests.Session):
         self._data = {}
 
         if remove_files:
-            for persisted_path in (self.cookiejar_path, self.session_path):
-                try:
-                    os.remove(persisted_path)
-                except FileNotFoundError:
-                    continue
+            for suffix in ("cookiejar", "session"):
+                for persisted_path in self._storage_paths(suffix):
+                    try:
+                        os.remove(persisted_path)
+                    except FileNotFoundError:
+                        continue
         else:
             self._save_session_data(raise_errors=True)
 
@@ -424,6 +425,7 @@ class PyiCloudSession(requests.Session):
             raise PyiCloudAPIResponseException(
                 reason=err.response.text,
                 code=err.response.status_code,
+                response=err.response,
             ) from err
         if isinstance(
             err,
@@ -565,17 +567,36 @@ class PyiCloudSession(requests.Session):
     @property
     def cookiejar_path(self) -> str:
         """Get path for cookiejar file."""
-        return path.join(
-            self._cookie_directory,
-            "".join([c for c in self.service.account_name if match(r"\w", c)])
-            + ".cookiejar",
-        )
+        return self._storage_path("cookiejar")
 
     @property
     def session_path(self) -> str:
         """Get path for session data file."""
-        return path.join(
+        return self._storage_path("session")
+
+    def _storage_paths(self, suffix: str) -> list[str]:
+        """Candidate session file paths, canonical first."""
+        canonical = path.join(
             self._cookie_directory,
             "".join([c for c in self.service.account_name if match(r"\w", c)])
-            + ".session",
+            + f".{suffix}",
         )
+        legacy = path.join(
+            self._cookie_directory,
+            "".join([
+                c
+                for c in getattr(self.service, "_apple_id_input", "")
+                if match(r"\w", c)
+            ])
+            + f".{suffix}",
+        )
+        return [canonical] if legacy == canonical else [canonical, legacy]
+
+    def _storage_path(self, suffix: str) -> str:
+        """Resolve a session file, falling back to a pre-normalisation name."""
+        canonical, *legacy_paths = self._storage_paths(suffix)
+        if legacy_paths and not path.exists(canonical):
+            for legacy in legacy_paths:
+                if path.exists(legacy):
+                    return legacy
+        return canonical
