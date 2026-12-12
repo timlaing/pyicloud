@@ -498,11 +498,12 @@ class RemindersRecordMapper:
     def record_to_recurrence_rule(self, rec: CKRecord) -> RecurrenceRule:
         """Map a CloudKit recurrence rule record to a ``RecurrenceRule``.
 
-        ``Frequency`` is zero-based on the wire (0 daily ... 3 yearly), which
+        ``Frequency`` is zero-based on the wire (0 daily ... 4 hourly), which
         is what ``RecurrenceFrequency`` encodes, so the value is read as-is.
         """
         fields = rec.fields
         freq_raw = fields.get_value("Frequency")
+        reminder_id = _ref_name(fields, "Reminder")
         freq_invalid = False
         if freq_raw is None:
             freq = RecurrenceFrequency.DAILY
@@ -511,16 +512,18 @@ class RemindersRecordMapper:
                 freq = RecurrenceFrequency(int(freq_raw))
             except ValueError:
                 self._logger.warning(
-                    "Unknown Recurrence frequency %r on %s; defaulting to daily",
+                    "Unknown Recurrence frequency %r on %s for reminder %s; "
+                    "defaulting to daily",
                     freq_raw,
                     rec.recordName,
+                    reminder_id or "<unknown>",
                 )
                 freq = RecurrenceFrequency.DAILY
                 freq_invalid = True
         return RecurrenceRule(
             **self._route,
             id=rec.recordName,
-            reminder_id=_ref_name(fields, "Reminder"),
+            reminder_id=reminder_id,
             frequency=freq,
             frequency_invalid=freq_invalid,
             interval=fields.get_value("Interval") or 1,
