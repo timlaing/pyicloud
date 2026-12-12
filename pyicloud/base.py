@@ -346,7 +346,9 @@ class PyiCloudService:
     ) -> None:
         """Initialize a service session for one Apple ID account."""
         # Apple Account identifiers are case-insensitive and may be pasted with
-        # surrounding whitespace; use one canonical form for auth and lookups.
+        # surrounding whitespace; use one canonical form for authentication. The
+        # identifier as given is kept so existing session files still resolve.
+        self._apple_id_input: str = apple_id
         apple_id = apple_id.strip().lower()
         self._is_china_mainland: bool = (
             environ.get("ICLOUD_CHINA", "0") == "1"

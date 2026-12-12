@@ -43,7 +43,7 @@ class PyiCloudAPIResponseException(PyiCloudException):
         if code:
             message += f" ({code})"
 
-        if response is not None and response.text:
+        if response is not None and response.text and response.text != reason:
             message += f": {response.text}"
 
         super().__init__(message)

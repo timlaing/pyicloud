@@ -3477,7 +3477,7 @@ def test_request_forbidden_without_lock_keeps_body_reason(
         )
 
     assert str(excinfo.value) == "<html>Access denied</html> (403)"
-    assert excinfo.value.response is None
+    assert excinfo.value.response is response
 
 
 def test_account_locked_bypasses_authentication_fallbacks(

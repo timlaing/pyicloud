@@ -424,6 +424,7 @@ class PyiCloudSession(requests.Session):
             raise PyiCloudAPIResponseException(
                 reason=err.response.text,
                 code=err.response.status_code,
+                response=err.response,
             ) from err
         if isinstance(
             err,
@@ -565,17 +566,29 @@ class PyiCloudSession(requests.Session):
     @property
     def cookiejar_path(self) -> str:
         """Get path for cookiejar file."""
-        return path.join(
-            self._cookie_directory,
-            "".join([c for c in self.service.account_name if match(r"\w", c)])
-            + ".cookiejar",
-        )
+        return self._storage_path("cookiejar")
 
     @property
     def session_path(self) -> str:
         """Get path for session data file."""
-        return path.join(
+        return self._storage_path("session")
+
+    def _storage_path(self, suffix: str) -> str:
+        """Resolve a session file, falling back to a pre-normalisation name."""
+        canonical = path.join(
             self._cookie_directory,
             "".join([c for c in self.service.account_name if match(r"\w", c)])
-            + ".session",
+            + f".{suffix}",
         )
+        legacy = path.join(
+            self._cookie_directory,
+            "".join([
+                c
+                for c in getattr(self.service, "_apple_id_input", "")
+                if match(r"\w", c)
+            ])
+            + f".{suffix}",
+        )
+        if legacy != canonical and not path.exists(canonical) and path.exists(legacy):
+            return legacy
+        return canonical

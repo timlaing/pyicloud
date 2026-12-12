@@ -530,3 +530,52 @@ def test_ubiquity_node_defaults() -> None:
     assert node.type == "<unknown>"
     assert node.size == -1
     assert node.item_id is None
+
+
+# ---------------------------------------------------------------------------
+# pyicloud/session persistence paths
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("canonical_exists", "legacy_exists", "expected"),
+    [
+        (False, True, "TimExampleCOM"),
+        (True, True, "timexamplecom"),
+        (False, False, "timexamplecom"),
+    ],
+)
+def test_session_paths_fall_back_to_pre_normalised_name(
+    canonical_exists: bool, legacy_exists: bool, expected: str
+) -> None:
+    """Saved files under the old mixed-case name keep resolving."""
+    service = MagicMock()
+    service.account_name = "tim@example.com"
+    service._apple_id_input = "Tim@Example.COM"
+    session = PyiCloudSession.__new__(PyiCloudSession)
+    session._service = service
+    session._cookie_directory = "/cookies"
+
+    def exists(value: str) -> bool:
+        stem = value.removesuffix(".session").removesuffix(".cookiejar")
+        if stem.endswith("timexamplecom"):
+            return canonical_exists
+        if stem.endswith("TimExampleCOM"):
+            return legacy_exists
+        return False
+
+    with patch("pyicloud.session.path.exists", side_effect=exists):
+        assert session.session_path == f"/cookies/{expected}.session"
+        assert session.cookiejar_path == f"/cookies/{expected}.cookiejar"
+
+
+def test_session_path_uses_canonical_name_without_an_original_identifier() -> None:
+    """A service that never kept the original identifier uses the canonical name."""
+    service = MagicMock(spec=["account_name"])
+    service.account_name = "tim@example.com"
+    session = PyiCloudSession.__new__(PyiCloudSession)
+    session._service = service
+    session._cookie_directory = "/cookies"
+
+    with patch("pyicloud.session.path.exists", return_value=False):
+        assert session.session_path == "/cookies/timexamplecom.session"
