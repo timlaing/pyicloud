@@ -92,7 +92,7 @@ def calendar_recurring(row: dict[str, Any]) -> bool:
 
 
 def reminder_recurrence(item: Any, snapshot: Any) -> dict[str, Any] | None:
-    """Project one attached recurrence rule's frequency and interval only."""
+    """Project one attached recurrence rule's frequency, interval, and selectors."""
     rules = getattr(snapshot, "recurrence_rules", None) or {}
     for rule_id in item.recurrence_rule_ids or ():
         # Reminder references are bare ids; compound rules are keyed by record name.
@@ -107,12 +107,27 @@ def reminder_recurrence(item: Any, snapshot: Any) -> dict[str, Any] | None:
         if rule.frequency_invalid:
             raise ToolFailure("upstream_failure")
         try:
-            return {
+            projection: dict[str, Any] = {
                 "frequency": RecurrenceFrequency(int(rule.frequency)).name.lower(),
                 "interval": int(rule.interval),
             }
         except (TypeError, ValueError, OverflowError):
             raise ToolFailure("upstream_failure") from None
+        if rule.days_of_the_week:
+            projection["days_of_the_week"] = [
+                day.model_dump() for day in rule.days_of_the_week
+            ]
+        for attr_name in (
+            "days_of_the_month",
+            "months_of_the_year",
+            "weeks_of_the_year",
+            "days_of_the_year",
+            "set_positions",
+        ):
+            values = getattr(rule, attr_name)
+            if values:
+                projection[attr_name] = values
+        return projection
     # References that did not resolve are not the same as no recurrence.
     if item.recurrence_rule_ids:
         return {"unavailable": True}

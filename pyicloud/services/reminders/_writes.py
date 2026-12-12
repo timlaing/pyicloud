@@ -38,6 +38,10 @@ from ._protocol import (
     _generate_resolution_token_map,
     _merge_resolution_token_map,
 )
+from ._recurrence import (
+    encode_days_of_week_field,
+    encode_int_selector_field,
+)
 from ._support import (
     _assert_modify_success,
     _assert_read_success,
@@ -53,6 +57,7 @@ from .models import (
     ImageAttachment,
     LocationTrigger,
     Proximity,
+    RecurrenceDayOfWeek,
     RecurrenceFrequency,
     RecurrenceRule,
     Reminder,
@@ -194,6 +199,12 @@ class RemindersWriteAPI:
         interval: int,
         occurrence_count: int,
         first_day_of_week: int,
+        days_of_the_week: list[RecurrenceDayOfWeek] | None = None,
+        days_of_the_month: list[int] | None = None,
+        months_of_the_year: list[int] | None = None,
+        weeks_of_the_year: list[int] | None = None,
+        days_of_the_year: list[int] | None = None,
+        set_positions: list[int] | None = None,
         record_change_tag: str | None = None,
     ) -> RecurrenceRule:
         """Validate recurrence values before mutating remote state."""
@@ -204,6 +215,12 @@ class RemindersWriteAPI:
             interval=interval,
             occurrence_count=occurrence_count,
             first_day_of_week=first_day_of_week,
+            days_of_the_week=days_of_the_week or [],
+            days_of_the_month=days_of_the_month or [],
+            months_of_the_year=months_of_the_year or [],
+            weeks_of_the_year=weeks_of_the_year or [],
+            days_of_the_year=days_of_the_year or [],
+            set_positions=set_positions or [],
             record_change_tag=record_change_tag,
         )
 
@@ -1445,6 +1462,12 @@ class RemindersWriteAPI:
         interval: int = 1,
         occurrence_count: int = 0,
         first_day_of_week: int = 0,
+        days_of_the_week: list[RecurrenceDayOfWeek] | None = None,
+        days_of_the_month: list[int] | None = None,
+        months_of_the_year: list[int] | None = None,
+        weeks_of_the_year: list[int] | None = None,
+        days_of_the_year: list[int] | None = None,
+        set_positions: list[int] | None = None,
     ) -> RecurrenceRule:
         """Create a recurrence rule and link it from Reminder.RecurrenceRuleIDs."""
         validated_rule = self._validated_recurrence_rule(
@@ -1454,6 +1477,12 @@ class RemindersWriteAPI:
             interval=interval,
             occurrence_count=occurrence_count,
             first_day_of_week=first_day_of_week,
+            days_of_the_week=days_of_the_week,
+            days_of_the_month=days_of_the_month,
+            months_of_the_year=months_of_the_year,
+            weeks_of_the_year=weeks_of_the_year,
+            days_of_the_year=days_of_the_year,
+            set_positions=set_positions,
         )
         reminder_record_name = self._reminder_record_name(reminder.id)
         recurrence_record_name, modify_response = self._create_linked_child(
@@ -1484,6 +1513,22 @@ class RemindersWriteAPI:
                     "type": "INT64",
                     "value": int(validated_rule.first_day_of_week),
                 },
+                "DaysOfTheWeek": encode_days_of_week_field(
+                    validated_rule.days_of_the_week
+                ),
+                "DaysOfTheMonth": encode_int_selector_field(
+                    validated_rule.days_of_the_month
+                ),
+                "MonthsOfTheYear": encode_int_selector_field(
+                    validated_rule.months_of_the_year
+                ),
+                "WeeksOfTheYear": encode_int_selector_field(
+                    validated_rule.weeks_of_the_year
+                ),
+                "DaysOfTheYear": encode_int_selector_field(
+                    validated_rule.days_of_the_year
+                ),
+                "SetPositions": encode_int_selector_field(validated_rule.set_positions),
                 "Imported": {"type": "INT64", "value": 0},
                 "Deleted": {"type": "INT64", "value": 0},
             },
@@ -1508,12 +1553,32 @@ class RemindersWriteAPI:
         interval: int | None = None,
         occurrence_count: int | None = None,
         first_day_of_week: int | None = None,
+        days_of_the_week: list[RecurrenceDayOfWeek] | None = None,
+        days_of_the_month: list[int] | None = None,
+        months_of_the_year: list[int] | None = None,
+        weeks_of_the_year: list[int] | None = None,
+        days_of_the_year: list[int] | None = None,
+        set_positions: list[int] | None = None,
     ) -> None:
         """Update an existing recurrence rule."""
         fields: dict[str, Any] = {}
+        int_selector_updates: dict[str, list[int] | None] = {
+            "DaysOfTheMonth": days_of_the_month,
+            "MonthsOfTheYear": months_of_the_year,
+            "WeeksOfTheYear": weeks_of_the_year,
+            "DaysOfTheYear": days_of_the_year,
+            "SetPositions": set_positions,
+        }
         has_mutation = any(
             value is not None
-            for value in (frequency, interval, occurrence_count, first_day_of_week)
+            for value in (
+                frequency,
+                interval,
+                occurrence_count,
+                first_day_of_week,
+                days_of_the_week,
+                *int_selector_updates.values(),
+            )
         )
         if not has_mutation:
             raise ValueError("No recurrence rule fields provided for update")
@@ -1532,6 +1597,36 @@ class RemindersWriteAPI:
                 if first_day_of_week is None
                 else first_day_of_week
             ),
+            days_of_the_week=(
+                recurrence_rule.days_of_the_week
+                if days_of_the_week is None
+                else days_of_the_week
+            ),
+            days_of_the_month=(
+                recurrence_rule.days_of_the_month
+                if days_of_the_month is None
+                else days_of_the_month
+            ),
+            months_of_the_year=(
+                recurrence_rule.months_of_the_year
+                if months_of_the_year is None
+                else months_of_the_year
+            ),
+            weeks_of_the_year=(
+                recurrence_rule.weeks_of_the_year
+                if weeks_of_the_year is None
+                else weeks_of_the_year
+            ),
+            days_of_the_year=(
+                recurrence_rule.days_of_the_year
+                if days_of_the_year is None
+                else days_of_the_year
+            ),
+            set_positions=(
+                recurrence_rule.set_positions
+                if set_positions is None
+                else set_positions
+            ),
             record_change_tag=recurrence_rule.record_change_tag,
         )
 
@@ -1549,6 +1644,11 @@ class RemindersWriteAPI:
                 "type": "INT64",
                 "value": int(first_day_of_week),
             }
+        if days_of_the_week is not None:
+            fields["DaysOfTheWeek"] = encode_days_of_week_field(days_of_the_week)
+        for field_name, values in int_selector_updates.items():
+            if values is not None:
+                fields[field_name] = encode_int_selector_field(values)
         if recurrence_rule.reminder_id:
             fields["Reminder"] = {
                 "type": "REFERENCE",
@@ -1574,6 +1674,12 @@ class RemindersWriteAPI:
         recurrence_rule.interval = validated_rule.interval
         recurrence_rule.occurrence_count = validated_rule.occurrence_count
         recurrence_rule.first_day_of_week = validated_rule.first_day_of_week
+        recurrence_rule.days_of_the_week = validated_rule.days_of_the_week
+        recurrence_rule.days_of_the_month = validated_rule.days_of_the_month
+        recurrence_rule.months_of_the_year = validated_rule.months_of_the_year
+        recurrence_rule.weeks_of_the_year = validated_rule.weeks_of_the_year
+        recurrence_rule.days_of_the_year = validated_rule.days_of_the_year
+        recurrence_rule.set_positions = validated_rule.set_positions
         if frequency is not None:
             # An explicit frequency repairs an unrecognised mapped value.
             recurrence_rule.frequency_invalid = False
