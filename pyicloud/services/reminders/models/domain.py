@@ -246,16 +246,19 @@ class RecurrenceFrequency(IntEnum):
     """Recurrence frequency type.
 
     The values mirror Apple's wire encoding in ``RecurrenceRule.Frequency``
-    exactly: the field on the wire is zero-based (``0`` daily ... ``3``
-    yearly), so ``int(frequency)`` is the value to write and the value read
-    back. Earlier releases were one-based and wrote every frequency one step
-    late on the wire (a weekly rule landed as monthly).
+    exactly: the field on the wire is zero-based (``0`` daily ... ``4``
+    hourly), so ``int(frequency)`` is the value to write and the value read
+    back. ``HOURLY`` only exists in Reminders; EventKit has no hourly
+    frequency and falls back to daily for it. Earlier releases were one-based
+    and wrote every frequency one step late on the wire (a weekly rule landed
+    as monthly).
     """
 
     DAILY = 0
     WEEKLY = 1
     MONTHLY = 2
     YEARLY = 3
+    HOURLY = 4
 
 
 class RecurrenceRule(ZonedRemindersRecord):

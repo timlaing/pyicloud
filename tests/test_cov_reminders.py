@@ -1101,13 +1101,14 @@ class TestRecurrenceFrequencyWireValues:
         return _ck_record("RecurrenceRule", "RecurrenceRule/RR-1", fields)
 
     def test_wire_values_map_to_frequencies(self) -> None:
-        """0..3 are daily, weekly, monthly and yearly on the wire."""
+        """0..4 are daily, weekly, monthly, yearly and hourly on the wire."""
         mapper = RemindersRecordMapper(MagicMock, LOGGER)
         for wire, expected in (
             (0, RecurrenceFrequency.DAILY),
             (1, RecurrenceFrequency.WEEKLY),
             (2, RecurrenceFrequency.MONTHLY),
             (3, RecurrenceFrequency.YEARLY),
+            (4, RecurrenceFrequency.HOURLY),
         ):
             rule = mapper.record_to_recurrence_rule(self._rule_record(wire))
             assert rule.frequency == expected

@@ -16,6 +16,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   invalid-credentials error.
 - Normalize the Apple Account identifier (trim whitespace, lower-case) before
   authentication and keyring lookup.
+- Treat Reminders recurrence `Frequency` value `4` as `HOURLY` instead of an
+  unknown frequency that defaulted to daily. Unrecognised values still fall
+  back to daily, and the fallback warning now names the owning reminder id
+  (#604).
 
 ## [2026.12.0] - 2026-12-10
 

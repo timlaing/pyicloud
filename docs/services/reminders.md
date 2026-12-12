@@ -288,8 +288,10 @@ Reminders caveats:
   hashtag names as effectively read-only in some live flows, so rename behavior
   may not be reflected consistently outside the API.
 - `RecurrenceFrequency` values mirror Apple's wire encoding, which is
-  zero-based (`DAILY=0`, `WEEKLY=1`, `MONTHLY=2`, `YEARLY=3`). Earlier releases
-  were one-based and wrote every frequency one step late on the wire.
+  zero-based (`DAILY=0`, `WEEKLY=1`, `MONTHLY=2`, `YEARLY=3`, `HOURLY=4`).
+  `HOURLY` exists only in Reminders: EventKit has no hourly frequency and
+  treats it as daily. Earlier releases were one-based and wrote every
+  frequency one step late on the wire.
 - Early reminders (`set_early_reminders()`) live in the reminder record's
   `DueDateDeltaAlertsData` field, not in alarm records. The payload carries a
   per-account identifier: a value the Reminders app already wrote is reused,

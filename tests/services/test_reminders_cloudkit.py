@@ -1581,6 +1581,58 @@ class TestRecordToRecurrenceRule:
         assert rr.frequency == RecurrenceFrequency.DAILY
         assert rr.frequency_invalid
 
+    def test_hourly_recurrence(self, service: RemindersService) -> None:
+        """Frequency 4 is hourly, not an unknown frequency."""
+        rec = _ck_record(
+            "RecurrenceRule",
+            "RecurrenceRule/RR-004",
+            {
+                "Reminder": {
+                    "type": "REFERENCE",
+                    "value": {"recordName": "REM-004"},
+                },
+                "Frequency": {"type": "INT64", "value": 4},
+                "Interval": {"type": "INT64", "value": 2},
+            },
+        )
+        rr = service._record_to_recurrence_rule(rec)
+
+        assert rr.frequency == RecurrenceFrequency.HOURLY
+        assert not rr.frequency_invalid
+        assert rr.interval == 2
+
+    def test_unknown_frequency_warns_with_reminder(
+        self, service: RemindersService, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An unrecognised frequency warns on every read and names the reminder."""
+        rec = _ck_record(
+            "RecurrenceRule",
+            "RecurrenceRule/RR-005",
+            {
+                "Reminder": {
+                    "type": "REFERENCE",
+                    "value": {"recordName": "REM-005"},
+                },
+                "Frequency": {"type": "INT64", "value": 99},
+            },
+        )
+
+        with caplog.at_level(logging.WARNING):
+            first = service._record_to_recurrence_rule(rec)
+            second = service._record_to_recurrence_rule(rec)
+
+        warnings = [
+            record
+            for record in caplog.records
+            if "Recurrence frequency" in record.getMessage()
+        ]
+        assert len(warnings) == 2
+        assert all("REM-005" in record.getMessage() for record in warnings)
+        assert first.frequency == RecurrenceFrequency.DAILY
+        assert first.frequency_invalid
+        assert second.frequency == RecurrenceFrequency.DAILY
+        assert second.frequency_invalid
+
 
 # ---------------------------------------------------------------------------
 # Tests: modify serialization + mutation failure handling

@@ -32,6 +32,7 @@ from pyicloud.services.reminders.models import (
     EarlyReminderUnit,
     ImageAttachment,
     ListRemindersResult,
+    RecurrenceFrequency,
     RecurrenceRule,
     RemindersList,
     UrgentPresentationAlarms,
@@ -446,6 +447,22 @@ def test_reminders_recurrence_list_rejects_invalid_frequency() -> None:
 
     assert result.exit_code == 1
     assert isinstance(result.exception, CLIAbort)
+
+
+def test_reminders_recurrence_list_renders_hourly() -> None:
+    """A recognised hourly frequency is rendered by name."""
+
+    fake_api = FakeAPI()
+    rule = RecurrenceRule(
+        id="RecurrenceRule/RR",
+        reminder_id="Reminder/A",
+        frequency=RecurrenceFrequency.HOURLY,
+    )
+    with patch.object(fake_api.reminders, "recurrence_rules_for", return_value=[rule]):
+        result = invoke(fake_api, "reminders", "recurrence", "list", "Reminder/A")
+
+    assert result.exit_code == 0
+    assert "hourly" in result.output
 
 
 def test_reminders_attachment_update_branches() -> None:
