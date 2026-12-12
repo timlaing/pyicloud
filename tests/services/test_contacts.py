@@ -79,7 +79,10 @@ def test_me_property(
 
     me_card: MeCard = contacts_service.me
 
-    mock_session.get.assert_called()
+    mock_session.get.assert_called_once()
+    call_kwargs = mock_session.get.call_args.kwargs
+    assert call_kwargs["params"]["locale"] == "en_US"
+    assert call_kwargs["params"]["order"] == "last,first"
     assert isinstance(me_card, MeCard)
     assert me_card.first_name == "Jane"
     assert me_card.last_name == "Smith"
@@ -101,7 +104,15 @@ def test_me_card_initialization() -> None:
     assert me_card.raw_data == data
 
 
+def test_me_card_missing_photo_returns_none() -> None:
+    """Test MeCard.photo returns None when the contact has no photo."""
+    me_card = MeCard({"contacts": [{"firstName": "Alice", "lastName": "Johnson"}]})
+    assert me_card.photo is None
+
+
 def test_me_card_invalid_data() -> None:
-    """Test MeCard initialization with invalid data."""
+    """Test MeCard initialization with invalid or empty data."""
     with pytest.raises(KeyError):
         MeCard({"invalid_key": "value"})
+    with pytest.raises(KeyError):
+        MeCard({"contacts": []})
