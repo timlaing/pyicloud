@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 from typing import Any, TypeVar, cast
@@ -14,6 +15,7 @@ from pyicloud.base import PyiCloudService
 from pyicloud.cli.command_options import (
     CommandOptions,
     with_command_options,
+    with_option_bundle,
 )
 from pyicloud.cli.context import (
     CLIAbort,
@@ -1672,11 +1674,53 @@ def reminders_recurrence_list(
     )
 
 
+@dataclass(frozen=True)
+class _RecurrenceSelectorOptions:
+    """Shared recurrence selector flags for the create and update commands."""
+
+    days_of_week: str | None = typer.Option(
+        None,
+        "--days-of-week",
+        help='Comma-separated day[:week] entries, e.g. "2,3,4" or "2:1".',
+    )
+    days_of_month: str | None = typer.Option(
+        None,
+        "--days-of-month",
+        help="Comma-separated days of the month.",
+    )
+    months_of_year: str | None = typer.Option(
+        None,
+        "--months-of-year",
+        help="Comma-separated months (1-12).",
+    )
+    weeks_of_year: str | None = typer.Option(
+        None,
+        "--weeks-of-year",
+        help="Comma-separated weeks of the year.",
+    )
+    days_of_year: str | None = typer.Option(
+        None,
+        "--days-of-year",
+        help="Comma-separated days of the year.",
+    )
+    set_positions: str | None = typer.Option(
+        None,
+        "--set-positions",
+        help="Comma-separated positions within the recurrence set.",
+    )
+
+
 @recurrence_app.command("create")
+@partial(
+    with_option_bundle,
+    bundle_type=_RecurrenceSelectorOptions,
+    parameter_name="selectors",
+)
 @with_command_options
 def reminders_recurrence_create(
     ctx: typer.Context,
     common: CommandOptions,
+    selectors: _RecurrenceSelectorOptions,
     reminder_id: str = typer.Argument(..., help=_REMINDER_ID_HELP),
     frequency: RecurrenceFrequencyChoice = typer.Option(
         RecurrenceFrequencyChoice.DAILY,
@@ -1697,36 +1741,6 @@ def reminders_recurrence_create(
         max=6,
         help="First day of week; 0 is Sunday.",
     ),
-    days_of_week: str | None = typer.Option(
-        None,
-        "--days-of-week",
-        help='Comma-separated day[:week] entries, e.g. "2,3,4" or "2:1".',
-    ),
-    days_of_month: str | None = typer.Option(
-        None,
-        "--days-of-month",
-        help="Comma-separated days of the month.",
-    ),
-    months_of_year: str | None = typer.Option(
-        None,
-        "--months-of-year",
-        help="Comma-separated months (1-12).",
-    ),
-    weeks_of_year: str | None = typer.Option(
-        None,
-        "--weeks-of-year",
-        help="Comma-separated weeks of the year.",
-    ),
-    days_of_year: str | None = typer.Option(
-        None,
-        "--days-of-year",
-        help="Comma-separated days of the year.",
-    ),
-    set_positions: str | None = typer.Option(
-        None,
-        "--set-positions",
-        help="Comma-separated positions within the recurrence set.",
-    ),
 ) -> None:
     """Create a recurrence rule on one reminder."""
 
@@ -1743,12 +1757,12 @@ def reminders_recurrence_create(
             interval=interval,
             occurrence_count=occurrence_count,
             first_day_of_week=first_day_of_week,
-            days_of_the_week=_parse_days_of_week(days_of_week),
-            days_of_the_month=_parse_int_csv(days_of_month),
-            months_of_the_year=_parse_int_csv(months_of_year),
-            weeks_of_the_year=_parse_int_csv(weeks_of_year),
-            days_of_the_year=_parse_int_csv(days_of_year),
-            set_positions=_parse_int_csv(set_positions),
+            days_of_the_week=_parse_days_of_week(selectors.days_of_week),
+            days_of_the_month=_parse_int_csv(selectors.days_of_month),
+            months_of_the_year=_parse_int_csv(selectors.months_of_year),
+            weeks_of_the_year=_parse_int_csv(selectors.weeks_of_year),
+            days_of_the_year=_parse_int_csv(selectors.days_of_year),
+            set_positions=_parse_int_csv(selectors.set_positions),
         ),
     )
     if state.json_output:
@@ -1758,8 +1772,16 @@ def reminders_recurrence_create(
 
 
 @recurrence_app.command("update")
+@partial(
+    with_option_bundle,
+    bundle_type=_RecurrenceSelectorOptions,
+    parameter_name="selectors",
+)
+@with_command_options
 def reminders_recurrence_update(
     ctx: typer.Context,  # noqa: S107
+    common: CommandOptions,
+    selectors: _RecurrenceSelectorOptions,
     reminder_id: str = typer.Argument(..., help=_REMINDER_ID_HELP),
     rule_id: str = typer.Argument(..., help="Recurrence rule id."),
     frequency: RecurrenceFrequencyChoice | None = typer.Option(
@@ -1786,52 +1808,15 @@ def reminders_recurrence_update(
         max=6,
         help="First day of week; 0 is Sunday.",
     ),
-    days_of_week: str | None = typer.Option(
-        None,
-        "--days-of-week",
-        help='Comma-separated day[:week] entries, e.g. "2,3,4" or "2:1".',
-    ),
-    days_of_month: str | None = typer.Option(
-        None,
-        "--days-of-month",
-        help="Comma-separated days of the month.",
-    ),
-    months_of_year: str | None = typer.Option(
-        None,
-        "--months-of-year",
-        help="Comma-separated months (1-12).",
-    ),
-    weeks_of_year: str | None = typer.Option(
-        None,
-        "--weeks-of-year",
-        help="Comma-separated weeks of the year.",
-    ),
-    days_of_year: str | None = typer.Option(
-        None,
-        "--days-of-year",
-        help="Comma-separated days of the year.",
-    ),
-    set_positions: str | None = typer.Option(
-        None,
-        "--set-positions",
-        help="Comma-separated positions within the recurrence set.",
-    ),
-    username: UsernameOption = None,
-    session_dir: SessionDirOption = None,
-    http_proxy: HttpProxyOption = None,
-    https_proxy: HttpsProxyOption = None,
-    no_verify_ssl: NoVerifySslOption = False,
-    output_format: OutputFormatOption = DEFAULT_OUTPUT_FORMAT,
-    log_level: LogLevelOption = DEFAULT_LOG_LEVEL,
 ) -> None:
     """Update one recurrence rule."""
 
-    parsed_days_of_week = _parse_days_of_week(days_of_week)
-    parsed_days_of_month = _parse_int_csv(days_of_month)
-    parsed_months_of_year = _parse_int_csv(months_of_year)
-    parsed_weeks_of_year = _parse_int_csv(weeks_of_year)
-    parsed_days_of_year = _parse_int_csv(days_of_year)
-    parsed_set_positions = _parse_int_csv(set_positions)
+    parsed_days_of_week = _parse_days_of_week(selectors.days_of_week)
+    parsed_days_of_month = _parse_int_csv(selectors.days_of_month)
+    parsed_months_of_year = _parse_int_csv(selectors.months_of_year)
+    parsed_weeks_of_year = _parse_int_csv(selectors.weeks_of_year)
+    parsed_days_of_year = _parse_int_csv(selectors.days_of_year)
+    parsed_set_positions = _parse_int_csv(selectors.set_positions)
     if all(
         value is None
         for value in (
@@ -1849,16 +1834,7 @@ def reminders_recurrence_update(
     ):
         raise CLIAbort("No recurrence updates were requested.")
 
-    store_command_options(
-        ctx,
-        username=username,
-        session_dir=session_dir,
-        http_proxy=http_proxy,
-        https_proxy=https_proxy,
-        no_verify_ssl=no_verify_ssl,
-        output_format=output_format,
-        log_level=log_level,
-    )
+    common.store(ctx)
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
