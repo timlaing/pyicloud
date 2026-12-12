@@ -91,6 +91,29 @@ def calendar_recurring(row: dict[str, Any]) -> bool:
     return master or exception
 
 
+_SELECTOR_ATTRS: tuple[str, ...] = (
+    "days_of_the_month",
+    "months_of_the_year",
+    "weeks_of_the_year",
+    "days_of_the_year",
+    "set_positions",
+)
+
+
+def recurrence_selectors(rule: Any) -> dict[str, Any]:
+    """Project the optional recurrence selector fields."""
+    selectors: dict[str, Any] = {}
+    if rule.days_of_the_week:
+        selectors["days_of_the_week"] = [
+            day.model_dump() for day in rule.days_of_the_week
+        ]
+    for attr_name in _SELECTOR_ATTRS:
+        values = getattr(rule, attr_name)
+        if values:
+            selectors[attr_name] = values
+    return selectors
+
+
 def reminder_recurrence(item: Any, snapshot: Any) -> dict[str, Any] | None:
     """Project one attached recurrence rule's frequency, interval, and selectors."""
     rules = getattr(snapshot, "recurrence_rules", None) or {}
@@ -113,20 +136,7 @@ def reminder_recurrence(item: Any, snapshot: Any) -> dict[str, Any] | None:
             }
         except (TypeError, ValueError, OverflowError):
             raise ToolFailure("upstream_failure") from None
-        if rule.days_of_the_week:
-            projection["days_of_the_week"] = [
-                day.model_dump() for day in rule.days_of_the_week
-            ]
-        for attr_name in (
-            "days_of_the_month",
-            "months_of_the_year",
-            "weeks_of_the_year",
-            "days_of_the_year",
-            "set_positions",
-        ):
-            values = getattr(rule, attr_name)
-            if values:
-                projection[attr_name] = values
+        projection.update(recurrence_selectors(rule))
         return projection
     # References that did not resolve are not the same as no recurrence.
     if item.recurrence_rule_ids:

@@ -43,6 +43,8 @@ from .models import (
 
 Attachment = URLAttachment | ImageAttachment
 
+_UNKNOWN_RECORD_ID = "<unknown>"
+
 
 class RemindersRecordMapper:
     """Translate CloudKit records into Reminders domain models."""
@@ -518,7 +520,7 @@ class RemindersRecordMapper:
                     "defaulting to daily",
                     freq_raw,
                     rec.recordName,
-                    reminder_id or "<unknown>",
+                    reminder_id or _UNKNOWN_RECORD_ID,
                 )
                 freq = RecurrenceFrequency.DAILY
                 freq_invalid = True
@@ -532,7 +534,7 @@ class RemindersRecordMapper:
                 "Undecodable DaysOfTheWeek %r on %s for reminder %s: %s",
                 raw_days_of_week,
                 rec.recordName,
-                reminder_id or "<unknown>",
+                reminder_id or _UNKNOWN_RECORD_ID,
                 exc,
             )
 
@@ -546,7 +548,7 @@ class RemindersRecordMapper:
                     field_name,
                     raw_value,
                     rec.recordName,
-                    reminder_id or "<unknown>",
+                    reminder_id or _UNKNOWN_RECORD_ID,
                     exc,
                 )
                 return []

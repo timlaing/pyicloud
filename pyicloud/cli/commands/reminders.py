@@ -11,6 +11,10 @@ from pydantic import ValidationError
 import typer
 
 from pyicloud.base import PyiCloudService
+from pyicloud.cli.command_options import (
+    CommandOptions,
+    with_command_options,
+)
 from pyicloud.cli.context import (
     CLIAbort,
     CLIState,
@@ -1669,8 +1673,10 @@ def reminders_recurrence_list(
 
 
 @recurrence_app.command("create")
+@with_command_options
 def reminders_recurrence_create(
     ctx: typer.Context,
+    common: CommandOptions,
     reminder_id: str = typer.Argument(..., help=_REMINDER_ID_HELP),
     frequency: RecurrenceFrequencyChoice = typer.Option(
         RecurrenceFrequencyChoice.DAILY,
@@ -1721,26 +1727,10 @@ def reminders_recurrence_create(
         "--set-positions",
         help="Comma-separated positions within the recurrence set.",
     ),
-    username: UsernameOption = None,
-    session_dir: SessionDirOption = None,
-    http_proxy: HttpProxyOption = None,
-    https_proxy: HttpsProxyOption = None,
-    no_verify_ssl: NoVerifySslOption = False,
-    output_format: OutputFormatOption = DEFAULT_OUTPUT_FORMAT,
-    log_level: LogLevelOption = DEFAULT_LOG_LEVEL,
 ) -> None:
     """Create a recurrence rule on one reminder."""
 
-    store_command_options(
-        ctx,
-        username=username,
-        session_dir=session_dir,
-        http_proxy=http_proxy,
-        https_proxy=https_proxy,
-        no_verify_ssl=no_verify_ssl,
-        output_format=output_format,
-        log_level=log_level,
-    )
+    common.store(ctx)
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
