@@ -21,6 +21,7 @@ from pyicloud.common.cloudkit import (
     CKZoneID,
     CKZoneIDReq,
 )
+from pyicloud.exceptions import PyiCloudAPIResponseException
 
 from ._constants import _REMINDERS_ZONE, _REMINDERS_ZONE_REQ
 from ._mappers import Attachment, RemindersRecordMapper
@@ -188,13 +189,17 @@ class RemindersReadAPI:
                 shared, zone_id
             )
         except RemindersApiError:
-            self._logger.warning(
-                "Shared reminder list query unavailable; falling back to zone changes"
-            )
-            pages = (
-                zone.records
-                for zone in self._iter_shared_list_pages(shared, zone_id, state=state)
-            )
+            pages = self._shared_list_changes_pages(shared, zone_id, state=state)
+        except PyiCloudAPIResponseException as exc:
+            # The session raises this directly for HTTP failures and
+            # timeouts (via its connection subclass), bypassing CloudKit
+            # error translation, so a query rejection such as HTTP 400
+            # arrives here untranslated. Only auth statuses stay explicit;
+            # every other failure still allows the changes fallback.
+            status = exc.response.status_code if exc.response is not None else exc.code
+            if status in (401, 403):
+                raise
+            pages = self._shared_list_changes_pages(shared, zone_id, state=state)
         for records in pages:
             try:
                 _assert_read_success(records, "Fetch shared reminder lists")
@@ -217,6 +222,18 @@ class RemindersReadAPI:
                 item.zone_name = zone_id.zoneName
                 item.zone_owner = zone_id.ownerRecordName
                 yield item
+
+    def _shared_list_changes_pages(
+        self, shared: Any, zone_id: CKZoneID, *, state: ListDiscoveryState
+    ) -> Iterable[Iterable[Any]]:
+        """Fall back to the unbounded changes feed when the List query fails."""
+        self._logger.warning(
+            "Shared reminder list query unavailable; falling back to zone changes"
+        )
+        return (
+            zone.records
+            for zone in self._iter_shared_list_pages(shared, zone_id, state=state)
+        )
 
     def _shared_list_query_pages(
         self, shared: Any, zone_id: CKZoneID

@@ -19,6 +19,10 @@ from pyicloud.common.cloudkit import (
     CKZoneListResponse,
     CKZoneListZone,
 )
+from pyicloud.exceptions import (
+    PyiCloudAPIResponseException,
+    PyiCloudConnectionException,
+)
 from pyicloud.services.reminders import RemindersService
 from pyicloud.services.reminders.exceptions import RemindersApiError, RemindersAuthError
 from pyicloud.services.reminders.models import Hashtag, Reminder, RemindersList
@@ -348,6 +352,42 @@ def test_shared_list_query_auth_error_propagates(service: Any) -> None:
     service._shared_raw.query.side_effect = RemindersAuthError("Authentication")
 
     with pytest.raises(RemindersAuthError, match="Authentication"):
+        list(service.lists())
+    service._shared_raw.changes.assert_not_called()
+
+
+def test_shared_list_query_http_400_falls_back_to_changes(service: Any) -> None:
+    """A session-raised HTTP 400 (untranslated) still selects the changes fallback."""
+    discover_shared(service)
+    service._shared_raw.query.side_effect = PyiCloudAPIResponseException(
+        "Bad Request", code=400
+    )
+
+    assert [item.id for item in service.lists()] == ["List/PRIVATE", "List/L"]
+    service._shared_raw.changes.assert_called_once()
+
+
+def test_shared_list_query_connection_error_falls_back_to_changes(
+    service: Any,
+) -> None:
+    """A query timeout surfaces as a connection error and selects the fallback."""
+    discover_shared(service)
+    service._shared_raw.query.side_effect = PyiCloudConnectionException(
+        "Request failed to iCloud"
+    )
+
+    assert [item.id for item in service.lists()] == ["List/PRIVATE", "List/L"]
+    service._shared_raw.changes.assert_called_once()
+
+
+def test_shared_list_query_session_auth_status_propagates(service: Any) -> None:
+    """Session-raised 401 responses stay explicit instead of falling back."""
+    discover_shared(service)
+    service._shared_raw.query.side_effect = PyiCloudAPIResponseException(
+        "Unauthorized", code=401
+    )
+
+    with pytest.raises(PyiCloudAPIResponseException, match="Unauthorized"):
         list(service.lists())
     service._shared_raw.changes.assert_not_called()
 
