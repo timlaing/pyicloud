@@ -3123,10 +3123,9 @@ class TestReminderReadPaths:
         svc._shared_raw.zones_list.return_value = CKZoneListResponse(
             zones=[CKZoneListZone(zoneID=shared_zone)]
         )
-        svc._shared_raw.changes.return_value = self._changes_response(
-            [_ck_record("List", "List/SHARED", {"Name": {"value": "Shared"}})],
-            sync_token="shared-token",
-            more_coming=False,
+        svc._shared_raw.query.return_value = CKQueryResponse(
+            records=[_ck_record("List", "List/SHARED", {"Name": {"value": "Shared"}})],
+            continuationMarker=None,
         )
 
         lists = list(svc.lists())
@@ -3137,7 +3136,13 @@ class TestReminderReadPaths:
             "Reminders",
             "OWNER",
         )
-        svc._shared_raw.changes.assert_called_once()
+        svc._shared_raw.changes.assert_not_called()
+        query_zone = svc._shared_raw.query.call_args.kwargs["zone_id"]
+        assert (query_zone.zoneName, query_zone.ownerRecordName) == (
+            "Reminders",
+            "OWNER",
+        )
+        assert svc._shared_raw.query.call_args.kwargs["query"].recordType == "List"
 
     @pytest.mark.parametrize(
         "entry_point", ["list_reminders", "reminders", "discovered"]
@@ -3159,12 +3164,15 @@ class TestReminderReadPaths:
                 )
             ]
         )
-        svc._shared_raw.changes.return_value = self._changes_response(
-            [_ck_record("List", "List/SHARED", {"Name": {"value": "Shared"}})],
-            sync_token="shared-token",
-            more_coming=False,
-        )
-        svc._shared_raw.query.return_value = CKQueryResponse(records=[])
+        svc._shared_raw.query.side_effect = [
+            CKQueryResponse(
+                records=[
+                    _ck_record("List", "List/SHARED", {"Name": {"value": "Shared"}})
+                ],
+                continuationMarker=None,
+            ),
+            CKQueryResponse(records=[]),
+        ]
 
         if entry_point == "reminders":
             assert not list(svc.reminders(list_id="List/SHARED"))
@@ -3196,6 +3204,7 @@ class TestReminderReadPaths:
                 for owner in ["UNAVAILABLE", "AVAILABLE"]
             ]
         )
+        svc._shared_raw.query.side_effect = RemindersApiError("List query failed")
         svc._shared_raw.changes.side_effect = [
             RemindersApiError("Zone changes failed"),
             self._changes_response(
@@ -3235,7 +3244,7 @@ class TestReminderReadPaths:
             sync_token="shared-token",
             more_coming=False,
         )
-        svc._shared_raw.query.return_value = CKQueryResponse(
+        compound_response = CKQueryResponse(
             records=[
                 _ck_record(
                     "Reminder",
@@ -3249,6 +3258,14 @@ class TestReminderReadPaths:
                 )
             ]
         )
+
+        def query_side_effect(*, query: Any, **_kwargs: Any) -> CKQueryResponse:
+            """Fail List discovery queries; serve compound reminder queries."""
+            if query.recordType == "List":
+                raise RemindersApiError("List query failed")
+            return compound_response
+
+        svc._shared_raw.query.side_effect = query_side_effect
 
         lists = list(svc.lists())
         assert len(svc._list_zones) == 2
@@ -3395,6 +3412,7 @@ class TestReminderReadPaths:
                 )
             ]
         )
+        svc._shared_raw.query.side_effect = RemindersApiError("List query failed")
         svc._shared_raw.changes.side_effect = RemindersAuthError(
             "Authentication failed"
         )

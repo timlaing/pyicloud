@@ -43,6 +43,8 @@ from .models import (
 
 TRelated = TypeVar("TRelated")  # pylint: disable=invalid-name
 
+_LIST_DISCOVERY_PAGE_SIZE = 200
+
 
 @dataclass
 class ListDiscoveryState:
@@ -90,6 +92,7 @@ class RemindersReadAPI:
         desired_keys: list[str] | None = None,
         sync_token: str | None = None,
         reverse: bool | None = None,
+        results_limit: int | None = None,
     ) -> Iterable[CKZoneChangesZone]:
         """Yield paged /changes/zone results, advancing the zone sync token."""
         next_sync_token = sync_token
@@ -103,7 +106,8 @@ class RemindersReadAPI:
                     desiredKeys=desired_keys,
                     reverse=reverse,
                     syncToken=next_sync_token,
-                )
+                ),
+                results_limit=results_limit,
             )
             if not response.zones:
                 return
@@ -119,7 +123,10 @@ class RemindersReadAPI:
     ) -> Iterable[RemindersList]:
         """Fetch lists, optionally reading only identity/zone routing metadata."""
         outcome = state if state is not None else ListDiscoveryState()
-        for zone in self._iter_zone_change_pages(desired_record_types=["List"]):
+        for zone in self._iter_zone_change_pages(
+            desired_record_types=["List"],
+            results_limit=_LIST_DISCOVERY_PAGE_SIZE,
+        ):
             _assert_read_success(zone.records, "Fetch reminder lists")
             for rec in zone.records:
                 if not isinstance(rec, CKRecord) or rec.recordType != "List":
@@ -168,17 +175,36 @@ class RemindersReadAPI:
         routing_only: bool,
         state: ListDiscoveryState,
     ) -> Iterable[RemindersList]:
-        """Validate each shared page before exposing models; errors stay zone-local."""
-        for zone in self._iter_shared_list_pages(shared, zone_id, state=state):
+        """Validate each shared page before exposing models; errors stay zone-local.
+
+        Lists are queried directly first: a query returns only current list
+        records, while the changes feed replays the zone owner's whole
+        history from the beginning, which for a recipient account with no
+        stored sync token is unbounded and slow. Query failures (but not
+        auth failures) fall back to that changes paging.
+        """
+        try:
+            pages: Iterable[Iterable[Any]] = self._shared_list_query_pages(
+                shared, zone_id
+            )
+        except RemindersApiError:
+            self._logger.warning(
+                "Shared reminder list query unavailable; falling back to zone changes"
+            )
+            pages = (
+                zone.records
+                for zone in self._iter_shared_list_pages(shared, zone_id, state=state)
+            )
+        for records in pages:
             try:
-                _assert_read_success(zone.records, "Fetch shared reminder lists")
+                _assert_read_success(records, "Fetch shared reminder lists")
             except RemindersApiError:
                 state.complete = False
                 self._logger.warning(
                     "Skipping shared Reminders zone with record errors"
                 )
                 return
-            for record in zone.records:
+            for record in records:
                 if not isinstance(record, CKRecord) or record.recordType != "List":
                     continue
                 try:
@@ -191,6 +217,41 @@ class RemindersReadAPI:
                 item.zone_name = zone_id.zoneName
                 item.zone_owner = zone_id.ownerRecordName
                 yield item
+
+    def _shared_list_query_pages(
+        self, shared: Any, zone_id: CKZoneID
+    ) -> list[list[Any]]:
+        """Collect current ``List`` records from one shared zone via query.
+
+        Pages are collected rather than streamed so a failure partway
+        through can fall back to the changes feed without yielding
+        duplicates. Raises :class:`RemindersApiError` on query/record
+        errors or a repeated continuation marker; auth errors propagate.
+        """
+        pages: list[list[Any]] = []
+        seen_continuations: set[str] = set()
+        continuation: str | None = None
+        while True:
+            response = shared.query(
+                query=CKQueryObject(recordType="List"),
+                zone_id=CKZoneIDReq(
+                    zoneName=zone_id.zoneName,
+                    zoneType=zone_id.zoneType,
+                    ownerRecordName=zone_id.ownerRecordName,
+                ),
+                results_limit=_LIST_DISCOVERY_PAGE_SIZE,
+                continuation=continuation,
+            )
+            _assert_read_success(response.records, "Query shared reminder lists")
+            pages.append(list(response.records))
+            continuation = response.continuationMarker
+            if not continuation:
+                return pages
+            if continuation in seen_continuations:
+                raise RemindersApiError(
+                    "Shared reminder list query repeated a continuation marker"
+                )
+            seen_continuations.add(continuation)
 
     def _iter_shared_list_pages(
         self, shared: Any, zone_id: CKZoneID, *, state: ListDiscoveryState
@@ -205,7 +266,8 @@ class RemindersReadAPI:
                         zoneID=zone_id,
                         desiredRecordTypes=["List"],
                         syncToken=sync_token,
-                    )
+                    ),
+                    results_limit=_LIST_DISCOVERY_PAGE_SIZE,
                 )
             except RemindersApiError:
                 state.complete = False

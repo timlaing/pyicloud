@@ -19,6 +19,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Discover shared Reminders lists with a bounded `List` record query instead
+  of replaying the zone owner's full change history, which could stall
+  indefinitely for recipient accounts (#613). Zone-changes paging remains as
+  a fallback when the query is unavailable, now with an explicit page size.
 - Preserve the HTTP status or Apple error code and response when
   `signin/complete` rejects a login, on `PyiCloudFailedLoginException.code` and
   `.response`, instead of collapsing every failure into a generic
