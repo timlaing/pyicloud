@@ -184,23 +184,7 @@ class RemindersReadAPI:
         stored sync token is unbounded and slow. Query failures (but not
         auth failures) fall back to that changes paging.
         """
-        try:
-            pages: Iterable[Iterable[Any]] = self._shared_list_query_pages(
-                shared, zone_id
-            )
-        except RemindersApiError:
-            pages = self._shared_list_changes_pages(shared, zone_id, state=state)
-        except PyiCloudAPIResponseException as exc:
-            # The session raises this directly for HTTP failures and
-            # timeouts (via its connection subclass), bypassing CloudKit
-            # error translation, so a query rejection such as HTTP 400
-            # arrives here untranslated. Only auth statuses stay explicit;
-            # every other failure still allows the changes fallback.
-            status = exc.response.status_code if exc.response is not None else exc.code
-            if status in (401, 403):
-                raise
-            pages = self._shared_list_changes_pages(shared, zone_id, state=state)
-        for records in pages:
+        for records in self._shared_list_pages(shared, zone_id, state=state):
             try:
                 _assert_read_success(records, "Fetch shared reminder lists")
             except RemindersApiError:
@@ -222,6 +206,25 @@ class RemindersReadAPI:
                 item.zone_name = zone_id.zoneName
                 item.zone_owner = zone_id.ownerRecordName
                 yield item
+
+    def _shared_list_pages(
+        self, shared: Any, zone_id: CKZoneID, *, state: ListDiscoveryState
+    ) -> Iterable[Iterable[Any]]:
+        """Select query pages, falling back to changes on non-auth failures."""
+        try:
+            return self._shared_list_query_pages(shared, zone_id)
+        except RemindersApiError:
+            return self._shared_list_changes_pages(shared, zone_id, state=state)
+        except PyiCloudAPIResponseException as exc:
+            # The session raises this directly for HTTP failures and
+            # timeouts (via its connection subclass), bypassing CloudKit
+            # error translation, so a query rejection such as HTTP 400
+            # arrives here untranslated. Only auth statuses stay explicit;
+            # every other failure still allows the changes fallback.
+            status = exc.response.status_code if exc.response is not None else exc.code
+            if status in (401, 403):
+                raise
+            return self._shared_list_changes_pages(shared, zone_id, state=state)
 
     def _shared_list_changes_pages(
         self, shared: Any, zone_id: CKZoneID, *, state: ListDiscoveryState
