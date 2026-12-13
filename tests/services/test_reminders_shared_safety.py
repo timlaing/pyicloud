@@ -19,6 +19,10 @@ from pyicloud.common.cloudkit import (
     CKZoneListResponse,
     CKZoneListZone,
 )
+from pyicloud.exceptions import (
+    PyiCloudAPIResponseException,
+    PyiCloudConnectionException,
+)
 from pyicloud.services.reminders import RemindersService
 from pyicloud.services.reminders.exceptions import RemindersApiError, RemindersAuthError
 from pyicloud.services.reminders.models import Hashtag, Reminder, RemindersList
@@ -54,6 +58,8 @@ def service_fixture() -> Any:
     svc._raw = MagicMock()
     svc._raw.changes.return_value = changes([list_record("List/PRIVATE")])
     svc._shared_raw = MagicMock()
+    # Default to the changes-feed fallback; query-success tests override this.
+    svc._shared_raw.query.side_effect = RemindersApiError("List query unavailable")
     svc._shared_raw.zones_list.return_value = CKZoneListResponse(zones=[])
     svc._shared_raw.modify.return_value = CKModifyResponse(
         records=[], syncToken="synthetic"
@@ -258,6 +264,134 @@ def discover_shared(service: Any) -> None:
     service._shared_raw.changes.return_value = changes([list_record("List/L")])
 
 
+def discover_shared_by_query(service: Any) -> None:
+    """Configure a share discoverable through the bounded List query."""
+    discover_shared(service)
+    service._shared_raw.query.side_effect = None
+    service._shared_raw.query.return_value = CKQueryResponse(
+        records=[list_record("List/L")], continuationMarker=None
+    )
+
+
+def test_shared_lists_discovered_by_query_without_changes(service: Any) -> None:
+    """Query discovery is bounded to current lists and pins the shared route."""
+    discover_shared_by_query(service)
+
+    lists = list(service.lists())
+
+    assert [(item.id, item.zone_owner) for item in lists] == [
+        ("List/PRIVATE", None),
+        ("List/L", "OWNER"),
+    ]
+    assert service._list_route("List/L") == ("shared", "Shared", "OWNER")
+    service._shared_raw.changes.assert_not_called()
+    call = service._shared_raw.query.call_args
+    assert call.kwargs["query"].recordType == "List"
+    assert call.kwargs["zone_id"].ownerRecordName == "OWNER"
+    assert call.kwargs["results_limit"] == 200
+
+
+def test_shared_list_query_paginates_continuation(service: Any) -> None:
+    """Multi-page List queries are followed without touching the changes feed."""
+    discover_shared(service)
+    service._shared_raw.query.side_effect = [
+        CKQueryResponse(records=[list_record("List/L1")], continuationMarker="page-2"),
+        CKQueryResponse(records=[list_record("List/L2")], continuationMarker=None),
+    ]
+
+    assert [item.id for item in service.lists()] == [
+        "List/PRIVATE",
+        "List/L1",
+        "List/L2",
+    ]
+    service._shared_raw.changes.assert_not_called()
+    assert (
+        service._shared_raw.query.call_args_list[1].kwargs["continuation"] == "page-2"
+    )
+
+
+def test_shared_list_query_failure_falls_back_to_changes(service: Any) -> None:
+    """A rejected List query falls back to paged zone changes with a page size."""
+    discover_shared(service)
+
+    assert [item.id for item in service.lists()] == ["List/PRIVATE", "List/L"]
+    service._shared_raw.changes.assert_called_once()
+    assert service._shared_raw.changes.call_args.kwargs["results_limit"] == 200
+
+
+def test_shared_list_query_record_error_falls_back_without_duplicates(
+    service: Any,
+) -> None:
+    """A query page with record errors is discarded in favour of zone changes."""
+    discover_shared_by_query(service)
+    service._shared_raw.query.return_value = CKQueryResponse(
+        records=[
+            list_record("List/L"),
+            CKErrorItem(serverErrorCode="ACCESS_DENIED", recordName="List/L"),
+        ],
+        continuationMarker=None,
+    )
+
+    assert [item.id for item in service.lists()] == ["List/PRIVATE", "List/L"]
+
+
+def test_shared_list_query_stagnant_continuation_falls_back(service: Any) -> None:
+    """A repeated continuation marker abandons the query instead of looping."""
+    discover_shared(service)
+    service._shared_raw.query.side_effect = [
+        CKQueryResponse(records=[list_record("List/L")], continuationMarker="same"),
+        CKQueryResponse(records=[list_record("List/L")], continuationMarker="same"),
+    ]
+
+    assert [item.id for item in service.lists()] == ["List/PRIVATE", "List/L"]
+
+
+def test_shared_list_query_auth_error_propagates(service: Any) -> None:
+    """Authentication failures from the List query are not fallback-eligible."""
+    discover_shared(service)
+    service._shared_raw.query.side_effect = RemindersAuthError("Authentication")
+
+    with pytest.raises(RemindersAuthError, match="Authentication"):
+        list(service.lists())
+    service._shared_raw.changes.assert_not_called()
+
+
+def test_shared_list_query_http_400_falls_back_to_changes(service: Any) -> None:
+    """A session-raised HTTP 400 (untranslated) still selects the changes fallback."""
+    discover_shared(service)
+    service._shared_raw.query.side_effect = PyiCloudAPIResponseException(
+        "Bad Request", code=400
+    )
+
+    assert [item.id for item in service.lists()] == ["List/PRIVATE", "List/L"]
+    service._shared_raw.changes.assert_called_once()
+
+
+def test_shared_list_query_connection_error_falls_back_to_changes(
+    service: Any,
+) -> None:
+    """A query timeout surfaces as a connection error and selects the fallback."""
+    discover_shared(service)
+    service._shared_raw.query.side_effect = PyiCloudConnectionException(
+        "Request failed to iCloud"
+    )
+
+    assert [item.id for item in service.lists()] == ["List/PRIVATE", "List/L"]
+    service._shared_raw.changes.assert_called_once()
+
+
+def test_shared_list_query_session_auth_status_propagates(service: Any) -> None:
+    """Session-raised 401 responses stay explicit instead of falling back."""
+    discover_shared(service)
+    service._shared_raw.query.side_effect = PyiCloudAPIResponseException(
+        "Unauthorized", code=401
+    )
+
+    with pytest.raises(PyiCloudAPIResponseException, match="Unauthorized"):
+        list(service.lists())
+    service._shared_raw.changes.assert_not_called()
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_create_routes_shared_list_and_retains_model_route(
     service: Any, explicit: bool
@@ -364,7 +498,11 @@ def test_routing_discovery_keeps_duplicate_id_ambiguity(
     with pytest.raises(ValueError, match="Ambiguous list ID"):
         service.list_reminders("List/L")
     service._raw.query.assert_not_called()
-    service._shared_raw.query.assert_not_called()
+    # Only bounded List discovery queries may run; no compound reminder query.
+    assert all(
+        call.kwargs["query"].recordType == "List"
+        for call in service._shared_raw.query.call_args_list
+    )
 
 
 def test_deleted_shared_list_does_not_create_route_ambiguity(service: Any) -> None:
@@ -378,7 +516,11 @@ def test_deleted_shared_list_does_not_create_route_ambiguity(service: Any) -> No
     service._raw.query.return_value = CKQueryResponse(records=[])
     service.list_reminders("List/PRIVATE")
     service._raw.query.assert_called_once()
-    service._shared_raw.query.assert_not_called()
+    # Only bounded List discovery queries may run; no compound reminder query.
+    assert all(
+        call.kwargs["query"].recordType == "List"
+        for call in service._shared_raw.query.call_args_list
+    )
 
 
 def test_malformed_shared_list_does_not_hide_later_valid_lists(service: Any) -> None:
