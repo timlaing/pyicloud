@@ -159,12 +159,11 @@ class RemindersRecordMapper:
         title = fields.get_value("Name")
         color = fields.get_value("Color")
         reminder_ids = self.reminder_ids_for_list_record(rec)
-        raw_count = fields.get_value("Count")
-        count = int(raw_count) if raw_count is not None else 0
-        if count == 0 and reminder_ids:
-            # Live list records can carry complete reminder membership while the
-            # Count field stays at zero. Prefer the membership size in that case.
-            count = len(reminder_ids)
+        # The server-maintained Count field is unreliable: records from some
+        # endpoints omit it, and the Lists query can carry a stale value
+        # that matches neither live membership nor the incomplete count.
+        # Membership size is the only count derivable from the list record.
+        count = len(reminder_ids)
 
         return RemindersList(
             **self._route,

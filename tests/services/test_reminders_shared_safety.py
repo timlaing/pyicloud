@@ -614,10 +614,10 @@ def test_interleaved_discovery_cannot_commit_an_earlier_partial_snapshot(
     assert service._list_zones == completed
 
 
-def test_invalid_shared_count_does_not_hide_later_records_or_zones(
+def test_malformed_shared_record_does_not_hide_later_zones(
     service: Any,
 ) -> None:
-    """Malformed integer fields are local to the record, not the discovery."""
+    """Malformed membership fields are local to the record, not the discovery."""
     discover_shared(service)
     service._shared_raw.zones_list.return_value = CKZoneListResponse(
         zones=[
@@ -632,7 +632,7 @@ def test_invalid_shared_count_does_not_hide_later_records_or_zones(
         ]
     )
     malformed = list_record("List/BROKEN").model_dump()
-    malformed["fields"]["Count"] = {"type": "STRING", "value": "not-a-number"}
+    malformed["fields"]["ReminderIDs"] = {"type": "INT64", "value": 42}
     service._shared_raw.changes.side_effect = [
         changes([CKRecord.model_validate(malformed), list_record("List/GOOD")]),
         changes([list_record("List/LATER")]),
