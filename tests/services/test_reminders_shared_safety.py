@@ -286,7 +286,7 @@ def test_shared_lists_discovered_by_query_without_changes(service: Any) -> None:
     assert service._list_route("List/L") == ("shared", "Shared", "OWNER")
     service._shared_raw.changes.assert_not_called()
     call = service._shared_raw.query.call_args
-    assert call.kwargs["query"].recordType == "List"
+    assert call.kwargs["query"].recordType == "Lists"
     assert call.kwargs["zone_id"].ownerRecordName == "OWNER"
     assert call.kwargs["results_limit"] == 200
 
@@ -500,7 +500,7 @@ def test_routing_discovery_keeps_duplicate_id_ambiguity(
     service._raw.query.assert_not_called()
     # Only bounded List discovery queries may run; no compound reminder query.
     assert all(
-        call.kwargs["query"].recordType == "List"
+        call.kwargs["query"].recordType == "Lists"
         for call in service._shared_raw.query.call_args_list
     )
 
@@ -518,7 +518,7 @@ def test_deleted_shared_list_does_not_create_route_ambiguity(service: Any) -> No
     service._raw.query.assert_called_once()
     # Only bounded List discovery queries may run; no compound reminder query.
     assert all(
-        call.kwargs["query"].recordType == "List"
+        call.kwargs["query"].recordType == "Lists"
         for call in service._shared_raw.query.call_args_list
     )
 

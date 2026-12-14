@@ -3142,7 +3142,7 @@ class TestReminderReadPaths:
             "Reminders",
             "OWNER",
         )
-        assert svc._shared_raw.query.call_args.kwargs["query"].recordType == "List"
+        assert svc._shared_raw.query.call_args.kwargs["query"].recordType == "Lists"
 
     @pytest.mark.parametrize(
         "entry_point", ["list_reminders", "reminders", "discovered"]
@@ -3261,7 +3261,7 @@ class TestReminderReadPaths:
 
         def query_side_effect(*, query: Any, **_kwargs: Any) -> CKQueryResponse:
             """Fail List discovery queries; serve compound reminder queries."""
-            if query.recordType == "List":
+            if query.recordType == "Lists":
                 raise RemindersApiError("List query failed")
             return compound_response
 

@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
+## [Unreleased]
+
+### Fixed
+
+- Discover shared Reminders lists with the queryable `Lists` pseudo-type
+  instead of the `List` record type, which CloudKit rejects as not
+  indexable. The bounded query now succeeds for recipient accounts instead
+  of silently falling back to replaying the zone owner's full change
+  history, which could stall indefinitely (#613).
+
 ## [2026.12.1] - 2026-12-13
 
 ### Added

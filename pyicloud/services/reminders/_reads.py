@@ -243,17 +243,20 @@ class RemindersReadAPI:
     ) -> list[list[Any]]:
         """Collect current ``List`` records from one shared zone via query.
 
-        Pages are collected rather than streamed so a failure partway
-        through can fall back to the changes feed without yielding
-        duplicates. Raises :class:`RemindersApiError` on query/record
-        errors or a repeated continuation marker; auth errors propagate.
+        The queryable pseudo-type is ``Lists`` (plural): querying the
+        ``List`` record type itself is rejected because that type is not
+        marked indexable. Pages are collected rather than streamed so a
+        failure partway through can fall back to the changes feed without
+        yielding duplicates. Raises :class:`RemindersApiError` on
+        query/record errors or a repeated continuation marker; auth
+        errors propagate.
         """
         pages: list[list[Any]] = []
         seen_continuations: set[str] = set()
         continuation: str | None = None
         while True:
             response = shared.query(
-                query=CKQueryObject(recordType="List"),
+                query=CKQueryObject(recordType="Lists"),
                 zone_id=CKZoneIDReq(
                     zoneName=zone_id.zoneName,
                     zoneType=zone_id.zoneType,
