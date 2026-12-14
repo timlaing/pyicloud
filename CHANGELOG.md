@@ -15,6 +15,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   indexable. The bounded query now succeeds for recipient accounts instead
   of silently falling back to replaying the zone owner's full change
   history, which could stall indefinitely (#613).
+- Derive `RemindersList.count` from live reminder membership instead of
+  the server `Count` field, which some endpoints omit and the `Lists`
+  query can carry as a stale value matching neither live membership nor
+  the incomplete count.
 
 ## [2026.12.1] - 2026-12-13
 

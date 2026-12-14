@@ -760,7 +760,6 @@ class TestRecordToList:
             {
                 "Name": {"type": "STRING", "value": "pyicloud"},
                 "Color": {"type": "STRING", "value": "#FF6600"},
-                "Count": {"type": "INT64", "value": 16},
                 "IsGroup": {"type": "INT64", "value": 0},
             },
         )
@@ -770,7 +769,7 @@ class TestRecordToList:
         assert lst.id == "LIST-001"
         assert lst.title == "pyicloud"
         assert lst.color == "#FF6600"
-        assert lst.count == 16
+        assert lst.count == 0
         assert lst.is_group is False
         assert lst.deleted is False
 
@@ -867,6 +866,26 @@ class TestRecordToList:
         lst = service._record_to_list(rec)
         assert lst.reminder_ids == ["REM-1", "REM-2"]
         assert lst.count == 2
+
+    def test_list_count_ignores_stale_count_field(
+        self, service: RemindersService
+    ) -> None:
+        """A stale server Count must not override the live membership size."""
+        rec = _ck_record(
+            "List",
+            "LIST-003C",
+            {
+                "Count": {"type": "INT64", "value": 7},
+                "ReminderIDs": {
+                    "type": "STRING",
+                    "value": '["REM-1","REM-2","REM-3"]',
+                },
+            },
+        )
+
+        lst = service._record_to_list(rec)
+        assert lst.reminder_ids == ["REM-1", "REM-2", "REM-3"]
+        assert lst.count == 3
 
     def test_list_parses_asset_backed_reminder_ids_from_downloaded_data(
         self, service: RemindersService
