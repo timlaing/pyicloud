@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
+## [Unreleased]
+
+### Fixed
+
+- Restore the minimum `protobuf` pin to the declared 6.33.5 runtime lower
+  bound so the minimum-runtime installation check passes again.
+
 ## [2026.12.2] - 2026-12-14
 
 ### Fixed
