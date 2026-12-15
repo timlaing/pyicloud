@@ -723,21 +723,19 @@ def test_normalize_simple_payloads() -> None:
         "phones": ["+1"],
         "emails": ["j@example.com"],
     }
-    assert normalize.normalize_contact(
-        {
-            "firstName": "Jane",
-            "lastName": "Doe",
-            "phones": [
-                {"field": "+49 123", "label": "MOBILE"},
-                {"field": None, "label": "HOME"},
-            ],
-            "emailAddresses": [
-                {"field": "jane@icloud.com", "label": "HOME"},
-                {"field": "jane@work.example", "label": "WORK"},
-                {"field": None},
-            ],
-        }
-    ) == {
+    assert normalize.normalize_contact({
+        "firstName": "Jane",
+        "lastName": "Doe",
+        "phones": [
+            {"field": "+49 123", "label": "MOBILE"},
+            {"field": None, "label": "HOME"},
+        ],
+        "emailAddresses": [
+            {"field": "jane@icloud.com", "label": "HOME"},
+            {"field": "jane@work.example", "label": "WORK"},
+            {"field": None},
+        ],
+    }) == {
         "first_name": "Jane",
         "last_name": "Doe",
         "phones": ["+49 123 (MOBILE)", ""],
