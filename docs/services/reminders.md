@@ -200,7 +200,10 @@ Existing vehicle alarms are returned as `VehicleTrigger` records. Their optional
 _Add hashtags, URL attachments, and recurrence rules:_
 
 ```python
-from pyicloud.services.reminders.models import RecurrenceFrequency
+from pyicloud.services.reminders.models import (
+    RecurrenceDayOfWeek,
+    RecurrenceFrequency,
+)
 
 reminders = api.reminders
 reminder = next(iter(reminders.reminders()), None)
@@ -216,6 +219,13 @@ rule = reminders.create_recurrence_rule(
     reminder,
     frequency=RecurrenceFrequency.WEEKLY,
     interval=1,
+    days_of_the_week=[
+        RecurrenceDayOfWeek(day_of_the_week=2),
+        RecurrenceDayOfWeek(day_of_the_week=3),
+        RecurrenceDayOfWeek(day_of_the_week=4),
+        RecurrenceDayOfWeek(day_of_the_week=5),
+        RecurrenceDayOfWeek(day_of_the_week=6),
+    ],
 )
 
 print(reminders.tags_for(reminder))
@@ -292,6 +302,12 @@ Reminders caveats:
   `HOURLY` exists only in Reminders: EventKit has no hourly frequency and
   treats it as daily. Earlier releases were one-based and wrote every
   frequency one step late on the wire.
+- Selector lists narrow when a recurrence fires. `days_of_the_week` holds
+  `RecurrenceDayOfWeek` entries (1 Sunday ... 7 Saturday, with an optional
+  week number for "the first Monday"); `days_of_the_month`,
+  `months_of_the_year`, `weeks_of_the_year`, `days_of_the_year`, and
+  `set_positions` hold integers. On update, `None` leaves a selector
+  unchanged and an empty list clears it.
 - Early reminders (`set_early_reminders()`) live in the reminder record's
   `DueDateDeltaAlertsData` field, not in alarm records. The payload carries a
   per-account identifier: a value the Reminders app already wrote is reused,
@@ -392,7 +408,8 @@ icloud reminders attachment create-url REMINDER_ID \
 icloud reminders recurrence create REMINDER_ID \
   --username you@example.com \
   --frequency weekly \
-  --interval 1
+  --interval 1 \
+  --days-of-week "2,3,4,5,6"
 ```
 
 The reminder CLI is organized as core commands plus `alarm`, `hashtag`,

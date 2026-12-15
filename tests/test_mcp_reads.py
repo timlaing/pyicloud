@@ -18,6 +18,7 @@ from pyicloud.mcp.reads import ReadResult, ReadTools, bounded_result, calendar_t
 from pyicloud.mcp.server import build_server
 from pyicloud.services.reminders.exceptions import RemindersAuthError
 from pyicloud.services.reminders.models import (
+    RecurrenceDayOfWeek,
     RecurrenceFrequency,
     RecurrenceRule,
     Reminder,
@@ -342,6 +343,12 @@ async def test_reminder_structural_metadata_and_recurrence_are_exposed() -> None
                 reminder_id="R",
                 frequency=RecurrenceFrequency.WEEKLY,
                 interval=2,
+                days_of_the_week=[
+                    RecurrenceDayOfWeek(day_of_the_week=2),
+                    RecurrenceDayOfWeek(day_of_the_week=4, week_number=1),
+                ],
+                days_of_the_month=[1, 15],
+                set_positions=[-1],
             )
         },
     )
@@ -354,7 +361,16 @@ async def test_reminder_structural_metadata_and_recurrence_are_exposed() -> None
     assert record["start_date"] == "2026-01-02T00:00:00"
     assert record["all_day"] is True
     assert record["completed_date"] == "2026-01-03T00:00:00"
-    assert record["recurrence"] == {"frequency": "weekly", "interval": 2}
+    assert record["recurrence"] == {
+        "frequency": "weekly",
+        "interval": 2,
+        "days_of_the_week": [
+            {"day_of_the_week": 2, "week_number": 0},
+            {"day_of_the_week": 4, "week_number": 1},
+        ],
+        "days_of_the_month": [1, 15],
+        "set_positions": [-1],
+    }
     assert "secret" not in str(record)
 
 

@@ -61,6 +61,7 @@ from .models import (
     ListRemindersResult,
     LocationTrigger,
     Proximity,
+    RecurrenceDayOfWeek,
     RecurrenceFrequency,
     RecurrenceRule,
     Reminder,
@@ -500,11 +501,19 @@ class RemindersService(BaseService):
         interval: int = 1,
         occurrence_count: int = 0,
         first_day_of_week: int = 0,
+        days_of_the_week: list[RecurrenceDayOfWeek] | None = None,
+        days_of_the_month: list[int] | None = None,
+        months_of_the_year: list[int] | None = None,
+        weeks_of_the_year: list[int] | None = None,
+        days_of_the_year: list[int] | None = None,
+        set_positions: list[int] | None = None,
     ) -> RecurrenceRule:
         """
         Create and attach a recurrence rule to ``reminder``.
 
-        ``occurrence_count=0`` means the recurrence is open-ended.
+        ``occurrence_count=0`` means the recurrence is open-ended. Selector
+        lists (``days_of_the_week``, ``days_of_the_month``, ...) narrow when
+        the rule fires, e.g. weekdays or the last day of the month.
         """
         return self._apis_for(reminder)[1].create_recurrence_rule(
             reminder,
@@ -512,6 +521,12 @@ class RemindersService(BaseService):
             interval=interval,
             occurrence_count=occurrence_count,
             first_day_of_week=first_day_of_week,
+            days_of_the_week=days_of_the_week,
+            days_of_the_month=days_of_the_month,
+            months_of_the_year=months_of_the_year,
+            weeks_of_the_year=weeks_of_the_year,
+            days_of_the_year=days_of_the_year,
+            set_positions=set_positions,
         )
 
     def update_recurrence_rule(
@@ -522,14 +537,30 @@ class RemindersService(BaseService):
         interval: int | None = None,
         occurrence_count: int | None = None,
         first_day_of_week: int | None = None,
+        days_of_the_week: list[RecurrenceDayOfWeek] | None = None,
+        days_of_the_month: list[int] | None = None,
+        months_of_the_year: list[int] | None = None,
+        weeks_of_the_year: list[int] | None = None,
+        days_of_the_year: list[int] | None = None,
+        set_positions: list[int] | None = None,
     ) -> None:
-        """Update fields on an existing recurrence rule."""
+        """Update fields on an existing recurrence rule.
+
+        Selector arguments follow patch semantics: ``None`` leaves the field
+        unchanged and an empty list clears it.
+        """
         self._apis_for(recurrence_rule)[1].update_recurrence_rule(
             recurrence_rule,
             frequency=frequency,
             interval=interval,
             occurrence_count=occurrence_count,
             first_day_of_week=first_day_of_week,
+            days_of_the_week=days_of_the_week,
+            days_of_the_month=days_of_the_month,
+            months_of_the_year=months_of_the_year,
+            weeks_of_the_year=weeks_of_the_year,
+            days_of_the_year=days_of_the_year,
+            set_positions=set_positions,
         )
 
     def delete_recurrence_rule(

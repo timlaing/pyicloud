@@ -14,6 +14,38 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   exit `0` instead of aborting with `ZONE_NOT_FOUND` in read-only Reminders CLI
   commands (`lists`, `list`, `snapshot`, `changes`, `sync-cursor`) when the
   account has no CloudKit Reminders zone yet (#612).
+
+## [2026.12.2] - 2026-12-14
+
+### Fixed
+
+- Discover shared Reminders lists with the queryable `Lists` pseudo-type
+  instead of the `List` record type, which CloudKit rejects as not
+  indexable. The bounded query now succeeds for recipient accounts instead
+  of silently falling back to replaying the zone owner's full change
+  history, which could stall indefinitely (#613).
+- Derive `RemindersList.count` from live reminder membership instead of
+  the server `Count` field, which some endpoints omit and the `Lists`
+  query can carry as a stale value matching neither live membership nor
+  the incomplete count.
+
+## [2026.12.1] - 2026-12-13
+
+### Added
+
+- Preserve Reminders recurrence selector fields: `RecurrenceRule` now carries
+  `days_of_the_week` (structured `RecurrenceDayOfWeek` entries),
+  `days_of_the_month`, `months_of_the_year`, `weeks_of_the_year`,
+  `days_of_the_year`, and `set_positions`. Create/update accept them, MCP
+  projections expose non-empty selectors, and the CLI can set them and shows
+  them in `recurrence list` (#608).
+
+### Fixed
+
+- Discover shared Reminders lists with a bounded `List` record query instead
+  of replaying the zone owner's full change history, which could stall
+  indefinitely for recipient accounts (#613). Zone-changes paging remains as
+  a fallback when the query is unavailable, now with an explicit page size.
 - Preserve the HTTP status or Apple error code and response when
   `signin/complete` rejects a login, on `PyiCloudFailedLoginException.code` and
   `.response`, instead of collapsing every failure into a generic

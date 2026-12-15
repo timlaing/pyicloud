@@ -22,6 +22,7 @@ from ._protocol import (
     _ref_name,
     _structure_has_visible_text,
 )
+from ._recurrence import decode_days_of_week, decode_int_selector
 from .exceptions import RemindersApiError
 from .models import (
     Alarm,
@@ -30,6 +31,7 @@ from .models import (
     ImageAttachment,
     LocationTrigger,
     Proximity,
+    RecurrenceDayOfWeek,
     RecurrenceFrequency,
     RecurrenceRule,
     Reminder,
@@ -40,6 +42,8 @@ from .models import (
 )
 
 Attachment = URLAttachment | ImageAttachment
+
+_UNKNOWN_RECORD_ID = "<unknown>"
 
 
 class RemindersRecordMapper:
@@ -155,12 +159,11 @@ class RemindersRecordMapper:
         title = fields.get_value("Name")
         color = fields.get_value("Color")
         reminder_ids = self.reminder_ids_for_list_record(rec)
-        raw_count = fields.get_value("Count")
-        count = int(raw_count) if raw_count is not None else 0
-        if count == 0 and reminder_ids:
-            # Live list records can carry complete reminder membership while the
-            # Count field stays at zero. Prefer the membership size in that case.
-            count = len(reminder_ids)
+        # The server-maintained Count field is unreliable: records from some
+        # endpoints omit it, and the Lists query can carry a stale value
+        # that matches neither live membership nor the incomplete count.
+        # Membership size is the only count derivable from the list record.
+        count = len(reminder_ids)
 
         return RemindersList(
             **self._route,
@@ -516,10 +519,39 @@ class RemindersRecordMapper:
                     "defaulting to daily",
                     freq_raw,
                     rec.recordName,
-                    reminder_id or "<unknown>",
+                    reminder_id or _UNKNOWN_RECORD_ID,
                 )
                 freq = RecurrenceFrequency.DAILY
                 freq_invalid = True
+
+        raw_days_of_week = fields.get_value("DaysOfTheWeek")
+        days_of_week: list[RecurrenceDayOfWeek] = []
+        try:
+            days_of_week = decode_days_of_week(raw_days_of_week)
+        except ValueError as exc:
+            self._logger.warning(
+                "Undecodable DaysOfTheWeek %r on %s for reminder %s: %s",
+                raw_days_of_week,
+                rec.recordName,
+                reminder_id or _UNKNOWN_RECORD_ID,
+                exc,
+            )
+
+        def int_selector(field_name: str) -> list[int]:
+            raw_value = fields.get_value(field_name)
+            try:
+                return decode_int_selector(raw_value)
+            except ValueError as exc:
+                self._logger.warning(
+                    "Undecodable %s %r on %s for reminder %s: %s",
+                    field_name,
+                    raw_value,
+                    rec.recordName,
+                    reminder_id or _UNKNOWN_RECORD_ID,
+                    exc,
+                )
+                return []
+
         return RecurrenceRule(
             **self._route,
             id=rec.recordName,
@@ -529,5 +561,11 @@ class RemindersRecordMapper:
             interval=fields.get_value("Interval") or 1,
             occurrence_count=fields.get_value("OccurrenceCount") or 0,
             first_day_of_week=fields.get_value("FirstDayOfTheWeek") or 0,
+            days_of_the_week=days_of_week,
+            days_of_the_month=int_selector("DaysOfTheMonth"),
+            months_of_the_year=int_selector("MonthsOfTheYear"),
+            weeks_of_the_year=int_selector("WeeksOfTheYear"),
+            days_of_the_year=int_selector("DaysOfTheYear"),
+            set_positions=int_selector("SetPositions"),
             record_change_tag=rec.recordChangeTag,
         )
