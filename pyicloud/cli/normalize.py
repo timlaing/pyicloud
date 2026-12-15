@@ -119,14 +119,26 @@ def normalize_event(event: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _format_contact_field(entry: dict[str, Any]) -> str:
+    """Format a phone or email entry, preserving its label when present."""
+
+    value = str(entry.get("field") or "")
+    label = entry.get("label")
+    if label and value:
+        return f"{value} ({label})"
+    return value
+
+
 def normalize_contact(contact: dict[str, Any]) -> dict[str, Any]:
     """Normalize a contact entry."""
 
+    raw_phones = contact.get("phones") or []
+    raw_emails = contact.get("emailAddresses") or contact.get("emails") or []
     return {
         "first_name": contact.get("firstName"),
         "last_name": contact.get("lastName"),
-        "phones": [phone.get("field", "") for phone in contact.get("phones", [])],
-        "emails": [email.get("field", "") for email in contact.get("emails", [])],
+        "phones": [_format_contact_field(phone) for phone in raw_phones],
+        "emails": [_format_contact_field(email) for email in raw_emails],
     }
 
 

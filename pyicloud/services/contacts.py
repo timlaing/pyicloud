@@ -66,7 +66,11 @@ class ContactsService(BaseService):
         """
         Retrieves the user's own contact information.
         """
-        params_contacts = dict(self.params)
+        params_contacts: dict[str, Any] = dict(self.params)
+        params_contacts.update({
+            "locale": "en_US",
+            "order": "last,first",
+        })
         req: Response = self.session.get(
             self._contacts_me_card_url, params=params_contacts
         )
@@ -82,7 +86,7 @@ class MeCard:
     def __init__(self, data: dict[str, Any]) -> None:
         self._data: dict[str, Any] = data
         contacts = data.get("contacts")
-        if isinstance(contacts, list) and isinstance(contacts[0], dict):
+        if isinstance(contacts, list) and contacts and isinstance(contacts[0], dict):
             self._contact: dict[str, Any] = contacts[0]
         else:
             raise KeyError("contacts not found in data")
@@ -106,7 +110,7 @@ class MeCard:
         """
         The user's photo.
         """
-        return self._contact["photo"]
+        return self._contact.get("photo")
 
     def __str__(self) -> str:
         return f"{self.first_name} {self.last_name}"

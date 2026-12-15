@@ -723,6 +723,24 @@ def test_normalize_simple_payloads() -> None:
         "phones": ["+1"],
         "emails": ["j@example.com"],
     }
+    assert normalize.normalize_contact({
+        "firstName": "Jane",
+        "lastName": "Doe",
+        "phones": [
+            {"field": "+49 123", "label": "MOBILE"},
+            {"field": None, "label": "HOME"},
+        ],
+        "emailAddresses": [
+            {"field": "jane@icloud.com", "label": "HOME"},
+            {"field": "jane@work.example", "label": "WORK"},
+            {"field": None},
+        ],
+    }) == {
+        "first_name": "Jane",
+        "last_name": "Doe",
+        "phones": ["+49 123 (MOBILE)", ""],
+        "emails": ["jane@icloud.com (HOME)", "jane@work.example (WORK)", ""],
+    }
     me = _ns(first_name="John", last_name="Doe", photo="p", raw_data={"c": 1})
     assert normalize.normalize_me(me)["first_name"] == "John"
     node = _ns(name="f", type="file", size=1, date_modified=datetime(2026, 1, 1))
