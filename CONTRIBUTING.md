@@ -171,10 +171,18 @@ install scripts and CI.
 There is no second copy to keep in sync: the local Python prek hooks
 (mypy/pylint/pytest) carry only `uv` and run
 `uv run --active --with "{config_dir}[dev]" <tool> ...`, resolving their
-environment from the same files. Just edit the requirements file;
-Dependabot maintains the pins. The one exception is the ruff/yamllint
-hook-repo `rev`s in `.pre-commit-config.yaml`, which must be kept in step
-with the `ruff`/`yamllint` pins in `requirements_dev.txt` by design.
+environment from the same files (uv's `[tool.uv] cache-keys` in
+`pyproject.toml` list every file that feeds the project metadata, so a
+requirements-only edit is never served stale cached metadata). Just edit
+the requirements file; Dependabot maintains the pins.
+
+One exception: a runtime lower bound changed in `requirements.txt` must
+also be updated in `requirements_min.txt`, whose exact `==` pins must match
+the declared lower bounds (`scripts/check/minimum.py` enforces this, and
+the minimum-install CI job installs from it). The other exception is the
+ruff/yamllint hook-repo `rev`s in `.pre-commit-config.yaml`, which must be
+kept in step with the `ruff`/`yamllint` pins in `requirements_dev.txt` by
+design.
 
 ## Generated protobuf
 
