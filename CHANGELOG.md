@@ -10,6 +10,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Return empty results (`[]`, an empty snapshot, or an empty cursor `""`) and
+  exit `0` instead of aborting with `ZONE_NOT_FOUND` in read-only Reminders CLI
+  commands (`lists`, `list`, `snapshot`, `changes`, `sync-cursor`) when the
+  account has no CloudKit Reminders zone yet (#612).
 - Restore the minimum `protobuf` pin to the declared 6.33.5 runtime lower
   bound so the minimum-runtime installation check passes again.
 
