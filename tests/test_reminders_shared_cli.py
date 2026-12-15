@@ -7,9 +7,19 @@ from unittest.mock import MagicMock
 import pytest
 
 from pyicloud import PyiCloudService
-from pyicloud.cli.commands.reminders import _list_reminder_rows, _resolve_reminder
+from pyicloud.cli.commands.reminders import (
+    _empty_list_reminders_result,
+    _list_reminder_rows,
+    _reminders_read_call,
+    _reminders_read_iter_call,
+    _resolve_reminder,
+)
 from pyicloud.cli.context import CLIAbort
-from pyicloud.services.reminders.exceptions import RemindersApiError, RemindersAuthError
+from pyicloud.services.reminders.exceptions import (
+    RemindersApiError,
+    RemindersAuthError,
+    RemindersZoneNotFoundError,
+)
 from pyicloud.services.reminders.models import Reminder, RemindersList
 
 
@@ -142,3 +152,81 @@ def test_global_listing_preserves_private_and_shared_list_contexts() -> None:
     assert [
         call.kwargs["list_id"] for call in reminders.list_reminders.call_args_list
     ] == contexts
+
+
+def test_read_commands_return_empty_when_reminders_zone_not_found() -> None:
+    """Missing CloudKit Reminders zone returns empty defaults instead of aborting."""
+    reminders = MagicMock()
+    err = RemindersZoneNotFoundError("Zone does not exist", zone_name="Reminders")
+    reminders.lists.side_effect = err
+    reminders.list_reminders.side_effect = err
+    reminders.iter_changes.side_effect = err
+    reminders.sync_cursor.side_effect = err
+    api = api_for(reminders)
+
+    assert _list_reminder_rows(api, include_completed=False, limit=10) == []
+    by_list = _list_reminder_rows(
+        api,
+        list_id="List/L",
+        include_completed=False,
+        limit=10,
+    )
+    assert by_list == []
+    lists_res: list[RemindersList] = _reminders_read_call(
+        api,
+        lambda: list(reminders.lists()),
+        default=[],
+    )
+    assert lists_res == []
+    changes_res: list[object] = _reminders_read_call(
+        api,
+        lambda: list(reminders.iter_changes()),
+        default=[],
+    )
+    assert changes_res == []
+    snapshot_res = _reminders_read_call(
+        api,
+        lambda: reminders.list_reminders(list_id="List/L"),
+        default=_empty_list_reminders_result(),
+    )
+    assert snapshot_res == _empty_list_reminders_result()
+    assert _reminders_read_call(api, reminders.sync_cursor, default="") == ""
+
+
+def test_missing_shared_zone_is_not_treated_as_empty_account() -> None:
+    """A revoked shared zone stays an error instead of an empty result."""
+    reminders = MagicMock()
+    err = RemindersZoneNotFoundError(
+        "Zone does not exist",
+        payload={
+            "serverErrorCode": "ZONE_NOT_FOUND",
+            "zoneID": {"zoneName": "Reminders", "ownerRecordName": "_owner"},
+        },
+        zone_name="Reminders",
+    )
+    reminders.list_reminders.side_effect = err
+    api = api_for(reminders)
+
+    with pytest.raises(CLIAbort, match="Zone does not exist"):
+        _list_reminder_rows(
+            api,
+            list_id="List/L",
+            include_completed=False,
+            limit=10,
+        )
+
+
+def test_zone_not_found_after_progress_is_not_discarded() -> None:
+    """A missing zone after yielded changes preserves the error, not ``[]``."""
+    reminders = MagicMock()
+    err = RemindersZoneNotFoundError("Zone does not exist", zone_name="Reminders")
+
+    def changes_then_missing() -> Any:
+        yield MagicMock()
+        raise err
+
+    reminders.iter_changes.side_effect = changes_then_missing
+    api = api_for(reminders)
+
+    with pytest.raises(CLIAbort, match="Zone does not exist"):
+        _reminders_read_iter_call(api, reminders.iter_changes, default=[])

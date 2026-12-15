@@ -45,7 +45,6 @@ class IncrementalSource(InventorySource, Protocol):
     @abstractmethod
     def message_by_uid(self, uid: int) -> InventoryMessage | None:
         """Read an exact UID, or prove its absence in the pinned namespace."""
-        ...
 
 
 def _removed(batch: ChangeBatch) -> Callable[[int], bool]:

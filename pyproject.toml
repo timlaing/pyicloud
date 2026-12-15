@@ -40,9 +40,19 @@ icloud-mcp = "pyicloud.mcp.cmdline:main"
 requires = ["setuptools >= 77.0,< 84.3", "setuptools-scm"]
 build-backend = "setuptools.build_meta"
 
-[dependency-groups]
-dev = [
-    "grpcio-tools>=1.76.0",
+# uv cache-keys: project metadata is read dynamically from the requirements
+# files and README (see [tool.setuptools.dynamic] below), so list every file
+# that feeds it; otherwise uv may reuse cached metadata after a
+# requirements-only edit (this bites the prek hooks' --with "{config_dir}[dev]"
+# overlay). Setting cache-keys replaces the defaults, hence pyproject.toml first.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "README.md" },
+    { file = "requirements.txt" },
+    { file = "requirements_dev.txt" },
+    { file = "requirements_cli.txt" },
+    { file = "requirements_mcp.txt" },
 ]
 
 [tool.setuptools]

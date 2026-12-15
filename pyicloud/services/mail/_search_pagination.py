@@ -49,11 +49,9 @@ class _SearchSource(Protocol):
 
     def mailbox(self, folder_id: str) -> MailFolder | None:
         """Return the current folder identity, or None after disappearance."""
-        ...
 
     def fetch(self, folder: MailFolder, window: _SearchWindow) -> _SearchPage:
         """Apply the same text, folder, non-deleted scope and date ordering."""
-        ...
 
 
 def _timestamp_ms(record: MailMessageRecord) -> int:
