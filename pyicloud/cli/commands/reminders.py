@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -197,20 +197,46 @@ def _empty_list_reminders_result() -> ListRemindersResult:
     )
 
 
+def _is_uninitialised_private_zone(err: RemindersZoneNotFoundError) -> bool:
+    """Whether a missing-zone error is the account's own uncreated zone.
+
+    Shared zones carry another owner's record name in the error payload;
+    losing one (e.g. a revoked share) is a real failure for the requested
+    list, not an empty account.
+    """
+
+    payload = err.payload
+    if isinstance(payload, dict):
+        zone_id = payload.get("zoneID")
+        if isinstance(zone_id, dict) and zone_id.get("ownerRecordName"):
+            return False
+    return err.zone_name in (None, "Reminders")
+
+
 def _reminders_read_call(
     api: PyiCloudService,
     fn: Callable[[], TRelated],
     *,
     default: TRelated,
+    has_progress: Callable[[], bool] | None = None,
 ) -> TRelated:
-    """Wrap read-only reminder calls, returning ``default`` if the zone is missing."""
+    """Wrap read-only reminder calls, returning ``default`` if the zone is missing.
+
+    The empty fallback applies only to the account's own uninitialised
+    private zone, and only when the read has not already produced results:
+    a failure after progress is reported instead of discarding them.
+    """
 
     try:
         return cast(
             TRelated,
             service_call(REMINDERS, fn, account_name=api.account_name),
         )
-    except RemindersZoneNotFoundError:
+    except RemindersZoneNotFoundError as err:
+        if (has_progress is not None and has_progress()) or not (
+            _is_uninitialised_private_zone(err)
+        ):
+            raise CLIAbort(str(err)) from err
         return default
     except (
         LookupError,
@@ -219,6 +245,30 @@ def _reminders_read_call(
         RemindersAuthError,
     ) as err:
         raise CLIAbort(str(err)) from err
+
+
+def _reminders_read_iter_call(
+    api: PyiCloudService,
+    fn: Callable[[], Iterable[TRelated]],
+    *,
+    default: list[TRelated],
+) -> list[TRelated]:
+    """Materialise an iterable read, preserving failures after progress."""
+
+    collected: list[TRelated] = []
+
+    def collect() -> list[TRelated]:
+        collected.clear()
+        for item in fn():
+            collected.append(item)
+        return collected
+
+    return _reminders_read_call(
+        api,
+        collect,
+        default=default,
+        has_progress=lambda: bool(collected),
+    )
 
 
 def _shared_reminder_matches(reminders: Any, reminder_id: str) -> list[Reminder]:
@@ -290,9 +340,9 @@ def _list_reminder_rows(
 
     rows: list[Reminder] = []
     seen_ids: set[tuple[str, str, str | None, str]] = set()
-    reminder_lists: list[RemindersList] = _reminders_read_call(
+    reminder_lists: list[RemindersList] = _reminders_read_iter_call(
         api,
-        lambda: list(reminders.lists()),
+        reminders.lists,
         default=[],
     )
     for reminder_list in reminder_lists:
@@ -522,9 +572,9 @@ def reminders_lists(
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
-    payload: list[RemindersList] = _reminders_read_call(
+    payload: list[RemindersList] = _reminders_read_iter_call(
         api,
-        lambda: list(reminders.lists()),
+        reminders.lists,
         default=[],
     )
     if state.json_output:
@@ -1092,11 +1142,11 @@ def reminders_changes(
     state = get_state(ctx)
     api = state.get_api()
     reminders = _reminders_service(api)
-    payload: list[ReminderChangeEvent] = _reminders_read_call(
+    payload: list[ReminderChangeEvent] = _reminders_read_iter_call(
         api,
-        lambda: list(reminders.iter_changes(since=since))[:limit],
+        lambda: reminders.iter_changes(since=since),
         default=[],
-    )
+    )[:limit]
     if state.json_output:
         state.write_json(payload)
         return
