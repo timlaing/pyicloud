@@ -1,6 +1,7 @@
 bbpb
+grpcio-tools>=1.76.0
 mypy
-prek
+prek>=0.6.1
 # pylint 4.1.x (astroid 4.3.x) misreports concrete methods as abstract, which
 # fails the lint gate on untouched files such as tests/conftest.py. Raise the
 # ceiling once the upstream inference bug is fixed.
@@ -13,5 +14,6 @@ pytest-asyncio
 pytest-cov
 pytest-socket
 pytest-timeout
-ruff
+ruff==0.16.5
 types-requests
+yamllint==1.38.0

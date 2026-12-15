@@ -36,11 +36,12 @@ PyiCloud: a Python library + CLI for interacting with Apple iCloud web services.
 
 ## Generated protobuf
 
-- `pyicloud/services/notes/protobuf/` and `pyicloud/services/reminders/protobuf/` contain committed, generated `*_pb2.py` files from `.proto` sources (regenerated with `grpcio-tools`, in the dev dependency group). **Do not hand-edit `*_pb2.py`**; edit the `.proto` (and `typedef.json`) instead. Package dir naming intentionally deviates (see `buf.yaml` lint `ignore_only`).
+- `pyicloud/services/notes/protobuf/` and `pyicloud/services/reminders/protobuf/` contain committed, generated `*_pb2.py` files from `.proto` sources (regenerated with `grpcio-tools` (in `requirements_dev.txt`)). **Do not hand-edit `*_pb2.py`**; edit the `.proto` (and `typedef.json`) instead. Package dir naming intentionally deviates (see `buf.yaml` lint `ignore_only`).
 
-## Dependency sync quirk
+## Dependency declaration
 
-- Dev dependencies live in `requirements_dev.txt` and (with runtime/cli ones) get **synced into the prek `additional_dependencies` blocks** in `.pre-commit-config.yaml` by `scripts/sync_prek_deps.py`. If you add/change a dependency, run `python3 scripts/sync_prek_deps.py requirements_all.txt`; the prek hook `check-prek-deps` enforces that the two are in sync.
+- Each dependency is hand-declared in exactly one place: runtime in `requirements.txt`, dev tools/tests in `requirements_dev.txt`, CLI extra in `requirements_cli.txt`, MCP extra in `requirements_mcp.txt`. `pyproject.toml` links them dynamically (`[tool.setuptools.dynamic]`), so the `dev` extra is those three files plus the runtime dependencies. `requirements_all.txt` aggregates all four for install scripts/CI, and `requirements_min.txt` pins the runtime lower bounds for the minimum-install checks.
+- The local Python prek hooks (mypy/pylint/pytest) carry only `uv` as an `additional_dependency` and run `uv run --active --with "{config_dir}[dev]" <tool> ...`, so prek's isolated envs resolve from the same files. There is no generated copy to sync. Keep the ruff/yamllint hook-repo `rev`s in step with the `ruff`/`yamllint` pins in `requirements_dev.txt`.
 
 ## Documentation
 
