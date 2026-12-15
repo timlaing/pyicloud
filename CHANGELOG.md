@@ -10,12 +10,15 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
-- Send the required `locale` and `order` query parameters on `ContactsService.me`
-  (`/co/mecard`) to avoid HTTP 400 errors, guard `MeCard` against empty contact
-  lists and return `None` from `MeCard.photo` when no photo is present, and
-  update `normalize_contact` to read `emailAddresses` (with `emails` fallback),
-  handle `None` fields safely, and render labelled phones/emails as
-  `value (LABEL)` in CLI table and `--format json` output (#611).
+<- Send the required `locale` and `order` query parameters on `ContactsService.me`
+(`/co/mecard`) to avoid HTTP 400 errors, guard `MeCard` against empty contact
+lists and return `None` from `MeCard.photo` when no photo is present, and
+update `normalize_contact` to read `emailAddresses` (with `emails` fallback),
+handle `None` fields safely, and render labelled phones/emails as
+`value (LABEL)` in CLI table and `--format json` output (#611).
+
+- Restore the minimum `protobuf` pin to the declared 6.33.5 runtime lower
+  bound so the minimum-runtime installation check passes again.
 
 ## [2026.12.2] - 2026-12-14
 
