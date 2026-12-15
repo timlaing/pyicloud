@@ -161,18 +161,20 @@ not appear.
 
 ## Adding or changing dependencies
 
-Dependencies are spread across `requirements.txt` (runtime),
-`requirements_dev.txt` (dev), and `requirements_cli.txt` (CLI extra), and are
-aggregated in `requirements_all.txt`.
+Each dependency is declared in exactly one place: `requirements.txt`
+(runtime), `requirements_dev.txt` (dev tools and tests),
+`requirements_cli.txt` (CLI extra), and `requirements_mcp.txt` (MCP extra).
+`pyproject.toml` links these files dynamically, so the `dev` extra always
+resolves to them, and `requirements_all.txt` aggregates all four for the
+install scripts and CI.
 
-If you add or change a dependency, also sync the prek `additional_dependencies`
-blocks in `.pre-commit-config.yaml`:
-
-```sh
-python3 scripts/sync_prek_deps.py requirements_all.txt
-```
-
-The `check-prek-deps` hook enforces that the two stay in sync.
+There is no second copy to keep in sync: the local Python prek hooks
+(mypy/pylint/pytest) carry only `uv` and run
+`uv run --active --with "{config_dir}[dev]" <tool> ...`, resolving their
+environment from the same files. Just edit the requirements file;
+Dependabot maintains the pins. The one exception is the ruff/yamllint
+hook-repo `rev`s in `.pre-commit-config.yaml`, which must be kept in step
+with the `ruff`/`yamllint` pins in `requirements_dev.txt` by design.
 
 ## Generated protobuf
 
@@ -182,7 +184,7 @@ The `check-prek-deps` hook enforces that the two stay in sync.
 
 - **Do not hand-edit `*_pb2.py` files.** Edit the `.proto` (and
   `typedef.json`/`typedef.py` where present) and regenerate with
-  `grpcio-tools` (in the dev dependency group).
+  `grpcio-tools` (in `requirements_dev.txt`).
 
 ## Versioning
 

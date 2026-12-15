@@ -40,11 +40,6 @@ icloud-mcp = "pyicloud.mcp.cmdline:main"
 requires = ["setuptools >= 77.0,< 84.3", "setuptools-scm"]
 build-backend = "setuptools.build_meta"
 
-[dependency-groups]
-dev = [
-    "grpcio-tools>=1.76.0",
-]
-
 [tool.setuptools]
 include-package-data = true
 
