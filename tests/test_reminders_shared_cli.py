@@ -8,6 +8,7 @@ import pytest
 
 from pyicloud import PyiCloudService
 from pyicloud.cli.commands.reminders import (
+    _empty_list_reminders_result,
     _list_reminder_rows,
     _reminders_read_call,
     _resolve_reminder,
@@ -163,7 +164,29 @@ def test_read_commands_return_empty_when_reminders_zone_not_found() -> None:
     api = api_for(reminders)
 
     assert _list_reminder_rows(api, include_completed=False, limit=10) == []
-    assert _list_reminder_rows(api, list_id="List/L", include_completed=False, limit=10) == []
-    assert _reminders_read_call(api, lambda: list(reminders.lists()), default=[]) == []
-    assert _reminders_read_call(api, lambda: list(reminders.iter_changes()), default=[]) == []
+    by_list = _list_reminder_rows(
+        api,
+        list_id="List/L",
+        include_completed=False,
+        limit=10,
+    )
+    assert by_list == []
+    lists_res: list[RemindersList] = _reminders_read_call(
+        api,
+        lambda: list(reminders.lists()),
+        default=[],
+    )
+    assert lists_res == []
+    changes_res: list[object] = _reminders_read_call(
+        api,
+        lambda: list(reminders.iter_changes()),
+        default=[],
+    )
+    assert changes_res == []
+    snapshot_res = _reminders_read_call(
+        api,
+        lambda: reminders.list_reminders(list_id="List/L"),
+        default=_empty_list_reminders_result(),
+    )
+    assert snapshot_res == _empty_list_reminders_result()
     assert _reminders_read_call(api, reminders.sync_cursor, default="") == ""

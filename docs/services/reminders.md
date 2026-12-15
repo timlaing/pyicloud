@@ -364,6 +364,17 @@ icloud reminders changes --username you@example.com --since PREVIOUS_CURSOR
 icloud reminders sync-cursor --username you@example.com
 ```
 
+On an account whose CloudKit `Reminders` zone does not exist yet (for example,
+an account that has never opened the modern Reminders app or is still on legacy
+Reminders), the read-only CLI commands (`lists`, `list`, `snapshot`, `changes`,
+and `sync-cursor`) catch `RemindersZoneNotFoundError`, return empty results
+(`[]`, an empty snapshot, or an empty cursor `""` — printing a blank line in
+text mode for `sync-cursor`), and exit with status `0` instead of aborting.
+Because this output is intentionally indistinguishable from a genuinely empty
+account, script consumers that need to differentiate an uninitialized Reminders
+zone from an empty one should call `RemindersService` directly in Python and
+handle `RemindersZoneNotFoundError`.
+
 _Work with reminder sub-records:_
 
 ```bash
