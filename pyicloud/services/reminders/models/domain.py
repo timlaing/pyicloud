@@ -261,6 +261,19 @@ class RecurrenceFrequency(IntEnum):
     HOURLY = 4
 
 
+class RecurrenceDayOfWeek(FrozenServiceModel):
+    """One day-of-week entry in a recurrence rule.
+
+    Apple stores these as a JSON array in the ``DaysOfTheWeek`` bytes field,
+    e.g. ``[{"dayOfTheWeek": 2, "weekNumber": 0}]``. ``day_of_the_week`` uses
+    Apple's one-based weekday numbering (1 Sunday ... 7 Saturday);
+    ``week_number`` is 0 for every week, or 1-5 for "the first Monday".
+    """
+
+    day_of_the_week: int = Field(ge=1, le=7)
+    week_number: int = Field(default=0, ge=0)
+
+
 class RecurrenceRule(ZonedRemindersRecord):
     """Recurrence rule for a repeating reminder."""
 
@@ -273,4 +286,10 @@ class RecurrenceRule(ZonedRemindersRecord):
     interval: int = Field(default=1, ge=1)
     occurrence_count: int = Field(default=0, ge=0)  # 0 == infinite
     first_day_of_week: int = Field(default=0, ge=0, le=6)
+    days_of_the_week: list[RecurrenceDayOfWeek] = Field(default_factory=list)
+    days_of_the_month: list[int] = Field(default_factory=list)
+    months_of_the_year: list[int] = Field(default_factory=list)
+    weeks_of_the_year: list[int] = Field(default_factory=list)
+    days_of_the_year: list[int] = Field(default_factory=list)
+    set_positions: list[int] = Field(default_factory=list)
     record_change_tag: str | None = None
