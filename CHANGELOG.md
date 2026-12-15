@@ -10,6 +10,12 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Send the required `locale` and `order` query parameters on `ContactsService.me`
+  (`/co/mecard`) to avoid HTTP 400 errors, guard `MeCard` against empty contact
+  lists and return `None` from `MeCard.photo` when no photo is present, and
+  update `normalize_contact` to read `emailAddresses` (with `emails` fallback),
+  handle `None` fields safely, and render labelled phones/emails as
+  `value (LABEL)` in CLI table and `--format json` output (#611).
 - Preserve the HTTP status or Apple error code and response when
   `signin/complete` rejects a login, on `PyiCloudFailedLoginException.code` and
   `.response`, instead of collapsing every failure into a generic

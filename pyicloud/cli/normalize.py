@@ -122,9 +122,9 @@ def normalize_event(event: dict[str, Any]) -> dict[str, Any]:
 def _format_contact_field(entry: dict[str, Any]) -> str:
     """Format a phone or email entry, preserving its label when present."""
 
-    value = str(entry.get("field", ""))
+    value = str(entry.get("field") or "")
     label = entry.get("label")
-    if label:
+    if label and value:
         return f"{value} ({label})"
     return value
 
