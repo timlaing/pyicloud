@@ -153,10 +153,10 @@ class LocationTrigger(ZonedRemindersRecord):
 
 
 class DateComponents(FrozenServiceModel):
-    """Decoded ``NSDateComponents`` carried by a date alarm trigger.
+    """Decoded date components carried by a date alarm trigger.
 
-    Apple serialises the trigger as an ``NSKeyedArchiver`` archive of an
-    ``NSDateComponents`` instance (the CloudKit ``DateComponentsData`` field).
+    Read from the CloudKit ``DateComponentsData`` field, which Reminders writes
+    as JSON. ``NSKeyedArchiver`` archives of ``NSDateComponents`` are also read.
     Every component is optional: an alarm can specify a full timestamp, a
     time-of-day only, or a date without a time.
     """

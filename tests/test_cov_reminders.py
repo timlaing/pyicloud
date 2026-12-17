@@ -1018,6 +1018,38 @@ class TestRemindersProtocolBranches:
 
         assert components == DateComponents(year=2026, month=10, day=9)
 
+    @pytest.mark.parametrize("as_base64", [True, False])
+    def test_decode_json_date_components(self, as_base64: bool) -> None:
+        """The JSON payload written by Reminders decodes into components."""
+        raw = json.dumps({
+            "era": 1,
+            "year": 2026,
+            "month": 10,
+            "day": 9,
+            "hour": 9,
+            "minute": 30,
+            "second": 0,
+            "isLeapMonth": False,
+            "timeZone": {"identifier": "America/Montreal"},
+        }).encode()
+        value = base64.b64encode(raw).decode() if as_base64 else raw
+        assert _decode_nsdatecomponents(value) == DateComponents(
+            era=1,
+            year=2026,
+            month=10,
+            day=9,
+            hour=9,
+            minute=30,
+            second=0,
+            leap_month=False,
+            time_zone="America/Montreal",
+        )
+
+    @pytest.mark.parametrize("raw", [b"{", b"{}", b'{"year": "invalid"}'])
+    def test_decode_invalid_json_date_components(self, raw: bytes) -> None:
+        """Malformed, empty or invalid JSON components yield None."""
+        assert _decode_nsdatecomponents(raw) is None
+
     def test_decode_nsdatecomponents_non_archive_plist(self) -> None:
         """A plist without the NSKeyedArchiver marker yields None."""
         payload = plistlib.dumps({"hello": "world"})
