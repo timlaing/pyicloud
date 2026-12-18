@@ -54,6 +54,7 @@ from ._support import (
 from .exceptions import CRDTDecodeError, CRDTStructureError, RemindersApiError
 from .models import (
     Alarm,
+    AlarmWithTrigger,
     DateComponents,
     DateTrigger,
     EarlyReminder,
@@ -893,8 +894,18 @@ class RemindersWriteAPI:
             ),
         }
 
-    def update(self, reminder: Reminder) -> None:
-        """Update an existing reminder, refusing unreadable text documents."""
+    def update(
+        self,
+        reminder: Reminder,
+        date_alarms: Sequence[AlarmWithTrigger] = (),
+    ) -> None:
+        """Update an existing reminder, refusing unreadable text documents.
+
+        ``date_alarms`` are the reminder's date alarms. Every update writes a
+        new due-date revision, which a date alarm must follow: they are moved
+        to the new timed due date in the same atomic request, or deleted when
+        the reminder no longer has one.
+        """
         if reminder.undecodable_text_fields:
             # A changed text document is written as an edit on top of the
             # server copy, which cannot be done safely for an unreadable value.
@@ -941,31 +952,133 @@ class RemindersWriteAPI:
             **self._update_base_fields(
                 reminder, completion_date_ms, now_ms, fields_mod, time_zone
             ),
-            "ResolutionTokenMap": {
-                "type": "STRING",
-                "value": _merge_resolution_token_map(
-                    current_fields.get_value("ResolutionTokenMap")
-                    if current_fields is not None
-                    else None,
-                    fields_mod,
-                ),
-            },
         }
-
-        self._submit_single_record_update(
-            operation_name="Update reminder",
-            record_name=reminder_record_name,
-            record_type="Reminder",
-            record_change_tag=reminder.record_change_tag,
-            fields=fields,
-            model_obj=reminder,
+        alarm_time = (
+            _date_alarm_time(reminder.due_date, False, time_zone)
+            if date_alarms and reminder.due_date is not None and not reminder.all_day
+            else None
         )
+        kept_alarm_ids: list[str] | None = None
+        if date_alarms and alarm_time is None:
+            dropped = {_as_raw_id(pair.alarm.id, "Alarm") for pair in date_alarms}
+            kept_alarm_ids = [
+                raw_id
+                for raw_id in (_as_raw_id(x, "Alarm") for x in reminder.alarm_ids)
+                if raw_id not in dropped
+            ]
+            fields["AlarmIDs"] = {"type": "STRING_LIST", "value": kept_alarm_ids}
+            fields_mod.append("alarmIDs")
+        token_map = _merge_resolution_token_map(
+            current_fields.get_value("ResolutionTokenMap")
+            if current_fields is not None
+            else None,
+            fields_mod,
+        )
+        fields["ResolutionTokenMap"] = {"type": "STRING", "value": token_map}
+
+        if date_alarms:
+            self._update_with_date_alarms(
+                reminder,
+                fields,
+                date_alarms,
+                alarm_time=alarm_time,
+                nonce=_due_date_nonce(token_map),
+            )
+            if kept_alarm_ids is not None:
+                reminder.alarm_ids = kept_alarm_ids
+        else:
+            self._submit_single_record_update(
+                operation_name="Update reminder",
+                record_name=reminder_record_name,
+                record_type="Reminder",
+                record_change_tag=reminder.record_change_tag,
+                fields=fields,
+                model_obj=reminder,
+            )
         if filled_zone is not None:
             reminder.time_zone = filled_zone
         reminder.completed_date = completion_date
         reminder.modified = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
         reminder.server_title = reminder.title
         reminder.server_desc = reminder.desc or ""
+
+    def _update_with_date_alarms(
+        self,
+        reminder: Reminder,
+        fields: dict[str, Any],
+        date_alarms: Sequence[AlarmWithTrigger],
+        *,
+        alarm_time: datetime | None,
+        nonce: float,
+    ) -> None:
+        """Write a reminder update together with its moved or deleted alarms."""
+        reminder_record_name = self._reminder_record_name(reminder.id)
+        operations = [
+            CKModifyOperation(
+                operationType="update",
+                record=self._write_record(
+                    record_name=reminder_record_name,
+                    record_type="Reminder",
+                    record_change_tag=reminder.record_change_tag,
+                    fields=fields,
+                ),
+            )
+        ]
+        linked: list[tuple[Alarm | DateTrigger, str, dict[str, Any]]] = []
+        for pair in date_alarms:
+            trigger = cast(DateTrigger, pair.trigger)
+            if alarm_time is None:
+                deleted = {"Deleted": {"value": 1, "type": "INT64"}}
+                linked.append((trigger, "AlarmTrigger", deleted))
+                linked.append((pair.alarm, "Alarm", deleted))
+                continue
+            linked.append((
+                pair.alarm,
+                "Alarm",
+                {"DueDateResolutionTokenAsNonce": {"value": nonce, "type": "DOUBLE"}},
+            ))
+            linked.append((
+                trigger,
+                "AlarmTrigger",
+                {"DateComponentsData": _date_alarm_components(alarm_time)},
+            ))
+        for record, record_type, record_fields in linked:
+            operations.append(
+                CKModifyOperation(
+                    operationType="update",
+                    record=self._write_record(
+                        record_name=_as_record_name(record.id, record_type),
+                        record_type=record_type,
+                        record_change_tag=record.record_change_tag,
+                        fields=record_fields,
+                    ),
+                )
+            )
+        modify_response = self._get_raw().modify(
+            operations=operations,
+            zone_id=self._zone_id,
+            atomic=True,
+        )
+        _assert_modify_success(modify_response, "Update reminder")
+        _refresh_record_change_tag(modify_response, reminder, reminder_record_name)
+        for record, record_type, _ in linked:
+            record.record_change_tag = _response_record_change_tag(
+                modify_response, _as_record_name(record.id, record_type)
+            )
+        if alarm_time is not None:
+            for pair in date_alarms:
+                trigger = cast(DateTrigger, pair.trigger)
+                trigger.date_components = DateComponents(
+                    era=1,
+                    year=alarm_time.year,
+                    month=alarm_time.month,
+                    day=alarm_time.day,
+                    hour=alarm_time.hour,
+                    minute=alarm_time.minute,
+                    second=alarm_time.second,
+                    leap_month=False,
+                    time_zone=cast(ZoneInfo, alarm_time.tzinfo).key,
+                )
 
     def delete(self, reminder: Reminder) -> None:
         """Delete a reminder using soft-update (Deleted: 1)."""

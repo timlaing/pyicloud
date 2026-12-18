@@ -191,8 +191,10 @@ created = reminders.create(
 alarm, trigger = reminders.add_date_alarm(reminder)
 ```
 
-`add_date_alarm()` adds an alarm for the current due date. If you later change
-the due date, the existing alarm keeps the old date.
+`add_date_alarm()` adds an alarm for the current due date. Date alarms then
+follow the due date: `update()` moves them to a new timed due date in the same
+request, and deletes them when the due date is cleared or made all-day. Call
+`add_date_alarm()` once; calling it again adds a second alarm.
 
 _Add location triggers and inspect alarms:_
 
