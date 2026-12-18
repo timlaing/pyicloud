@@ -1267,7 +1267,8 @@ class PhotoLibrary(BasePhotoLibrary):
         does, so nothing is uploaded again. The photos are grouped by the
         library they come from, one copy job per library, and all of them are
         posted to the album as one batch. Waits up to ``timeout`` seconds for
-        the jobs and raises ``PhotosApiError`` if one fails or does not finish.
+        the jobs and raises ``PhotosApiError`` if one does not finish, or fails
+        without its photos reaching the album.
         """
 
         if self.scope != "shared-album":
@@ -1307,8 +1308,36 @@ class PhotoLibrary(BasePhotoLibrary):
             self._wait_for_copy_job(client, job_id, timeout=timeout, interval=interval)
             for job_id in job_ids
         ]
+        failed = next((status for status in statuses if not status.is_success), None)
+        if failed is not None:
+            # iCloud can report a job FAILED (ATOMIC_ERROR) after copying every
+            # asset, as seen with a shared album that has several participants.
+            # What counts is whether this batch reached the album.
+            wanted = [name for _, names in by_zone.values() for name in names]
+            if self._copied_in_batch(client, wanted, batch_id) != set(wanted):
+                raise PhotosApiError(
+                    f"Photos copy job {failed.jobID} ended {failed.status}: "
+                    f"{failed.serverErrorCode or failed.reason or 'no reason'}",
+                    payload=failed.model_dump(mode="json"),
+                )
         self._create_post(client, batch_id)
         return statuses
+
+    def _copied_in_batch(
+        self, client: PhotosCloudKitClient, record_names: list[str], batch_id: str
+    ) -> set[str]:
+        """Return the assets of ``record_names`` this batch put in the album."""
+        response = client.lookup(
+            record_names=record_names, zone_id=CKZoneIDReq(**self.zone_id)
+        )
+        return {
+            record.recordName
+            for record in response.records
+            if isinstance(record, CKRecord)
+            and record.recordType == "CPLAsset"
+            and record_field_value(record, "assetBatchId") == batch_id
+            and record_field_value(record, "isDeleted") != 1
+        }
 
     @staticmethod
     def _wait_for_copy_job(
@@ -1322,12 +1351,6 @@ class PhotoLibrary(BasePhotoLibrary):
         while True:
             status = client.copy_records_status(job_id)
             if status.is_finished:
-                if not status.is_success:
-                    raise PhotosApiError(
-                        f"Photos copy job {job_id} ended {status.status}: "
-                        f"{status.serverErrorCode or status.reason or 'no reason'}",
-                        payload=status.model_dump(mode="json"),
-                    )
                 return status
             if time.monotonic() >= deadline:
                 raise PhotosApiError(

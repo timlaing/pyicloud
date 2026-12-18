@@ -373,18 +373,122 @@ def test_add_photos_rejects_photos_from_elsewhere() -> None:
 def test_add_photos_raises_when_the_copy_fails(
     status: PhotosCopyJobStatus, message: str
 ) -> None:
-    """A failed job raises and posts nothing."""
+    """A failed job whose photos did not reach the album raises, posting nothing."""
 
     service = _service()
     client = MagicMock(spec=PhotosCloudKitClient)
     client.start_copy_records.return_value = "job"
     client.copy_records_status.return_value = status
+    client.lookup.return_value = CKLookupResponse.model_validate({
+        "records": [{"recordName": "A", "serverErrorCode": "NOT_FOUND"}]
+    })
     album = _library(service, ALBUM_ZONE, "shared-album", client)
     root = _library(service, ROOT_ZONE, "private")
 
     with pytest.raises(PhotosApiError, match=message):
         album.add_photos([_photo(service, root, "A")])
     client.modify.assert_not_called()
+
+
+def _album_asset(name: str, batch_id: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "recordName": name,
+        "recordType": "CPLAsset",
+        "fields": {
+            "assetBatchId": {"value": batch_id, "type": "STRING"},
+            **{key: {"value": value, "type": "INT64"} for key, value in fields.items()},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("in_album", "succeeds"),
+    [
+        ("this-batch", True),
+        ("other-batch", False),
+        ("deleted", False),
+        ("partly", False),
+    ],
+)
+def test_add_photos_checks_the_album_when_a_job_reports_failure(
+    in_album: str, succeeds: bool
+) -> None:
+    """A FAILED job whose assets all reached the album in this batch succeeds.
+
+    iCloud reported ATOMIC_ERROR after copying every asset to a shared album
+    with several participants.
+    """
+
+    service = _service()
+    client = MagicMock(spec=PhotosCloudKitClient)
+    client.start_copy_records.return_value = "job"
+    client.copy_records_status.return_value = _status(
+        "FAILED", serverErrorCode="ATOMIC_ERROR"
+    )
+    client.modify.return_value = _ok_modify()
+    album = _library(service, ALBUM_ZONE, "shared-album", client)
+    root = _library(service, ROOT_ZONE, "private")
+
+    def lookup(*, record_names: list[str], zone_id: Any) -> CKLookupResponse:
+        assert record_names == ["A", "B"]
+        assert zone_id.zoneName == ALBUM_ZONE["zoneName"]
+        batch_id = client.start_copy_records.call_args.args[0]["batchId"]
+        records = {
+            "this-batch": [_album_asset("A", batch_id), _album_asset("B", batch_id)],
+            "other-batch": [_album_asset("A", batch_id), _album_asset("B", "OLD")],
+            "deleted": [
+                _album_asset("A", batch_id),
+                _album_asset("B", batch_id, isDeleted=1),
+            ],
+            "partly": [
+                _album_asset("A", batch_id),
+                {"recordName": "B", "serverErrorCode": "NOT_FOUND"},
+            ],
+        }[in_album]
+        return CKLookupResponse.model_validate({"records": records})
+
+    client.lookup.side_effect = lookup
+    photos = [_photo(service, root, "A"), _photo(service, root, "B")]
+
+    if succeeds:
+        statuses = album.add_photos(photos)
+        assert statuses[0].status == "FAILED"
+        client.modify.assert_called_once()
+    else:
+        with pytest.raises(PhotosApiError, match="ATOMIC_ERROR"):
+            album.add_photos(photos)
+        client.modify.assert_not_called()
+
+
+def test_copy_records_status_reads_a_failed_job_from_an_http_error() -> None:
+    """iCloud answers a failed job with an HTTP error whose body is the job."""
+
+    client, raw = _client()
+    failed = {
+        "jobID": "job-1",
+        "status": "FAILED",
+        "itemsProcessed": 0,
+        "estimatedTotalItems": 6,
+        "reason": "Atomic failure",
+        "serverErrorCode": "ATOMIC_ERROR",
+    }
+    raw.raw_post.side_effect = CloudKitApiError("Atomic failure", payload=failed)
+
+    status = client.copy_records_status("job-1")
+
+    assert status.is_finished and not status.is_success
+    assert status.serverErrorCode == "ATOMIC_ERROR"
+
+
+@pytest.mark.parametrize("payload", [None, {"jobID": "other", "status": "FAILED"}])
+def test_copy_records_status_keeps_other_http_errors(payload: Any) -> None:
+    """Errors that do not describe this job still raise."""
+
+    client, raw = _client()
+    raw.raw_post.side_effect = CloudKitApiError("boom", payload=payload)
+
+    with pytest.raises(PhotosApiError, match="boom"):
+        client.copy_records_status("job-1")
 
 
 def test_add_photos_raises_when_the_copy_does_not_finish() -> None:

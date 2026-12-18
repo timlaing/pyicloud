@@ -279,8 +279,10 @@ the Shared Library, call `add_photos` on the shared album. iCloud copies the
 assets server-side, as the iCloud Photos web client does, so nothing is
 uploaded again; the call waits for the copy jobs and then posts the batch to
 the album's activity. It returns one `PhotosCopyJobStatus` per source library
-and raises `PhotosApiError` if a job fails or does not finish within `timeout`
-seconds (120 by default).
+and raises `PhotosApiError` if a job does not finish within `timeout` seconds
+(120 by default), or fails without its photos reaching the album. iCloud can
+report a job `FAILED` (`ATOMIC_ERROR`) after copying every photo to an album
+with several participants, so a failed job is checked against the album.
 
 ```pycon
 >>> album = next(
