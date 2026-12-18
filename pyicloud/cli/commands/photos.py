@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from itertools import islice
 from pathlib import Path
 import time
@@ -550,6 +551,93 @@ def photos_list(
                 for photo in payload
             ],
         )
+    )
+
+
+def _photo_by_id(library: Any, photo_id: str) -> Any:
+    return library.all[photo_id]
+
+
+def _resolve_shared_album(api: Any, photos: Any, title: str) -> Any:
+    libraries = service_call(
+        "Photos",
+        lambda: list(photos.libraries.values()),
+        account_name=api.account_name,
+    )
+    for library in libraries:
+        if getattr(library, "scope", None) != "shared-album":
+            continue
+        library_title = service_call(
+            "Photos",
+            partial(getattr, library, "title"),
+            account_name=api.account_name,
+        )
+        if library_title == title:
+            return library
+    raise CLIAbort(f"No shared album named '{title}' was found.")
+
+
+@app.command("add-to-shared-album")
+def photos_add_to_shared_album(
+    ctx: typer.Context,
+    photo_ids: list[str] = typer.Argument(..., help="Photo asset ids to add."),
+    shared_album: str = typer.Option(
+        ..., "--shared-album", help="Title of the shared album to add the photos to."
+    ),
+    library: str = typer.Option(
+        "root", "--library", help="Library key the photos come from."
+    ),
+    username: UsernameOption = None,
+    session_dir: SessionDirOption = None,
+    http_proxy: HttpProxyOption = None,
+    https_proxy: HttpsProxyOption = None,
+    no_verify_ssl: NoVerifySslOption = False,
+    output_format: OutputFormatOption = DEFAULT_OUTPUT_FORMAT,
+    log_level: LogLevelOption = DEFAULT_LOG_LEVEL,
+) -> None:
+    """Add photos already in iCloud Photos to a shared album."""
+    state, api, photos = _resolve_photos_service(
+        ctx,
+        username=username,
+        session_dir=session_dir,
+        http_proxy=http_proxy,
+        https_proxy=https_proxy,
+        no_verify_ssl=no_verify_ssl,
+        output_format=output_format,
+        log_level=log_level,
+    )
+    source = _resolve_cloudkit_photo_library(api, photos, library)
+    target = _resolve_shared_album(api, photos, shared_album)
+    selected = []
+    for photo_id in photo_ids:
+        try:
+            selected.append(
+                service_call(
+                    "Photos",
+                    partial(_photo_by_id, source, photo_id),
+                    account_name=api.account_name,
+                )
+            )
+        except KeyError as err:
+            raise CLIAbort(f"No photo matched '{photo_id}'.") from err
+    try:
+        statuses = service_call(
+            "Photos",
+            lambda: target.add_photos(selected),
+            account_name=api.account_name,
+        )
+    except PhotosServiceException as err:
+        raise CLIAbort(str(err)) from err
+    payload = {
+        "shared_album": shared_album,
+        "photo_ids": [photo.id for photo in selected],
+        "jobs": [status.model_dump(mode="json") for status in statuses],
+    }
+    if state.json_output:
+        state.write_json(payload)
+        return
+    state.console.print(
+        f"Added {len(selected)} photo(s) to shared album '{shared_album}'."
     )
 
 
