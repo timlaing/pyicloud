@@ -58,6 +58,7 @@ icloud photos albums --username jappleseed@apple.com
 icloud photos list --album Screenshots --limit 20 --username jappleseed@apple.com
 icloud photos list --library 'shared:<zoneName>' --limit 20 --username jappleseed@apple.com
 icloud photos list --library 'shared:<zoneName>' --album Favorites --limit 20 --username jappleseed@apple.com
+icloud photos list --album Favorites --since 2025-06-01 --until 2025-08-31 --username jappleseed@apple.com
 icloud photos get photo-id-123 --format json --username jappleseed@apple.com
 icloud photos get photo-id-123 --library 'shared:<zoneName>' --format json --username jappleseed@apple.com
 icloud photos sync --directory ./downloads --recent 30 --folder-structure '{:%Y/%m}' --username jappleseed@apple.com
@@ -78,6 +79,24 @@ Library-key notes:
 - `shared` is the Shared Albums / shared-stream module and is not a
   drop-in substitute for CloudKit library reads, `sync-cursor`, `sync`, or
   `watch`
+
+`list` accepts `--since` and `--until` to keep photos captured in a date range.
+Both take an ISO date or datetime: `--since` is inclusive, a bare `--until` date
+includes that whole day, and dates without a time zone use local time.
+
+In Python, `album.photos_between(start, end)` yields the photos captured from
+`start` (inclusive) to `end` (exclusive); either bound may be `None`. Albums
+indexed by capture date, such as `Library`, `Favorites` and user albums, find
+the range with a binary search over the index, so a few days out of a large
+library cost a handful of requests:
+
+```python
+from datetime import date
+
+favorites = api.photos.albums["Favorites"]
+for photo in favorites.photos_between(date(2025, 6, 1), date(2025, 9, 1)):
+    print(photo.asset_date, photo.filename)
+```
 
 `sync` and `watch` support downloader-style options such as `--recent`,
 `--until-found`, repeatable `--album`, `--folder-structure`, `--size`,
