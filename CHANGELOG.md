@@ -17,6 +17,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   `PhotoLibrary.add_photos` and `icloud photos add-to-shared-album`. Shared
   albums (`SharedCollection-` zones) are now discovered with the
   `shared-album` scope and a `title`, and their photos can be listed.
+  A copy job iCloud reports `FAILED` counts as done when its photos reached
+  the album in this batch.
 
 ### Fixed
 

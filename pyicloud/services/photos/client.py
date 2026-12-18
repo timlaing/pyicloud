@@ -348,7 +348,15 @@ class PhotosCloudKitClient:
     def copy_records_status(self, job_id: str) -> PhotosCopyJobStatus:
         """Return the status of a copy job started by :meth:`start_copy_records`."""
 
-        data = self._raw_post("/records/copy/status", {"jobID": job_id})
+        try:
+            data = self._raw_post("/records/copy/status", {"jobID": job_id})
+        except PhotosApiError as exc:
+            # A failed job comes back with an HTTP error status and the job
+            # itself as the body: report it as a status, not a transport error.
+            failed = exc.payload
+            if not isinstance(failed, dict) or failed.get("jobID") != job_id:
+                raise
+            data = failed
         try:
             return PhotosCopyJobStatus.model_validate(data)
         except ValidationError as exc:
