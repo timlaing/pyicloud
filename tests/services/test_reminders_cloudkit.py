@@ -2298,6 +2298,152 @@ class TestDateAlarms:
         with patch("time.time", return_value=978307200.0 + 5):
             assert _due_date_nonce(token_map) == 100_000_000_005
 
+    @staticmethod
+    def _alarm_pair(day: int = 1) -> AlarmWithTrigger:
+        return AlarmWithTrigger(
+            alarm=Alarm(
+                id="Alarm/AL-1",
+                alarm_uid="AL-1",
+                reminder_id="Reminder/REM-1",
+                trigger_id="TR-1",
+                record_change_tag="alarm-tag",
+            ),
+            trigger=DateTrigger(
+                id="AlarmTrigger/TR-1",
+                alarm_id="Alarm/AL-1",
+                date_components=DateComponents(
+                    era=1,
+                    year=2026,
+                    month=4,
+                    day=day,
+                    hour=9,
+                    minute=30,
+                    second=0,
+                    leap_month=False,
+                    time_zone="America/Montreal",
+                ),
+                record_change_tag="trigger-tag",
+            ),
+        )
+
+    def _update_with_alarms(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        reminder: Reminder,
+        pairs: list[AlarmWithTrigger],
+    ) -> tuple[MagicMock, MagicMock]:
+        svc, raw = self._service()
+        raw.lookup.return_value = CKLookupResponse(records=[])
+        raw.modify.return_value = CKModifyResponse(
+            records=[
+                _ck_record("Reminder", "Reminder/REM-1", {}, recordChangeTag="r2"),
+                _ck_record("Alarm", "Alarm/AL-1", {}, recordChangeTag="a2"),
+                _ck_record(
+                    "AlarmTrigger", "AlarmTrigger/TR-1", {}, recordChangeTag="t2"
+                ),
+            ]
+        )
+        alarms_for = MagicMock(return_value=pairs)
+        monkeypatch.setattr(RemindersReadAPI, "alarms_for", alarms_for)
+        svc.update(reminder)
+        return raw, alarms_for
+
+    def test_update_moves_date_alarms_with_the_due_date(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A new timed due date moves the alarm and its due-date revision."""
+        pair = self._alarm_pair(day=2)
+        location = AlarmWithTrigger(
+            alarm=Alarm(
+                id="Alarm/LOC",
+                alarm_uid="LOC",
+                reminder_id="Reminder/REM-1",
+                trigger_id="LOC-TR",
+            )
+        )
+        reminder = Reminder(
+            id="REM-1",
+            list_id="List/LIST-001",
+            title="T",
+            due_date=datetime(2026, 4, 1, 9, 30, tzinfo=MONTREAL),
+            time_zone="America/Montreal",
+            alarm_ids=["AL-1", "LOC"],
+            record_change_tag="tag",
+        )
+
+        raw, _ = self._update_with_alarms(monkeypatch, reminder, [pair, location])
+
+        kwargs = raw.modify.call_args.kwargs
+        reminder_op, alarm_op, trigger_op = kwargs["operations"]
+        assert kwargs["atomic"] is True
+        assert "AlarmIDs" not in reminder_op.record.fields
+        tokens = json.loads(reminder_op.record.fields["ResolutionTokenMap"].value)
+        due_token = tokens["map"]["dueDate"]
+        assert alarm_op.record.recordName == "Alarm/AL-1"
+        assert alarm_op.record.recordChangeTag == "alarm-tag"
+        assert alarm_op.record.fields[
+            "DueDateResolutionTokenAsNonce"
+        ].value == pytest.approx(
+            due_token["counter"] * 100_000_000_000 + due_token["modificationTime"]
+        )
+        assert trigger_op.record.recordName == "AlarmTrigger/TR-1"
+        assert trigger_op.record.recordChangeTag == "trigger-tag"
+        assert (
+            decode_date_components(trigger_op.record.fields["DateComponentsData"].value)
+            == self.EXPECTED
+        )
+        trigger = cast(DateTrigger, pair.trigger)
+        assert trigger.date_components == self.EXPECTED
+        assert trigger.record_change_tag == "t2"
+        assert pair.alarm.record_change_tag == "a2"
+        assert reminder.record_change_tag == "r2"
+        assert reminder.alarm_ids == ["AL-1", "LOC"]
+
+    @pytest.mark.parametrize(
+        ("due_date", "all_day"),
+        [(None, False), (datetime(2026, 4, 1, tzinfo=timezone.utc), True)],
+    )
+    def test_update_deletes_date_alarms_without_a_timed_due_date(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        due_date: datetime | None,
+        all_day: bool,
+    ) -> None:
+        """Clearing the due date, or making it all-day, deletes its alarms."""
+        pair = self._alarm_pair()
+        reminder = Reminder(
+            id="REM-1",
+            list_id="List/LIST-001",
+            title="T",
+            due_date=due_date,
+            all_day=all_day,
+            alarm_ids=["Alarm/AL-1", "LOC"],
+            record_change_tag="tag",
+        )
+
+        raw, _ = self._update_with_alarms(monkeypatch, reminder, [pair])
+
+        reminder_op, trigger_op, alarm_op = raw.modify.call_args.kwargs["operations"]
+        assert reminder_op.record.fields["AlarmIDs"].value == ["LOC"]
+        tokens = json.loads(reminder_op.record.fields["ResolutionTokenMap"].value)
+        assert "alarmIDs" in tokens["map"]
+        assert trigger_op.record.fields["Deleted"].value == 1
+        assert alarm_op.record.fields["Deleted"].value == 1
+        assert reminder.alarm_ids == ["LOC"]
+
+    def test_update_without_alarms_does_not_look_them_up(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A reminder without alarms keeps the single-record update."""
+        reminder = Reminder(
+            id="REM-1", list_id="List/LIST-001", title="T", record_change_tag="tag"
+        )
+
+        raw, alarms_for = self._update_with_alarms(monkeypatch, reminder, [])
+
+        alarms_for.assert_not_called()
+        assert len(raw.modify.call_args.kwargs["operations"]) == 1
+
 
 class TestAdditionalWriteApis:
     """Validate payload shape and local state updates for newly added write APIs."""

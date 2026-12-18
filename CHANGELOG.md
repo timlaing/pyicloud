@@ -23,6 +23,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   does not. Use `RemindersService.create(..., alarm=True)` or
   `RemindersService.add_date_alarm(reminder)`, and `--alarm` on
   `icloud reminders create` and `icloud reminders update` (#623).
+  `RemindersService.update` moves date alarms with the due date, and deletes
+  them when the due date is cleared or made all-day.
 
 ### Fixed
 

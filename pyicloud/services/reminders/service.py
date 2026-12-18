@@ -367,9 +367,20 @@ class RemindersService(BaseService):
         Persist changes made to a ``Reminder`` model back to iCloud.
 
         Fetch the reminder, mutate its fields locally, then pass it to
-        ``update()``.
+        ``update()``. Date alarms follow the due date: they move with a timed
+        due date and are deleted when the due date is cleared or made all-day.
         """
-        self._apis_for(reminder)[1].update(reminder)
+        reads, writes = self._apis_for(reminder)
+        date_alarms = (
+            [
+                pair
+                for pair in reads.alarms_for(reminder)
+                if isinstance(pair.trigger, DateTrigger)
+            ]
+            if reminder.alarm_ids
+            else []
+        )
+        writes.update(reminder, date_alarms)
 
     def delete(self, reminder: Reminder) -> None:
         """
