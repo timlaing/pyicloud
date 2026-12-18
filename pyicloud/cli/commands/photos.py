@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import date, datetime, timedelta
 from itertools import islice
 from pathlib import Path
 import time
@@ -44,6 +45,24 @@ _PHOTO_LIBRARY_KEY_HELP = "Photo library key."
 _PHOTO_SHARED_STREAM_HELP = "Use shared photo stream."
 
 app = typer.Typer(help="Browse and download iCloud Photos.")
+
+
+def _parse_date_bound(value: str | None, option: str, *, end: bool) -> datetime | None:
+    """Parse an ISO date or datetime; a bare ``--until`` date includes that day."""
+
+    if value is None:
+        return None
+    try:
+        if "T" in value or " " in value:
+            return datetime.fromisoformat(value)
+        day = date.fromisoformat(value)
+    except ValueError as err:
+        raise CLIAbort(
+            f"{option} expects an ISO date or datetime, such as 2024-12-25."
+        ) from err
+    return datetime.combine(
+        day + timedelta(days=1) if end else day, datetime.min.time()
+    )
 
 
 def _resolve_photos_service(
@@ -449,6 +468,19 @@ def photos_list(
         False, "--shared-stream", help=_PHOTO_SHARED_STREAM_HELP
     ),
     limit: int = typer.Option(50, "--limit", min=1, help="Maximum photos to show."),
+    since: str | None = typer.Option(
+        None,
+        "--since",
+        help="Only photos captured on or after this ISO date or datetime.",
+    ),
+    until: str | None = typer.Option(
+        None,
+        "--until",
+        help=(
+            "Only photos captured before this ISO datetime, or on or before "
+            "this ISO date."
+        ),
+    ),
     username: UsernameOption = None,
     session_dir: SessionDirOption = None,
     http_proxy: HttpProxyOption = None,
@@ -457,7 +489,9 @@ def photos_list(
     output_format: OutputFormatOption = DEFAULT_OUTPUT_FORMAT,
     log_level: LogLevelOption = DEFAULT_LOG_LEVEL,
 ) -> None:
-    """List photo assets."""
+    """List photo assets, optionally within a capture-date range."""
+    start = _parse_date_bound(since, "--since", end=False)
+    end = _parse_date_bound(until, "--until", end=True)
     state, api, photos = _resolve_photos_service(
         ctx,
         username=username,
@@ -481,7 +515,14 @@ def photos_list(
         normalize_photo(item)
         for item in service_call(
             "Photos",
-            lambda: list(islice(album_obj.photos, limit)),
+            lambda: list(
+                islice(
+                    album_obj.photos_between(start, end)
+                    if start is not None or end is not None
+                    else album_obj.photos,
+                    limit,
+                )
+            ),
             account_name=api.account_name,
         )
     ]
