@@ -273,11 +273,24 @@ class FakePhotoAlbum:
         self.name = name
         self.fullname = f"{name}"
         self._photos = photos
+        self.date_ranges: list[tuple[datetime | None, datetime | None]] = []
 
     @property
     def photos(self) -> Iterator[FakePhoto]:
         """Return an iterator over the album's photos."""
         return iter(self._photos)
+
+    def photos_between(
+        self, start: datetime | None, end: datetime | None
+    ) -> Iterator[FakePhoto]:
+        """Record the requested range and return the photos captured in it."""
+        self.date_ranges.append((start, end))
+        return iter([
+            photo
+            for photo in self._photos
+            if (start is None or photo.asset_date >= start.astimezone(timezone.utc))
+            and (end is None or photo.asset_date < end.astimezone(timezone.utc))
+        ])
 
     def __len__(self) -> int:
         return len(self._photos)
@@ -5335,6 +5348,50 @@ def test_photos_read_commands_accept_supported_shared_library_album_filters() ->
     assert json.loads(list_result.stdout)[0]["id"] == "shared-photo-1"
     assert get_result.exit_code == 0
     assert json.loads(get_result.stdout)["filename"] == "shared.jpg"
+
+
+def test_photos_list_filters_by_capture_date() -> None:
+    """--since and --until select a range; a bare --until date is inclusive."""
+
+    fake_api = FakeAPI()
+    album = fake_api.photos.all
+    inside = _invoke(
+        fake_api,
+        "photos",
+        "list",
+        "--since",
+        "2026-02-28",
+        "--until",
+        "2026-03-01",
+        output_format="json",
+    )
+    outside = _invoke(
+        fake_api,
+        "photos",
+        "list",
+        "--until",
+        "2026-02-28T23:00+00:00",
+        output_format="json",
+    )
+
+    assert inside.exit_code == 0
+    assert [photo["id"] for photo in json.loads(inside.stdout)] == ["photo-1"]
+    assert album.date_ranges[0] == (datetime(2026, 2, 28), datetime(2026, 3, 2))
+    assert outside.exit_code == 0
+    assert json.loads(outside.stdout) == []
+    assert album.date_ranges[1] == (
+        None,
+        datetime(2026, 2, 28, 23, tzinfo=timezone.utc),
+    )
+
+
+def test_photos_list_rejects_an_invalid_date() -> None:
+    """A malformed --since or --until value is reported, not passed through."""
+
+    result = _invoke(FakeAPI(), "photos", "list", "--since", "2026-13-01")
+
+    assert result.exit_code != 0
+    assert "--since expects an ISO date or datetime" in str(result.exception)
 
 
 def test_photos_cloudkit_read_commands_reject_legacy_shared_stream_library() -> None:

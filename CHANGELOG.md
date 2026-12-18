@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
+## [Unreleased]
+
+### Added
+
+- `BasePhotoAlbum.photos_between(start, end)` yields the photos captured in a
+  date range, using a binary search over capture-date indexes, and
+  `icloud photos list` gains `--since` and `--until` to filter by capture date.
+
 ## [2026.12.4] - 2026-12-18
 
 ### Fixed
