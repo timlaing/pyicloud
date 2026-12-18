@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
+## [Unreleased]
+
+### Added
+
+- Add photos already in iCloud Photos to a shared album with
+  `PhotoLibrary.add_photos` and `icloud photos add-to-shared-album`. Shared
+  albums (`SharedCollection-` zones) are now discovered with the
+  `shared-album` scope and a `title`, and their photos can be listed.
+  A copy job iCloud reports `FAILED` counts as done when its photos reached
+  the album in this batch.
+
+### Fixed
+
+- Look up a photo by id in a library's All Photos (`library.all[photo_id]`,
+  `.get()`) with a direct record lookup. The list index ignores the
+  `recordName` filter in a Shared Library, so the lookup fell back to paging
+  every photo: about three minutes on a 10,000-item library, now a quarter of
+  a second.
+
 ## [2026.12.4] - 2026-12-18
 
 ### Fixed
