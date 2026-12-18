@@ -170,6 +170,30 @@ reminders include a hydrated `reminder` payload. Deleted events may still carry
 `event.reminder` for soft-deleted records; only true tombstones guarantee
 `event.reminder is None`, in which case you should rely on `event.reminder_id`.
 
+_Add date alarms:_
+
+A due date alone does not alert on Apple devices. Add a date alarm to get an
+alert at the due date. It needs a timed due date and a time zone.
+
+```python
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+reminders = api.reminders
+created = reminders.create(
+    list_id=target_list,
+    title="Call the dentist",
+    due_date=datetime(2026, 4, 1, 9, 30, tzinfo=ZoneInfo("America/Montreal")),
+    alarm=True,
+)
+
+# Or for an existing reminder that already has a timed due date:
+alarm, trigger = reminders.add_date_alarm(reminder)
+```
+
+`add_date_alarm()` adds an alarm for the current due date. If you later change
+the due date, the existing alarm keeps the old date.
+
 _Add location triggers and inspect alarms:_
 
 ```python
@@ -354,6 +378,15 @@ icloud reminders create --username you@example.com --list-id INBOX --title "Buy 
 icloud reminders update REMINDER_ID --username you@example.com --title "Buy oat milk"
 icloud reminders set-status REMINDER_ID --username you@example.com --completed
 icloud reminders delete REMINDER_ID --username you@example.com
+```
+
+_Alert at the due date:_
+
+```bash
+icloud reminders create --username you@example.com --list-id INBOX \
+  --title "Call the dentist" --due-date 2026-04-01T09:30:00-04:00 \
+  --time-zone America/Montreal --alarm
+icloud reminders update REMINDER_ID --username you@example.com --alarm
 ```
 
 _Set early reminders and Urgent alarms:_

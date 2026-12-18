@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -10,6 +11,7 @@ import logging
 import time
 from typing import Any, cast
 import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pyicloud.common.cloudkit import (
     CKErrorItem,
@@ -52,6 +54,8 @@ from ._support import (
 from .exceptions import CRDTDecodeError, CRDTStructureError, RemindersApiError
 from .models import (
     Alarm,
+    DateComponents,
+    DateTrigger,
     EarlyReminder,
     Hashtag,
     ImageAttachment,
@@ -119,6 +123,70 @@ def _filled_time_zone(reminder: Reminder) -> str | None:
     if reminder.time_zone or reminder.all_day or reminder.due_date is None:
         return None
     return _zone_key(reminder.due_date)
+
+
+def _date_alarm_time(
+    due_date: datetime | None, all_day: bool, time_zone: str | None
+) -> datetime:
+    """Return the due date in its own time zone, for a date alarm.
+
+    Apple's date alarm repeats the due date as calendar components in the
+    reminder's time zone, so it needs a timed due date and an IANA zone name.
+    Naive due dates are treated as UTC, as for the due date itself.
+    """
+    if due_date is None or all_day:
+        raise ValueError("A date alarm needs a timed due date")
+    if not time_zone:
+        raise ValueError("A date alarm needs an IANA time zone")
+    try:
+        zone = ZoneInfo(time_zone)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"Unknown time zone for a date alarm: {time_zone}") from exc
+    if due_date.tzinfo is None:
+        due_date = due_date.replace(tzinfo=timezone.utc)
+    return due_date.astimezone(zone)
+
+
+def _date_alarm_components(value: datetime) -> dict[str, Any]:
+    """Encode ``value`` as the JSON ``DateComponentsData`` Reminders writes."""
+    zone = cast(ZoneInfo, value.tzinfo)
+    components = {
+        "era": 1,
+        "year": value.year,
+        "month": value.month,
+        "day": value.day,
+        "hour": value.hour,
+        "minute": value.minute,
+        "second": value.second,
+        "isLeapMonth": False,
+        "timeZone": {"identifier": zone.key},
+    }
+    encoded = json.dumps(components, separators=(",", ":")).encode("utf-8")
+    return {"type": "BYTES", "value": base64.b64encode(encoded).decode("ascii")}
+
+
+def _due_date_nonce(token_map: object) -> float:
+    """Return the due-date revision a date alarm belongs to.
+
+    Reminders written by Apple devices store the ``dueDate`` resolution token
+    in the alarm as ``counter * 100_000_000_000 + modificationTime``.
+    """
+    token: object = None
+    if isinstance(token_map, str):
+        try:
+            parsed = json.loads(token_map)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("map"), dict):
+            token = parsed["map"].get("dueDate")
+    if isinstance(token, dict):
+        try:
+            return int(token["counter"]) * 100_000_000_000 + float(
+                token["modificationTime"]
+            )
+        except (KeyError, TypeError, ValueError):
+            pass
+    return 100_000_000_000 + time.time() - _APPLE_EPOCH_OFFSET
 
 
 class RemindersWriteAPI:
@@ -571,8 +639,16 @@ class RemindersWriteAPI:
         all_day: bool = False,
         time_zone: str | None = None,
         parent_reminder_id: str | None = None,
+        *,
+        alarm: bool = False,
     ) -> Reminder:
-        """Create a new Reminder inside a List, optionally as a child reminder."""
+        """Create a new Reminder inside a List, optionally as a child reminder.
+
+        With ``alarm=True``, a date alarm at the due date is created in the
+        same atomic request, so the reminder alerts on Apple devices.
+        """
+        time_zone = time_zone or _default_time_zone(due_date, all_day)
+        alarm_time = _date_alarm_time(due_date, all_day, time_zone) if alarm else None
         reminder_uuid = str(uuid.uuid4()).upper()
         record_name = f"Reminder/{reminder_uuid}"
 
@@ -596,6 +672,9 @@ class RemindersWriteAPI:
             "dueDate",
             "timeZone",
         ]
+        alarm_uuid = str(uuid.uuid4()).upper() if alarm_time else None
+        if alarm_uuid:
+            fields_mod.append("alarmIDs")
         token_map = _generate_resolution_token_map(fields_mod)
         now_ms = int(time.time() * 1000)
 
@@ -629,9 +708,10 @@ class RemindersWriteAPI:
                 "value": int(due_date.timestamp() * 1000),
             }
 
-        time_zone = time_zone or _default_time_zone(due_date, all_day)
         if time_zone:
             record_fields["TimeZone"] = {"type": "STRING", "value": time_zone}
+        if alarm_uuid:
+            record_fields["AlarmIDs"] = {"type": "STRING_LIST", "value": [alarm_uuid]}
 
         if parent_reminder_id:
             record_fields["ParentReminder"] = {
@@ -657,6 +737,16 @@ class RemindersWriteAPI:
             order_update = self._manual_list_order_update(list_id, reminder_uuid)
             if order_update is not None:
                 operations.append(order_update)
+        if alarm_time is not None and alarm_uuid is not None:
+            operations.extend(
+                self._date_alarm_operations(
+                    reminder_record_name=record_name,
+                    alarm_uuid=alarm_uuid,
+                    trigger_uuid=str(uuid.uuid4()).upper(),
+                    alarm_time=alarm_time,
+                    nonce=_due_date_nonce(token_map),
+                )
+            )
 
         modify_response = self._get_raw().modify(
             operations=operations,
@@ -1245,6 +1335,156 @@ class RemindersWriteAPI:
         trigger.scope = self._route["scope"]
         trigger.zone_name = self._route["zone_name"]
         trigger.zone_owner = self._route["zone_owner"]
+        return alarm, trigger
+
+    def _date_alarm_operations(
+        self,
+        *,
+        reminder_record_name: str,
+        alarm_uuid: str,
+        trigger_uuid: str,
+        alarm_time: datetime,
+        nonce: float,
+    ) -> list[CKModifyOperation]:
+        """Build the Alarm and Date AlarmTrigger records of a date alarm."""
+        alarm_record_name = f"Alarm/{alarm_uuid}"
+        return [
+            CKModifyOperation(
+                operationType="create",
+                record=self._write_record(
+                    record_name=alarm_record_name,
+                    record_type="Alarm",
+                    fields={
+                        "AlarmUID": {"value": alarm_uuid, "type": "STRING"},
+                        "Deleted": {"value": 0, "type": "INT64"},
+                        "Imported": {"value": 0, "type": "INT64"},
+                        "Reminder": {
+                            "type": "REFERENCE",
+                            "value": {
+                                "recordName": reminder_record_name,
+                                "action": "VALIDATE",
+                            },
+                        },
+                        "TriggerID": {"value": trigger_uuid, "type": "STRING"},
+                        "DueDateResolutionTokenAsNonce": {
+                            "value": nonce,
+                            "type": "DOUBLE",
+                        },
+                    },
+                    parent_record_name=reminder_record_name,
+                ),
+            ),
+            CKModifyOperation(
+                operationType="create",
+                record=self._write_record(
+                    record_name=f"AlarmTrigger/{trigger_uuid}",
+                    record_type="AlarmTrigger",
+                    fields={
+                        "Alarm": {
+                            "type": "REFERENCE",
+                            "value": {
+                                "recordName": alarm_record_name,
+                                "action": "VALIDATE",
+                            },
+                        },
+                        "DateComponentsData": _date_alarm_components(alarm_time),
+                        "Deleted": {"value": 0, "type": "INT64"},
+                        "Imported": {"value": 0, "type": "INT64"},
+                        "Type": {"value": "Date", "type": "STRING"},
+                    },
+                    parent_record_name=alarm_record_name,
+                ),
+            ),
+        ]
+
+    def add_date_alarm(self, reminder: Reminder) -> tuple[Alarm, DateTrigger]:
+        """Attach a date alarm at the reminder's current due date."""
+        time_zone = reminder.time_zone or _default_time_zone(
+            reminder.due_date, reminder.all_day
+        )
+        alarm_time = _date_alarm_time(reminder.due_date, reminder.all_day, time_zone)
+        alarm_uuid = str(uuid.uuid4()).upper()
+        trigger_uuid = str(uuid.uuid4()).upper()
+        alarm_record_name = f"Alarm/{alarm_uuid}"
+        trigger_record_name = f"AlarmTrigger/{trigger_uuid}"
+        reminder_record_name = self._reminder_record_name(reminder.id)
+        current_fields = self._lookup_current_fields(reminder_record_name)
+        current_tokens = (
+            current_fields.get_value("ResolutionTokenMap")
+            if current_fields is not None
+            else None
+        )
+
+        alarm_ids = [_as_raw_id(x, "Alarm") for x in (reminder.alarm_ids or [])]
+        alarm_ids.append(alarm_uuid)
+        reminder_op = CKModifyOperation(
+            operationType="update",
+            record=self._write_record(
+                record_name=reminder_record_name,
+                record_type="Reminder",
+                record_change_tag=reminder.record_change_tag,
+                fields={
+                    "AlarmIDs": {"type": "STRING_LIST", "value": alarm_ids},
+                    "ResolutionTokenMap": {
+                        "type": "STRING",
+                        "value": _merge_resolution_token_map(
+                            current_tokens, ["alarmIDs", "lastModifiedDate"]
+                        ),
+                    },
+                    "LastModifiedDate": {
+                        "type": "TIMESTAMP",
+                        "value": int(time.time() * 1000),
+                    },
+                },
+            ),
+        )
+        modify_response = self._get_raw().modify(
+            operations=[
+                reminder_op,
+                *self._date_alarm_operations(
+                    reminder_record_name=reminder_record_name,
+                    alarm_uuid=alarm_uuid,
+                    trigger_uuid=trigger_uuid,
+                    alarm_time=alarm_time,
+                    nonce=_due_date_nonce(current_tokens),
+                ),
+            ],
+            zone_id=self._zone_id,
+            atomic=True,
+        )
+        _assert_modify_success(modify_response, "Add date alarm")
+
+        reminder.alarm_ids = alarm_ids
+        _refresh_record_change_tag(modify_response, reminder, reminder_record_name)
+        alarm = Alarm(
+            **self._route,
+            id=alarm_record_name,
+            alarm_uid=alarm_uuid,
+            reminder_id=reminder_record_name,
+            trigger_id=trigger_uuid,
+            record_change_tag=_response_record_change_tag(
+                modify_response, alarm_record_name
+            ),
+        )
+        trigger = DateTrigger(
+            **self._route,
+            id=trigger_record_name,
+            alarm_id=alarm_record_name,
+            date_components=DateComponents(
+                era=1,
+                year=alarm_time.year,
+                month=alarm_time.month,
+                day=alarm_time.day,
+                hour=alarm_time.hour,
+                minute=alarm_time.minute,
+                second=alarm_time.second,
+                leap_month=False,
+                time_zone=time_zone,
+            ),
+            record_change_tag=_response_record_change_tag(
+                modify_response, trigger_record_name
+            ),
+        )
         return alarm, trigger
 
     def create_hashtag(self, reminder: Reminder, name: str) -> Hashtag:

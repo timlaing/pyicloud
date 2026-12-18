@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
+## [Unreleased]
+
+### Added
+
+- Add date alarms so timed reminders alert on Apple devices: a due date alone
+  does not. Use `RemindersService.create(..., alarm=True)` or
+  `RemindersService.add_date_alarm(reminder)`, and `--alarm` on
+  `icloud reminders create` and `icloud reminders update` (#623).
+
 ## [2026.12.4] - 2026-12-18
 
 ### Fixed

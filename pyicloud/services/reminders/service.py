@@ -323,6 +323,8 @@ class RemindersService(BaseService):
         all_day: bool = False,
         time_zone: str | None = None,
         parent_reminder_id: str | None = None,
+        *,
+        alarm: bool = False,
     ) -> Reminder:
         """
         Create a reminder and return the hydrated ``Reminder`` model.
@@ -341,6 +343,9 @@ class RemindersService(BaseService):
                 omitted, it is taken from a ``ZoneInfo`` due date, or set to
                 ``UTC`` for naive and UTC due dates (not for all-day ones).
             parent_reminder_id: Optional parent reminder ID for subtasks.
+            alarm: Also create a date alarm at the due date, so Apple devices
+                alert when the reminder is due. Requires a timed due date and
+                a time zone; a due date alone does not alert.
         """
         context = self._list_context(list_id)
         return self._apis_for(context)[1].create(
@@ -354,6 +359,7 @@ class RemindersService(BaseService):
             all_day=all_day,
             time_zone=time_zone,
             parent_reminder_id=parent_reminder_id,
+            alarm=alarm,
         )
 
     def update(self, reminder: Reminder) -> None:
@@ -434,6 +440,16 @@ class RemindersService(BaseService):
             radius=radius,
             proximity=proximity,
         )
+
+    def add_date_alarm(self, reminder: Reminder) -> tuple[Alarm, DateTrigger]:
+        """
+        Add a date alarm at the reminder's current due date.
+
+        Apple devices only alert for a timed due date when the reminder has
+        such an alarm. The reminder needs a timed due date and a time zone.
+        Returns the created ``Alarm`` and ``DateTrigger`` records.
+        """
+        return self._apis_for(reminder)[1].add_date_alarm(reminder)
 
     def create_hashtag(self, reminder: Reminder, name: str) -> Hashtag:
         """Create and attach a hashtag to ``reminder``."""
