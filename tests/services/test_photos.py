@@ -2198,54 +2198,11 @@ def test_shared_library_iter_changes_uses_captured_zone_fixture() -> None:
     )
 
 
-def test_shared_library_all_photo_lookup_falls_back_to_scanning_feed() -> None:
-    """Shared Library should fall back to feed scanning when direct lookup misses."""
+def _lookup_library(zone_id: dict[str, Any], scope: str) -> tuple[Any, MagicMock]:
+    """Build a library whose client answers lookups; queries only check indexing."""
 
-    shared_zone = load_fixture("photos_shared_library_private_zones_response.json")[
-        "zones"
-    ][0]["zoneID"]
     mock_client = MagicMock()
-    mock_client.query.side_effect = [
-        _indexing_ready_response("SYNC_TOKEN_001"),
-        CKQueryResponse(records=[], syncToken="SYNC_TOKEN_002"),
-        CKQueryResponse(
-            records=[
-                _ck_record(
-                    "CPLMaster",
-                    "MASTER_RECORD_ID_111",
-                    {
-                        "filenameEnc": {
-                            "type": "ENCRYPTED_BYTES",
-                            "value": base64.b64encode(
-                                b"shared_library_photo.jpg"
-                            ).decode("utf-8"),
-                        }
-                    },
-                    zoneID=shared_zone,
-                ),
-                _ck_record(
-                    "CPLAsset",
-                    "ASSET_RECORD_ID_111",
-                    {
-                        "masterRef": {
-                            "type": "REFERENCE",
-                            "value": {
-                                "recordName": "MASTER_RECORD_ID_111",
-                                "action": "DELETE_SELF",
-                                "zoneID": shared_zone,
-                            },
-                        },
-                        "assetDate": {"type": "TIMESTAMP", "value": 1775652698554},
-                        "addedDate": {"type": "TIMESTAMP", "value": 1775652699130},
-                        "isFavorite": {"type": "INT64", "value": 0},
-                    },
-                    zoneID=shared_zone,
-                ),
-            ],
-            syncToken="SYNC_TOKEN_003",
-        ),
-    ]
-    mock_client.batch_count.return_value = 1
+    mock_client.query.return_value = _indexing_ready_response("SYNC_TOKEN_001")
     service: PhotosService = cast(
         PhotosService,
         SimpleNamespace(
@@ -2256,102 +2213,140 @@ def test_shared_library_all_photo_lookup_falls_back_to_scanning_feed() -> None:
     )
     library = PhotoLibrary(
         service=service,
-        zone_id=shared_zone,
+        zone_id=zone_id,
         client=mock_client,
         upload_url="https://upload.example.com",
-        scope="shared-library",
+        scope=scope,
     )
+    return library, mock_client
+
+
+def _lookup_asset(zone_id: dict[str, Any], **flags: int) -> tuple[CKRecord, CKRecord]:
+    master = _ck_record(
+        "CPLMaster",
+        "MASTER_RECORD_ID_111",
+        {
+            "filenameEnc": {
+                "type": "ENCRYPTED_BYTES",
+                "value": base64.b64encode(b"library_photo.jpg").decode("utf-8"),
+            }
+        },
+        zoneID=zone_id,
+    )
+    asset = _ck_record(
+        "CPLAsset",
+        "ASSET_RECORD_ID_111",
+        {
+            "masterRef": {
+                "type": "REFERENCE",
+                "value": {
+                    "recordName": "MASTER_RECORD_ID_111",
+                    "action": "DELETE_SELF",
+                    "zoneID": zone_id,
+                },
+            },
+            "assetDate": {"type": "TIMESTAMP", "value": 1775652698554},
+            **{
+                name: {"type": "INT64", "value": value} for name, value in flags.items()
+            },
+        },
+        zoneID=zone_id,
+    )
+    return asset, master
+
+
+def _assert_no_list_queries(mock_client: MagicMock) -> None:
+    """No asset list-index lookup or paging: only setup queries may run."""
+    for query_call in mock_client.query.call_args_list:
+        assert query_call.kwargs["query"].recordType in (
+            "CheckIndexingState",
+            "CPLAlbumByPositionLive",
+        )
+    mock_client.batch_count.assert_not_called()
+
+
+@pytest.mark.parametrize("scope", ["shared-library", "private"])
+def test_library_photo_lookup_reads_the_records_directly(scope: str) -> None:
+    """``all[id]`` reads the asset and its master instead of paging the library.
+
+    The list index ignores the ``recordName`` filter in a Shared Library, and
+    the old fallback paged every photo: minutes on a large library.
+    """
+
+    zone_id = (
+        load_fixture("photos_shared_library_private_zones_response.json")["zones"][0][
+            "zoneID"
+        ]
+        if scope == "shared-library"
+        else PRIMARY_ZONE
+    )
+    library, mock_client = _lookup_library(zone_id, scope)
+    asset, master = _lookup_asset(zone_id)
+    mock_client.lookup.side_effect = [
+        CKLookupResponse(records=[asset]),
+        CKLookupResponse(records=[master]),
+    ]
 
     result = library.all.get("ASSET_RECORD_ID_111")
 
     assert result is not None
     assert result.id == "ASSET_RECORD_ID_111"
-    assert result.filename == "shared_library_photo.jpg"
-    assert mock_client.query.call_count == 3
-    lookup_query = mock_client.query.call_args_list[1].kwargs["query"]
-    assert lookup_query.filterBy[-1].fieldName == "recordName"
-    fallback_query = mock_client.query.call_args_list[2].kwargs["query"]
-    filter_names = [item.fieldName for item in fallback_query.filterBy]
-    assert filter_names == ["direction", "startRank"]
-    assert fallback_query.filterBy[0].fieldValue.value == DirectionEnum.DESCENDING.value
-    mock_client.batch_count.assert_called_once()
+    assert result.filename == "library_photo.jpg"
+    first, second = mock_client.lookup.call_args_list
+    assert first.kwargs["record_names"] == ["ASSET_RECORD_ID_111"]
+    assert second.kwargs["record_names"] == ["MASTER_RECORD_ID_111"]
+    assert first.kwargs["zone_id"].zoneName == zone_id["zoneName"]
+    _assert_no_list_queries(mock_client)
 
 
-def test_private_library_all_photo_lookup_falls_back_to_scanning_feed() -> None:
-    """Private Library lookups should also fall back to feed scanning when needed."""
+@pytest.mark.parametrize(
+    "records",
+    [
+        "missing",
+        "not-an-asset",
+        "isDeleted",
+        "isExpunged",
+        "isHidden",
+        "no-master",
+    ],
+)
+def test_library_photo_lookup_misses_without_paging(records: str) -> None:
+    """A missing, deleted, hidden or orphaned asset is absent from All Photos."""
 
-    mock_client = MagicMock()
-    mock_client.query.side_effect = [
-        _indexing_ready_response("SYNC_TOKEN_001"),
-        CKQueryResponse(records=[], syncToken="SYNC_TOKEN_002"),
-        CKQueryResponse(records=[], syncToken="SYNC_TOKEN_003"),
-        CKQueryResponse(
-            records=[
-                _ck_record(
-                    "CPLMaster",
-                    "MASTER_RECORD_ID_211",
-                    {
-                        "filenameEnc": {
-                            "type": "ENCRYPTED_BYTES",
-                            "value": base64.b64encode(
-                                b"private_library_photo.jpg"
-                            ).decode("utf-8"),
-                        }
-                    },
-                    zoneID=PRIMARY_ZONE,
-                ),
-                _ck_record(
-                    "CPLAsset",
-                    "ASSET_RECORD_ID_211",
-                    {
-                        "masterRef": {
-                            "type": "REFERENCE",
-                            "value": {
-                                "recordName": "MASTER_RECORD_ID_211",
-                                "action": "DELETE_SELF",
-                                "zoneID": PRIMARY_ZONE,
-                            },
-                        },
-                        "assetDate": {"type": "TIMESTAMP", "value": 1775652698554},
-                        "addedDate": {"type": "TIMESTAMP", "value": 1775652699130},
-                        "isFavorite": {"type": "INT64", "value": 0},
-                    },
-                    zoneID=PRIMARY_ZONE,
-                ),
-            ],
-            syncToken="SYNC_TOKEN_004",
-        ),
-    ]
-    mock_client.batch_count.return_value = 1
-    service: PhotosService = cast(
-        PhotosService,
-        SimpleNamespace(
-            session=object(),
-            service_endpoint="https://example.com/endpoint",
-            params={"dsid": "12345"},
-        ),
+    library, mock_client = _lookup_library(PRIMARY_ZONE, "private")
+    asset, master = _lookup_asset(
+        PRIMARY_ZONE, **({records: 1} if records.startswith("is") else {})
     )
-    library = PhotoLibrary(
-        service=service,
-        zone_id=PRIMARY_ZONE,
-        client=mock_client,
-        upload_url="https://upload.example.com",
-        scope="private",
+    responses = {
+        "missing": [
+            CKLookupResponse(
+                records=[
+                    CKErrorItem(
+                        recordName="ASSET_RECORD_ID_111", serverErrorCode="NOT_FOUND"
+                    )
+                ]
+            )
+        ],
+        "not-an-asset": [CKLookupResponse(records=[master])],
+        "no-master": [
+            CKLookupResponse(records=[asset]),
+            CKLookupResponse(
+                records=[
+                    CKErrorItem(
+                        recordName="MASTER_RECORD_ID_111", serverErrorCode="NOT_FOUND"
+                    )
+                ]
+            ),
+        ],
+    }
+    mock_client.lookup.side_effect = (
+        responses.get(records, [CKLookupResponse(records=[asset])]) * 2
     )
 
-    result = library.all.get("ASSET_RECORD_ID_211")
-
-    assert result is not None
-    assert result.id == "ASSET_RECORD_ID_211"
-    assert result.filename == "private_library_photo.jpg"
-    assert mock_client.query.call_count == 4
-    lookup_query = mock_client.query.call_args_list[2].kwargs["query"]
-    assert lookup_query.filterBy[-1].fieldName == "recordName"
-    fallback_query = mock_client.query.call_args_list[3].kwargs["query"]
-    filter_names = [item.fieldName for item in fallback_query.filterBy]
-    assert filter_names == ["direction", "startRank"]
-    assert fallback_query.filterBy[0].fieldValue.value == DirectionEnum.DESCENDING.value
-    mock_client.batch_count.assert_called_once()
+    assert library.all.get("ASSET_RECORD_ID_111") is None
+    with pytest.raises(KeyError):
+        _ = library.all["ASSET_RECORD_ID_111"]
+    _assert_no_list_queries(mock_client)
 
 
 def test_photos_service_albums(mock_photos_service: MagicMock) -> None:

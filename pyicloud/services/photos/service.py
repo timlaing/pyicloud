@@ -1561,6 +1561,8 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
                 photo_id,
             )
         client = cast(PhotosCloudKitClient, self._client)
+        if self._is_library_wide():
+            return self._lookup_library_photo(client, photo_id)
         response = client.query(
             query=query,
             zone_id=CKZoneIDReq(**self._library.zone_id),
@@ -1572,6 +1574,65 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
         return self._photo_by_id(
             self._process_photo_list_response(response.records),
             photo_id,
+        )
+
+    def _is_library_wide(self) -> bool:
+        """Return True for an album listing every visible asset of its zone."""
+        return (
+            self._list_type == ListTypeEnum.DEFAULT
+            and getattr(self, "_obj_type", None) == ObjectTypeEnum.ALL
+            and not self._query_filters(offset=0, direction=DirectionEnum.ASCENDING)
+        )
+
+    def _lookup_library_photo(
+        self, client: PhotosCloudKitClient, photo_id: str
+    ) -> PhotoAsset:
+        """Read one asset and its master by record name.
+
+        The list index does not honour a ``recordName`` filter in every zone
+        (a Shared Library returns other assets), which used to fall back to
+        paging the whole library. A direct lookup answers in two requests,
+        and is authoritative for an album that lists the whole zone.
+        """
+        zone_id = CKZoneIDReq(**self._library.zone_id)
+        asset = next(
+            (
+                record
+                for record in client.lookup(
+                    record_names=[photo_id], zone_id=zone_id
+                ).records
+                if isinstance(record, CKRecord)
+                and record.recordName == photo_id
+                and record.recordType == "CPLAsset"
+            ),
+            None,
+        )
+        if asset is None or any(
+            record_field_value(asset, name) == 1
+            for name in ("isDeleted", "isExpunged", "isHidden")
+        ):
+            raise KeyError(f"Photo does not exist: {photo_id}")
+        master_ref = asset.fields.get_value("masterRef")
+        master_name = getattr(master_ref, "recordName", None)
+        master = next(
+            (
+                record
+                for record in client.lookup(
+                    record_names=[master_name], zone_id=zone_id
+                ).records
+                if isinstance(record, CKRecord) and record.recordName == master_name
+            )
+            if isinstance(master_name, str)
+            else iter(()),
+            None,
+        )
+        if master is None:
+            raise KeyError(f"Photo does not exist: {photo_id}")
+        return self._library.asset_type(
+            self.service,
+            master,
+            asset,
+            library=cast(PhotoLibrary | None, self._library),
         )
 
     def _photo_by_id(

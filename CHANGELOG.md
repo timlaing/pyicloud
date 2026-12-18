@@ -38,6 +38,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   whole change history: `RemindersService.lists()`, and `list_reminders()` with
   a list ID string, went from about 45 seconds to under a second on a
   long-used account. The changes feed remains the fallback.
+- Look up a photo by id in a library's All Photos (`library.all[photo_id]`,
+  `.get()`) with a direct record lookup. The list index ignores the
+  `recordName` filter in a Shared Library, so the lookup fell back to paging
+  every photo: about three minutes on a 10,000-item library, now a quarter of
+  a second.
 
 ### Documentation
 
