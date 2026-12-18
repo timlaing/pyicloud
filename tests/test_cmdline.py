@@ -61,6 +61,7 @@ from pyicloud.services.notes.models.write import (
 )
 from pyicloud.services.notes.service import NoteLockedError, NoteNotFound
 from pyicloud.services.photos import (
+    PhotosServiceException,
     PhotoSyncOptions,
     PhotoSyncResult,
     run_photo_sync,
@@ -5244,6 +5245,94 @@ def test_photos_extended_commands() -> None:
     assert json.loads(changes_result.stdout)[0]["record_name"] == "photo-1"
     assert cursor_result.exit_code == 0
     assert json.loads(cursor_result.stdout)["sync_cursor"] == "photo-sync-root"
+
+
+class FakeSharedAlbumLibrary:
+    """New-style shared album fixture that records added photos."""
+
+    def __init__(self, title: str, *, error: Exception | None = None) -> None:
+        self.scope = "shared-album"
+        self.zone_id = {"zoneName": f"SharedCollection-{title}"}
+        self.title = title
+        self.added: list[Any] = []
+        self._error = error
+
+    def add_photos(self, photos: list[Any]) -> list[Any]:
+        """Record the photos, or fail like the service would."""
+        if self._error is not None:
+            raise self._error
+        self.added.extend(photos)
+        return [
+            SimpleNamespace(
+                model_dump=lambda mode: {"jobID": "job-1", "status": "COMPLETED"}
+            )
+        ]
+
+
+def test_photos_add_to_shared_album() -> None:
+    """Photos are looked up in their library and added to the album by title."""
+
+    fake_api = FakeAPI()
+    libraries: dict[str, Any] = fake_api.photos.libraries
+    album = FakeSharedAlbumLibrary("Album Test")
+    libraries["SharedCollection-Other"] = FakeSharedAlbumLibrary("Other")
+    libraries["SharedCollection-Album Test"] = album
+
+    result = _invoke(
+        fake_api,
+        "photos",
+        "add-to-shared-album",
+        "photo-1",
+        "--shared-album",
+        "Album Test",
+        output_format="json",
+    )
+    text_result = _invoke(
+        fake_api,
+        "photos",
+        "add-to-shared-album",
+        "photo-1",
+        "--shared-album",
+        "Album Test",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "shared_album": "Album Test",
+        "photo_ids": ["photo-1"],
+        "jobs": [{"jobID": "job-1", "status": "COMPLETED"}],
+    }
+    assert text_result.exit_code == 0
+    assert "Added 1 photo(s) to shared album 'Album Test'." in text_result.stdout
+    assert [photo.id for photo in album.added] == ["photo-1", "photo-1"]
+
+
+def test_photos_add_to_shared_album_reports_errors() -> None:
+    """Unknown albums, unknown photos and service failures abort cleanly."""
+
+    fake_api = FakeAPI()
+    libraries: dict[str, Any] = fake_api.photos.libraries
+    libraries["SharedCollection-Broken"] = FakeSharedAlbumLibrary(
+        "Broken", error=PhotosServiceException("copy failed")
+    )
+
+    def add(photo_id: str, title: str) -> Result:
+        return _invoke(
+            fake_api,
+            "photos",
+            "add-to-shared-album",
+            photo_id,
+            "--shared-album",
+            title,
+        )
+
+    missing_album = add("photo-1", "Nope")
+    missing_photo = add("nope", "Broken")
+    failed = add("photo-1", "Broken")
+
+    assert str(missing_album.exception) == "No shared album named 'Nope' was found."
+    assert str(missing_photo.exception) == "No photo matched 'nope'."
+    assert str(failed.exception) == "copy failed"
 
 
 def test_photos_read_commands_accept_shared_library_keys() -> None:

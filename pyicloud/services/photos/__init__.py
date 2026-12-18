@@ -31,6 +31,7 @@ from .mappers import record_change_tag
 from .models import (
     PhotoChangeEvent,
     PhotoResource,
+    PhotosCopyJobStatus,
     PhotosPutAssetResult,
     PhotosUploadResponse,
     SmartAlbumSpec,
@@ -92,6 +93,7 @@ __all__ = [
     "PhotoSyncState",
     "PhotosApiError",
     "PhotosAuthError",
+    "PhotosCopyJobStatus",
     "PhotosPutAssetResult",
     "PhotosRateLimited",
     "PhotosService",

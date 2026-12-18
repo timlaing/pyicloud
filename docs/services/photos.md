@@ -267,6 +267,42 @@ api.photos.albums["Screenshots"].add_photo(photo_asset)
 True
 ```
 
+### Shared albums
+
+Shared albums created on iOS 18 / macOS 15 or later are CloudKit zones named
+`SharedCollection-<UUID>`. They appear in `api.photos.libraries` with the
+`shared-album` scope, and their `title` comes from the album's share record.
+Their `all` album lists the album's photos.
+
+To add photos that are already in iCloud Photos, from the private library or
+the Shared Library, call `add_photos` on the shared album. iCloud copies the
+assets server-side, as the iCloud Photos web client does, so nothing is
+uploaded again; the call waits for the copy jobs and then posts the batch to
+the album's activity. It returns one `PhotosCopyJobStatus` per source library
+and raises `PhotosApiError` if a job fails or does not finish within `timeout`
+seconds (120 by default).
+
+```pycon
+>>> album = next(
+...     lib
+...     for lib in api.photos.libraries.values()
+...     if lib.scope == "shared-album" and lib.title == "Holidays"
+... )
+>>> photo = api.photos.all[0]
+>>> album.add_photos([photo])
+[PhotosCopyJobStatus(jobID='…', status='COMPLETED', itemsProcessed=3, …)]
+```
+
+From the CLI, name the album by its title and the photos by their ids:
+
+```console
+icloud photos add-to-shared-album photo-id-123 photo-id-456 --shared-album Holidays --username jappleseed@apple.com
+icloud photos add-to-shared-album photo-id-789 --library 'shared:<zoneName>' --shared-album Holidays --username jappleseed@apple.com
+```
+
+Older shared albums, still served by the shared-stream module under the
+`shared` key, are not supported by `add_photos`.
+
 ## Errors
 
 Photos transport and API failures derive from `PhotosServiceException`, which

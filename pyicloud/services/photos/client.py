@@ -51,6 +51,7 @@ from .models import (
     PhotosBatchCountRequestBatch,
     PhotosBatchCountResponse,
     PhotosBatchCountStringListValue,
+    PhotosCopyJobStatus,
     PhotosPutAssetResult,
     PhotosUploadStatus,
 )
@@ -315,6 +316,44 @@ class PhotosCloudKitClient:
         except Exception as exc:
             raise PhotosApiError(
                 "Photos count query failed", payload=data.model_dump(mode="json")
+            ) from exc
+
+    def _raw_post(self, path: str, payload: dict[str, Any]) -> Any:
+        try:
+            return self._client.raw_post(
+                path, payload, headers={CONTENT_TYPE: CONTENT_TYPE_TEXT}
+            )
+        except (
+            CloudKitApiError,
+            CloudKitAuthError,
+            CloudKitRateLimited,
+            PyiCloudAPIResponseException,
+        ) as exc:
+            self._raise_photos_error(exc)
+
+    def start_copy_records(self, payload: dict[str, Any]) -> str:
+        """Start a server-side copy of records between zones; return its job ID.
+
+        ``payload`` carries ``sourceZoneID``, ``targetZoneID``, the share names,
+        a ``batchId`` and the ``includeRecords`` asset record names, as the
+        iCloud Photos web client sends them to add photos to a shared album.
+        """
+
+        data = self._raw_post("/records/copy/start", payload)
+        job_id = data.get("jobID") if isinstance(data, dict) else None
+        if not isinstance(job_id, str) or not job_id:
+            raise PhotosApiError("Photos copy job did not start", payload=data)
+        return job_id
+
+    def copy_records_status(self, job_id: str) -> PhotosCopyJobStatus:
+        """Return the status of a copy job started by :meth:`start_copy_records`."""
+
+        data = self._raw_post("/records/copy/status", {"jobID": job_id})
+        try:
+            return PhotosCopyJobStatus.model_validate(data)
+        except ValidationError as exc:
+            raise PhotosApiError(
+                "Photos copy job status was malformed", payload=data
             ) from exc
 
     def upload_status(self, job_ids: list[str]) -> dict[str, PhotosUploadStatus]:
