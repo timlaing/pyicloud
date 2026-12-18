@@ -94,6 +94,7 @@ def test_reminders_service_create_delegates_to_write_api(
         all_day=False,
         time_zone=None,
         parent_reminder_id=None,
+        alarm=False,
     )
 
 

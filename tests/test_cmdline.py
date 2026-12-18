@@ -70,6 +70,7 @@ from pyicloud.services.reminders.client import RemindersApiError, RemindersAuthE
 from pyicloud.services.reminders.models import (
     Alarm,
     AlarmWithTrigger,
+    DateTrigger,
     EarlyReminder,
     Hashtag,
     ListRemindersResult,
@@ -808,7 +809,7 @@ class FakeReminders:
                 trigger_id="Trigger/A",
             )
         }
-        self.trigger_rows: dict[str, LocationTrigger | VehicleTrigger] = {
+        self.trigger_rows: dict[str, LocationTrigger | DateTrigger | VehicleTrigger] = {
             "Trigger/A": LocationTrigger(
                 id="Trigger/A",
                 alarm_id="Alarm/A",
@@ -957,6 +958,8 @@ class FakeReminders:
         all_day: bool = False,
         time_zone: str | None = None,
         parent_reminder_id: str | None = None,
+        *,
+        alarm: bool = False,
     ) -> Reminder:
         """Create and store a new reminder, returning it."""
         next_id = f"Reminder/CREATED-{len(self.reminder_rows) + 1}"
@@ -976,6 +979,8 @@ class FakeReminders:
             modified=datetime(2026, 3, 30, tzinfo=timezone.utc),
         )
         self.reminder_rows[reminder.id] = reminder
+        if alarm:
+            self.add_date_alarm(reminder)
         return reminder
 
     def update(self, reminder: Reminder) -> None:
@@ -1016,6 +1021,21 @@ class FakeReminders:
             proximity=proximity,
             location_uid=f"location-{index}",
         )
+        self.alarm_rows[alarm.id] = alarm
+        self.trigger_rows[trigger.id] = trigger
+        reminder.alarm_ids.append(alarm.id)
+        return alarm, trigger
+
+    def add_date_alarm(self, reminder: Reminder) -> tuple[Alarm, DateTrigger]:
+        """Add and return a date alarm."""
+        index = len(self.alarm_rows) + 1
+        alarm = Alarm(
+            id=f"Alarm/{index}",
+            alarm_uid=f"alarm-{index}",
+            reminder_id=reminder.id,
+            trigger_id=f"Trigger/{index}",
+        )
+        trigger = DateTrigger(id=f"Trigger/{index}", alarm_id=alarm.id)
         self.alarm_rows[alarm.id] = alarm
         self.trigger_rows[trigger.id] = trigger
         reminder.alarm_ids.append(alarm.id)
@@ -6101,6 +6121,69 @@ def test_reminders_core_commands() -> None:
 
 
 @pytest.mark.timeout(10)
+def test_reminders_date_alarm_commands() -> None:
+    """--alarm adds a date alarm on create and update, after validating it."""
+
+    fake_api = FakeAPI()
+
+    created = _invoke(
+        fake_api,
+        "reminders",
+        "create",
+        "--list-id",
+        "INBOX",
+        "--title",
+        "Call mom",
+        "--due-date",
+        "2026-04-01T09:30:00-04:00",
+        "--alarm",
+        output_format="json",
+    )
+    assert created.exit_code == 0
+    assert len(json.loads(created.stdout)["alarm_ids"]) == 1
+
+    rejected = _invoke(
+        fake_api,
+        "reminders",
+        "create",
+        "--list-id",
+        "INBOX",
+        "--title",
+        "No date",
+        "--alarm",
+    )
+    assert rejected.exit_code == 2
+    assert "--alarm needs a timed --due-date." in _plain_output(rejected)
+
+    before = list(fake_api.reminders.reminder_rows["Reminder/A"].alarm_ids)
+    updated = _invoke(
+        fake_api,
+        "reminders",
+        "update",
+        "Reminder/A",
+        "--due-date",
+        "2026-04-02T10:00:00+00:00",
+        "--alarm",
+        output_format="json",
+    )
+    assert updated.exit_code == 0
+    assert len(json.loads(updated.stdout)["alarm_ids"]) == len(before) + 1
+
+    alarm_only = _invoke(fake_api, "reminders", "update", "Reminder/A", "--alarm")
+    assert alarm_only.exit_code == 0
+
+    cleared = _invoke(
+        fake_api,
+        "reminders",
+        "update",
+        "Reminder/A",
+        "--clear-due-date",
+        "--alarm",
+    )
+    assert cleared.exit_code == 2
+    assert "--alarm needs a timed due date." in _plain_output(cleared)
+
+
 def test_reminders_subgroup_commands() -> None:
     """Reminder subgroup commands should expose alarm, hashtag, attachment, and
     recurrence flows.
