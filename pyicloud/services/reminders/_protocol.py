@@ -328,7 +328,7 @@ def _extract_json_date_components(value: bytes) -> dict[str, object]:
     """Extract DateComponents fields from a JSON payload."""
     try:
         payload = _json.loads(value)
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     if not isinstance(payload, dict):
         return {}

@@ -1118,6 +1118,10 @@ class TestRecordToAlarmTrigger:
         [
             pytest.param(b"not-an-archive", id="binary-garbage"),
             pytest.param(b"<?xml version='1.0'?><plist><dict>", id="truncated-xml"),
+            pytest.param(
+                b'{"nested":' + b"[" * 2000 + b"]" * 2000 + b"}",
+                id="deeply-nested-json",
+            ),
         ],
     )
     def test_date_trigger_with_malformed_components(
