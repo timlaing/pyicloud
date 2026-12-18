@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
+## [Unreleased]
+
+### Fixed
+
+- Find private Reminders lists with a query instead of replaying the zone's
+  whole change history: `RemindersService.lists()`, and `list_reminders()` with
+  a list ID string, went from about 45 seconds to under a second on a
+  long-used account. The changes feed remains the fallback.
+
 ## [2026.12.4] - 2026-12-18
 
 ### Fixed

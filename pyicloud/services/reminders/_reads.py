@@ -124,18 +124,46 @@ class RemindersReadAPI:
     ) -> Iterable[RemindersList]:
         """Fetch lists, optionally reading only identity/zone routing metadata."""
         outcome = state if state is not None else ListDiscoveryState()
-        for zone in self._iter_zone_change_pages(
-            desired_record_types=["List"],
-            results_limit=_LIST_DISCOVERY_PAGE_SIZE,
-        ):
-            _assert_read_success(zone.records, "Fetch reminder lists")
-            for rec in zone.records:
+        for records in self._private_list_pages():
+            _assert_read_success(records, "Fetch reminder lists")
+            for rec in records:
                 if not isinstance(rec, CKRecord) or rec.recordType != "List":
                     continue
                 yield self._list_record(rec, routing_only=routing_only)
         if self._get_shared is None:
             return
         yield from self._shared_lists(routing_only=routing_only, state=outcome)
+
+    def _private_list_pages(self) -> Iterable[Iterable[Any]]:
+        """Select the private zone's list pages, preferring a query.
+
+        The changes feed replays the zone's whole history from the
+        beginning, every reminder edit included, so on a long-used account
+        it takes dozens of pages to reach the few list records. A query of
+        the ``Lists`` pseudo-type returns only the current lists.
+        """
+        pages = self._private_list_query()
+        if pages is not None:
+            return pages
+        return (
+            zone.records
+            for zone in self._iter_zone_change_pages(
+                desired_record_types=["List"],
+                results_limit=_LIST_DISCOVERY_PAGE_SIZE,
+            )
+        )
+
+    def _private_list_query(self) -> list[list[Any]] | None:
+        """Query the private zone's lists; ``None`` on non-auth failures."""
+        try:
+            return self._shared_list_query_pages(self._get_raw(), _REMINDERS_ZONE)
+        except RemindersApiError:
+            return None
+        except PyiCloudAPIResponseException as exc:
+            status = exc.response.status_code if exc.response is not None else exc.code
+            if status in (401, 403):
+                raise
+            return None
 
     def _list_record(self, record: CKRecord, *, routing_only: bool) -> RemindersList:
         """Route lookup does not require unrelated membership assets to decode."""
@@ -241,7 +269,7 @@ class RemindersReadAPI:
     def _shared_list_query_pages(
         self, shared: Any, zone_id: CKZoneID
     ) -> list[list[Any]]:
-        """Collect current ``List`` records from one shared zone via query.
+        """Collect current ``List`` records from one zone via query.
 
         The queryable pseudo-type is ``Lists`` (plural): querying the
         ``List`` record type itself is rejected because that type is not
@@ -265,14 +293,14 @@ class RemindersReadAPI:
                 results_limit=_LIST_DISCOVERY_PAGE_SIZE,
                 continuation=continuation,
             )
-            _assert_read_success(response.records, "Query shared reminder lists")
+            _assert_read_success(response.records, "Query reminder lists")
             pages.append(list(response.records))
             continuation = response.continuationMarker
             if not continuation:
                 return pages
             if continuation in seen_continuations:
                 raise RemindersApiError(
-                    "Shared reminder list query repeated a continuation marker"
+                    "Reminder list query repeated a continuation marker"
                 )
             seen_continuations.add(continuation)
 
