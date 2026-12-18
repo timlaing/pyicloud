@@ -268,6 +268,25 @@ _NSDATE_COMPONENT_FIELDS: dict[str, str] = {
     "NS.repeatedDay": "repeated_day",
 }
 
+# JSON keys used by Swift's Codable encoding of Foundation's DateComponents.
+_JSON_DATE_COMPONENT_FIELDS: dict[str, str] = {
+    "era": "era",
+    "year": "year",
+    "month": "month",
+    "day": "day",
+    "hour": "hour",
+    "minute": "minute",
+    "second": "second",
+    "nanosecond": "nanosecond",
+    "weekday": "weekday",
+    "weekdayOrdinal": "weekday_ordinal",
+    "weekOfMonth": "week_of_month",
+    "weekOfYear": "week_of_year",
+    "yearForWeekOfYear": "year_for_week_of_year",
+    "quarter": "quarter",
+    "isLeapMonth": "leap_month",
+}
+
 
 def _archive_object(value: object, objects: list[object]) -> object:
     """Resolve an ``NSKeyedArchiver`` object reference (a ``plistlib.UID``)."""
@@ -280,28 +299,22 @@ def _archive_object(value: object, objects: list[object]) -> object:
 
 
 def _decode_nsdatecomponents(value: object) -> DateComponents | None:
-    """Decode the archived ``NSDateComponents`` in a ``DateComponentsData`` field.
+    """Decode the date components in a ``DateComponentsData`` field.
 
-    Reminders stores a date alarm trigger as an ``NSKeyedArchiver`` binary
-    plist wrapping an ``NSDateComponents`` instance. The archive carries the
-    date/time components and the rule's time zone, so callers can reconstruct
-    when the alarm fires. Returns ``None`` when the payload is missing or is
-    not a recognisable ``NSKeyedArchiver`` archive.
+    Reminders stores a date alarm trigger as a JSON object. ``NSKeyedArchiver``
+    archives of an ``NSDateComponents`` instance are accepted too.
+    Both carry the date/time components and the rule's time zone, so callers
+    can reconstruct when the alarm fires. Returns ``None`` when the payload is
+    missing or is in neither format.
     """
     decoded_bytes = _extract_archive_bytes(value)
     if decoded_bytes is None:
         return None
 
-    root, objects = _extract_nskeyed_archiver_root(decoded_bytes)
-    if root is None or objects is None or not isinstance(root, dict):
-        return None
-
-    decoded = _extract_nsdate_components(root)
-    time_zone = _archive_object(root.get("NS.timezone"), objects)
-    if isinstance(time_zone, dict):
-        tz_name = _archive_object(time_zone.get("NS.name"), objects)
-        if isinstance(tz_name, str):
-            decoded["time_zone"] = tz_name
+    if decoded_bytes.lstrip().startswith(b"{"):
+        decoded = _extract_json_date_components(decoded_bytes)
+    else:
+        decoded = _extract_archived_date_components(decoded_bytes)
 
     if not decoded:
         return None
@@ -309,6 +322,39 @@ def _decode_nsdatecomponents(value: object) -> DateComponents | None:
         return DateComponents.model_validate(decoded)
     except ValidationError:
         return None
+
+
+def _extract_json_date_components(value: bytes) -> dict[str, object]:
+    """Extract DateComponents fields from a JSON payload."""
+    try:
+        payload = _json.loads(value)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    decoded: dict[str, object] = {
+        field_name: payload[json_key]
+        for json_key, field_name in _JSON_DATE_COMPONENT_FIELDS.items()
+        if json_key in payload
+    }
+    time_zone = payload.get("timeZone")
+    if isinstance(time_zone, dict) and isinstance(time_zone.get("identifier"), str):
+        decoded["time_zone"] = time_zone["identifier"]
+    return decoded
+
+
+def _extract_archived_date_components(value: bytes) -> dict[str, object]:
+    """Extract DateComponents fields from an ``NSKeyedArchiver`` payload."""
+    root, objects = _extract_nskeyed_archiver_root(value)
+    if root is None or objects is None:
+        return {}
+    decoded = _extract_nsdate_components(root)
+    time_zone = _archive_object(root.get("NS.timezone"), objects)
+    if isinstance(time_zone, dict):
+        tz_name = _archive_object(time_zone.get("NS.name"), objects)
+        if isinstance(tz_name, str):
+            decoded["time_zone"] = tz_name
+    return decoded
 
 
 def _extract_archive_bytes(value: object) -> bytes | None:
