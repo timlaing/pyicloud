@@ -2416,8 +2416,11 @@ class TestAdditionalWriteApis:
         assert create_ops[1].record.recordType == "RecurrenceRule"
         create_fields = create_ops[1].record.fields
         assert create_fields["Frequency"].value == int(RecurrenceFrequency.WEEKLY)
-        assert create_fields["DaysOfTheMonth"].value == [1, 15]
-        assert create_fields["MonthsOfTheYear"].type_tag == "EMPTY_LIST"
+        assert create_fields["DaysOfTheMonth"].type_tag == "BYTES"
+        assert json.loads(create_fields["DaysOfTheMonth"].value) == [1, 15]
+        for unset in ("MonthsOfTheYear", "WeeksOfTheYear", "DaysOfTheYear"):
+            assert unset not in create_fields
+        assert "SetPositions" not in create_fields
         assert json.loads(create_fields["DaysOfTheWeek"].value) == [
             {"dayOfTheWeek": 2, "weekNumber": 0},
             {"dayOfTheWeek": 4, "weekNumber": 1},
@@ -2440,8 +2443,9 @@ class TestAdditionalWriteApis:
         assert len(update_ops) == 1
         assert update_ops[0].record.fields["Interval"].value == 3
         assert update_ops[0].record.fields["OccurrenceCount"].value == 5
-        assert update_ops[0].record.fields["DaysOfTheMonth"].type_tag == "EMPTY_LIST"
-        assert update_ops[0].record.fields["SetPositions"].value == [2]
+        assert update_ops[0].record.fields["DaysOfTheMonth"].type_tag == "BYTES"
+        assert json.loads(update_ops[0].record.fields["DaysOfTheMonth"].value) == []
+        assert json.loads(update_ops[0].record.fields["SetPositions"].value) == [2]
 
         svc._raw.modify.reset_mock()
         svc._raw.modify.return_value = self._ok_modify()

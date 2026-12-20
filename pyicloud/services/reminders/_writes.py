@@ -1526,22 +1526,7 @@ class RemindersWriteAPI:
                     "type": "INT64",
                     "value": int(validated_rule.first_day_of_week),
                 },
-                "DaysOfTheWeek": encode_days_of_week_field(
-                    validated_rule.days_of_the_week
-                ),
-                "DaysOfTheMonth": encode_int_selector_field(
-                    validated_rule.days_of_the_month
-                ),
-                "MonthsOfTheYear": encode_int_selector_field(
-                    validated_rule.months_of_the_year
-                ),
-                "WeeksOfTheYear": encode_int_selector_field(
-                    validated_rule.weeks_of_the_year
-                ),
-                "DaysOfTheYear": encode_int_selector_field(
-                    validated_rule.days_of_the_year
-                ),
-                "SetPositions": encode_int_selector_field(validated_rule.set_positions),
+                **self._recurrence_selector_fields(validated_rule),
                 "Imported": {"type": "INT64", "value": 0},
                 "Deleted": {"type": "INT64", "value": 0},
             },
@@ -1613,6 +1598,21 @@ class RemindersWriteAPI:
         if frequency is not None:
             # An explicit frequency repairs an unrecognised mapped value.
             recurrence_rule.frequency_invalid = False
+
+    @staticmethod
+    def _recurrence_selector_fields(rule: RecurrenceRule) -> dict[str, Any]:
+        """Encode the non-empty selectors of a new rule.
+
+        Unset selectors are omitted, the way Reminders itself creates rules.
+        """
+        fields: dict[str, Any] = {}
+        if rule.days_of_the_week:
+            fields["DaysOfTheWeek"] = encode_days_of_week_field(rule.days_of_the_week)
+        for attr, field_name in _INT_SELECTOR_FIELDS.items():
+            values = getattr(rule, attr)
+            if values:
+                fields[field_name] = encode_int_selector_field(values)
+        return fields
 
     def _recurrence_update_fields(
         self, recurrence_rule: RecurrenceRule, provided: dict[str, Any]

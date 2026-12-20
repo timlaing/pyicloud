@@ -1,8 +1,10 @@
 """Codecs for the selector fields stored on a ``RecurrenceRule`` record.
 
-Apple writes ``DaysOfTheWeek`` as JSON inside a CloudKit ``BYTES`` field and
-the numeric selectors as ``INT64_LIST`` (or ``EMPTY_LIST`` when unset). These
-helpers keep the wire shapes in one place so reads and writes agree.
+Apple stores every selector (``DaysOfTheWeek`` and the numeric lists) as a JSON
+array inside a CloudKit ``BYTES`` field. CloudKit rejects ``EMPTY_LIST`` and
+``INT64_LIST`` for these fields with ``BAD_REQUEST``. Reads still accept the
+list shapes. These helpers keep the wire shapes in one place so reads and
+writes agree.
 """
 
 from __future__ import annotations
@@ -111,22 +113,27 @@ def encode_days_of_week(days: list[RecurrenceDayOfWeek]) -> bytes:
     ).encode("utf-8")
 
 
-def encode_days_of_week_field(days: list[RecurrenceDayOfWeek]) -> dict[str, Any]:
-    """Build the CloudKit ``DaysOfTheWeek`` field payload.
+def _json_bytes_field(value: list[Any]) -> dict[str, Any]:
+    """Wrap a JSON array as a CloudKit ``BYTES`` field.
 
     ``CKBytesField`` values are base64-decoded on validation, so the payload
     carries the base64 text of the JSON document.
     """
-    if not days:
-        return {"type": "EMPTY_LIST", "value": []}
-    return {
-        "type": "BYTES",
-        "value": base64.b64encode(encode_days_of_week(days)).decode("ascii"),
-    }
+    encoded = json.dumps(value, separators=(",", ":")).encode("utf-8")
+    return {"type": "BYTES", "value": base64.b64encode(encoded).decode("ascii")}
+
+
+def encode_days_of_week_field(days: list[RecurrenceDayOfWeek]) -> dict[str, Any]:
+    """Build the CloudKit ``DaysOfTheWeek`` field payload.
+
+    An empty list encodes ``[]``, which clears the selector on update.
+    """
+    return _json_bytes_field(json.loads(encode_days_of_week(days)))
 
 
 def encode_int_selector_field(values: list[int]) -> dict[str, Any]:
-    """Build a CloudKit numeric selector payload."""
-    if not values:
-        return {"type": "EMPTY_LIST", "value": []}
-    return {"type": "INT64_LIST", "value": list(values)}
+    """Build a CloudKit numeric selector payload as JSON ``BYTES``.
+
+    An empty list encodes ``[]``, which clears the selector on update.
+    """
+    return _json_bytes_field(list(values))
