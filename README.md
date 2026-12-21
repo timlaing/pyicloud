@@ -88,17 +88,17 @@ It is also published, with a generated API reference, at
 
 ### Services
 
-- **[Account](https://github.com/timlaing/pyicloud/blob/main/docs/services/account.md)** — account info, storage, and summary plan
-- **[Devices & Find My](https://github.com/timlaing/pyicloud/blob/main/docs/services/devices.md)** — list devices and locate, ring, lock, or erase them
-- **[Calendar](https://github.com/timlaing/pyicloud/blob/main/docs/services/calendar.md)** — calendars, events, alarms, and invitees
-- **[Contacts](https://github.com/timlaing/pyicloud/blob/main/docs/services/contacts.md)** — the address book and MeCard
-- **[File Storage (Drive)](https://github.com/timlaing/pyicloud/blob/main/docs/services/drive.md)** — iCloud Drive and the legacy Ubiquity API
-- **[Photos](https://github.com/timlaing/pyicloud/blob/main/docs/services/photos.md)** — browse, sync, upload, and modify the photo library
-- **[Hide My Email](https://github.com/timlaing/pyicloud/blob/main/docs/services/hidemyemail.md)** — generate and manage email aliases
-- **[Mail](https://github.com/timlaing/pyicloud/blob/main/docs/services/mail.md)** — experimental folder and message reads, verified sender identities, bounded single-/multi-folder searches, previews, Unread/Flagged thread filters, cursor enumeration of filtered thread identities (`icloud mail filter-threads`), private JSON and original MIME/EML export (`icloud mail export-eml`), restricted size-bounded Mail Drop downloads (`icloud mail download-maildrop`), exact message lookup (`icloud mail get` by ID or UID), opt-in mailbox/thread/flag-filter UID enumeration, folder-scoped thread expansion, bodies, attachment streams, and one-shot POSIX metadata inventory synchronization (`icloud mail sync`), also available through `icloud mail`; plus separate explicit single-message read/unread and flag/unflag writes and ordinary mailbox moves through `set_read()`, `set_flagged()`, `move()`, and `icloud mail mark` / `icloud mail move`, plus guarded draft saves/discard with recipients and ordinary attachment uploads and folder creation, renaming, and confirmed irreversible deletion through the library and CLI, plus explicit reply/forward drafts and confirmed sending and confirmed single-message permanent deletion from Trash
-- **[Reminders](https://github.com/timlaing/pyicloud/blob/main/docs/services/reminders.md)** — lists, reminders, alarms, tags, and attachments
-- **[Notes](https://github.com/timlaing/pyicloud/blob/main/docs/services/notes.md)** — private note and folder management, rendering, and HTML export
-- **[Invites](https://github.com/timlaing/pyicloud/blob/main/docs/services/invites.md)** — read events and respond to invitations
+- **[Account](https://github.com/timlaing/pyicloud/blob/main/docs/services/account.md)** — retrieve account details, connected devices, family members, storage usage, and subscription plan information
+- **[Devices & Find My](https://github.com/timlaing/pyicloud/blob/main/docs/services/devices.md)** — list and locate devices, check their status, play sounds, activate Lost Mode, and remotely erase them
+- **[Calendar](https://github.com/timlaing/pyicloud/blob/main/docs/services/calendar.md)** — list, create, and remove calendars and events, with support for alarms and invitees
+- **[Contacts](https://github.com/timlaing/pyicloud/blob/main/docs/services/contacts.md)** — retrieve iCloud contacts, contact details, and the account owner’s MeCard and profile photo
+- **[File Storage (Drive)](https://github.com/timlaing/pyicloud/blob/main/docs/services/drive.md)** — browse, download, upload, and manage files and folders in iCloud Drive, with legacy Ubiquity access
+- **[Photos](https://github.com/timlaing/pyicloud/blob/main/docs/services/photos.md)** — browse albums, download and upload media, synchronize private and shared libraries, and manage photos and albums
+- **[Hide My Email](https://github.com/timlaing/pyicloud/blob/main/docs/services/hidemyemail.md)** — generate, list, update, deactivate, reactivate, and delete private email aliases
+- **[Mail](https://github.com/timlaing/pyicloud/blob/main/docs/services/mail.md)** — experimental support for reading, searching, exporting, and organizing email, managing folders and attachments, composing drafts, and sending messages
+- **[Reminders](https://github.com/timlaing/pyicloud/blob/main/docs/services/reminders.md)** — create, update, and delete private and shared reminders, track changes, and manage recurrence rules, alarms, tags, and attachments
+- **[Notes](https://github.com/timlaing/pyicloud/blob/main/docs/services/notes.md)** — create, edit, move, and delete private notes, manage folders, render rich text, download attachments, and export HTML
+- **[Invites](https://github.com/timlaing/pyicloud/blob/main/docs/services/invites.md)** — create, publish, and cancel hosted events, invite guests, view responses, and RSVP to invitations
 
 ## Examples
 

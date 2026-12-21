@@ -16,6 +16,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   the minimum-runtime installation check passes again after Dependabot bumped
   only `requirements_min.txt` to 7.37.1 (#632).
 
+### Documentation
+
+- Refresh the README service descriptions to summarize supported capabilities consistently.
+
 ## [2026.12.4] - 2026-12-18
 
 ### Fixed
