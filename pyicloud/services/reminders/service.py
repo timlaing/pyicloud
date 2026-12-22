@@ -11,6 +11,7 @@ Public API:
   - RemindersService.create(...)
   - RemindersService.update(reminder) -> None
   - RemindersService.delete(reminder) -> None
+  - RemindersService.move(reminder, target_list) -> list[Reminder]
   - RemindersService.set_early_reminders(reminder, alerts) -> None
   - RemindersService.set_urgent(reminder, enabled, person_id=None) -> None
   - RemindersService.add_location_trigger(reminder, ...) ->
@@ -33,6 +34,7 @@ directly.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 import logging
@@ -44,6 +46,7 @@ from pyicloud.services.base import BaseService
 
 from ._mappers import RemindersRecordMapper
 from ._protocol import (
+    _as_record_name,
     _decode_crdt_document,
     _encode_crdt_document,
     _generate_resolution_token_map,
@@ -390,6 +393,97 @@ class RemindersService(BaseService):
         is updated accordingly.
         """
         self._apis_for(reminder)[1].delete(reminder)
+
+    def move(
+        self, reminder: Reminder, target_list: str | RemindersList
+    ) -> list[Reminder]:
+        """
+        Move a reminder, with its subtasks, to another list in the same zone.
+
+        The reminder's ``List`` reference is pointed at ``target_list``. The
+        list it is moved from is the one the server has it in, which can
+        differ from a stale local ``list_id``. Its subtasks, at any depth, are
+        found by reading that list (completed ones included) and are moved in
+        the same atomic request. Manually sorted lists keep a consistent
+        order: the moved reminders leave the source list's order and the
+        reminder is appended to the target list's order.
+
+        CloudKit cannot make the write depend on the list's membership, so a
+        subtask another client adds while the move is in flight can stay in
+        the source list.
+
+        Returns the subtasks that were moved along, read as ``reminders()``
+        reads them (Urgent state included). ``reminder`` and those subtasks
+        have their ``list_id``, ``record_change_tag`` and zone fields
+        updated.
+
+        Raises:
+            ValueError: ``reminder`` is a subtask, locally or on the server
+                (move its parent instead), a live subtask sits under a
+                deleted one, or ``target_list`` is in another scope or zone
+                (for example a shared list when the reminder is private), or
+                is a list group or a deleted list.
+            LookupError: ``reminder`` or ``target_list`` does not exist.
+        """
+        context = self._list_context(target_list)
+        reads, writes = self._apis_for(reminder)
+        source_list_id = writes.move_source(reminder, context)
+        if context.id == source_list_id:
+            return []
+        subtasks = self._source_descendants(
+            reads, writes.route, source_list_id, reminder.id
+        )
+        writes.move(reminder, context, source_list_id, subtasks)
+        return subtasks
+
+    @staticmethod
+    def _source_descendants(
+        reads: RemindersReadAPI,
+        route: tuple[str, str, str | None],
+        list_id: str,
+        reminder_id: str,
+    ) -> list[Reminder]:
+        """Return the live descendants of a reminder in a list, parents first.
+
+        Deleted reminders are walked through but not returned. A live
+        reminder under a deleted one is refused with ``ValueError``: moving
+        it would split the hierarchy, and leaving it would hide it.
+        """
+        scope, zone_name, zone_owner = route
+        source = reads.list_reminders(
+            list_id=list_id,
+            include_completed=True,
+            scope=scope,
+            zone_name=zone_name,
+            zone_owner=zone_owner,
+        )
+        children: dict[str, list[Reminder]] = {}
+        for item in source.reminders:
+            if item.parent_reminder_id:
+                parent = _as_record_name(item.parent_reminder_id, "Reminder")
+                children.setdefault(parent, []).append(item)
+        root = _as_record_name(reminder_id, "Reminder")
+        pending: deque[tuple[str, str | None]] = deque([(root, None)])
+        seen = {root}
+        found: list[Reminder] = []
+        while pending:
+            name, deleted_ancestor = pending.popleft()
+            for child in children.get(name, []):
+                child_name = _as_record_name(child.id, "Reminder")
+                if child_name in seen:
+                    continue
+                seen.add(child_name)
+                if child.deleted:
+                    pending.append((child_name, deleted_ancestor or child_name))
+                    continue
+                if deleted_ancestor:
+                    raise ValueError(
+                        f"Cannot move {root}: its subtask {child_name} is under "
+                        f"the deleted subtask {deleted_ancestor}"
+                    )
+                pending.append((child_name, None))
+                found.append(child)
+        return found
 
     def set_early_reminders(
         self,
