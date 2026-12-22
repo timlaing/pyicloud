@@ -2312,6 +2312,104 @@ class TestAdditionalWriteApis:
         svc._raw.modify.assert_not_called()
         assert reminder.attachment_ids == ["ATT-1"]
 
+    _PRIOR_TOKENS: dict[str, Any] = {
+        "dueDate": {"counter": 4, "modificationTime": 1.0, "replicaID": "DEV"},
+        "titleDocument": {"counter": 2, "modificationTime": 2.0, "replicaID": "DEV"},
+        "hashtagIDs": {"counter": 1, "modificationTime": 3.0, "replicaID": "DEV"},
+        "lastModifiedDate": {"counter": 6, "modificationTime": 4.0},
+    }
+
+    @pytest.mark.parametrize(
+        ("operation", "field_name", "token_name"),
+        [
+            ("create_recurrence_rule", "RecurrenceRuleIDs", "recurrenceRuleIDs"),
+            ("delete_recurrence_rule", "RecurrenceRuleIDs", "recurrenceRuleIDs"),
+            ("create_url_attachment", "AttachmentIDs", "attachmentIDs"),
+            ("delete_attachment", "AttachmentIDs", "attachmentIDs"),
+            ("add_location_trigger", "AlarmIDs", "alarmIDs"),
+        ],
+    )
+    def test_linked_id_writes_keep_prior_resolution_tokens(
+        self, operation: str, field_name: str, token_name: str
+    ) -> None:
+        """Linking a record bumps its token on top of the server's current map.
+
+        Replacing the map would drop the tokens of every other field (due date,
+        title, hashtags), so devices would lose their conflict history.
+        """
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        svc._raw = MagicMock()
+        svc._raw.modify.return_value = self._ok_modify()
+        reminder_name = "Reminder/REM-TOKENS"
+        svc._raw.lookup.return_value = CKLookupResponse(
+            records=[
+                _ck_record(
+                    "Reminder",
+                    reminder_name,
+                    {
+                        "ResolutionTokenMap": {
+                            "type": "STRING",
+                            "value": json.dumps({"map": self._PRIOR_TOKENS}),
+                        }
+                    },
+                )
+            ]
+        )
+        reminder = Reminder(
+            id=reminder_name,
+            list_id="List/LIST-001",
+            title="Tokens",
+            record_change_tag="ctag-rem",
+            recurrence_rule_ids=["RR-1"],
+            attachment_ids=["ATT-1"],
+        )
+        rule = RecurrenceRule(id="RecurrenceRule/RR-1", reminder_id=reminder_name)
+        attachment = URLAttachment(id="Attachment/ATT-1", reminder_id=reminder_name)
+        call_args: dict[str, tuple[Any, ...]] = {
+            "create_recurrence_rule": (reminder,),
+            "delete_recurrence_rule": (reminder, rule),
+            "create_url_attachment": (reminder, "https://example.com"),
+            "delete_attachment": (reminder, attachment),
+            "add_location_trigger": (reminder,),
+        }
+
+        getattr(svc, operation)(*call_args[operation])
+
+        svc._raw.lookup.assert_called_once()
+        assert svc._raw.lookup.call_args.kwargs["record_names"] == [reminder_name]
+        reminder_op = svc._raw.modify.call_args.kwargs["operations"][0]
+        assert reminder_op.record.recordName == reminder_name
+        assert field_name in reminder_op.record.fields
+        tokens = json.loads(reminder_op.record.fields["ResolutionTokenMap"].value)[
+            "map"
+        ]
+        for kept in ("dueDate", "titleDocument", "hashtagIDs"):
+            assert tokens[kept] == self._PRIOR_TOKENS[kept]
+        assert tokens["lastModifiedDate"]["counter"] == 7
+        assert tokens[token_name]["counter"] == 1
+
+    def test_linked_id_write_without_server_copy_starts_fresh_tokens(self) -> None:
+        """A reminder the server cannot find gets a token map of its own."""
+        svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+        svc._raw = MagicMock()
+        svc._raw.modify.return_value = self._ok_modify()
+        svc._raw.lookup.return_value = CKLookupResponse(
+            records=[
+                CKErrorItem(
+                    recordName="Reminder/GONE",
+                    serverErrorCode="NOT_FOUND",
+                    reason="missing",
+                )
+            ]
+        )
+        reminder = Reminder(id="Reminder/GONE", list_id="List/L", title="Gone")
+
+        svc.create_recurrence_rule(reminder)
+
+        reminder_op = svc._raw.modify.call_args.kwargs["operations"][0]
+        tokens = json.loads(reminder_op.record.fields["ResolutionTokenMap"].value)
+        assert set(tokens["map"]) == {"recurrenceRuleIDs", "lastModifiedDate"}
+
     def test_create_url_attachment_normalizes_shorthand_reminder_ids(self) -> None:
         """Shorthand reminder IDs are normalized when creating a URL attachment."""
         svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
