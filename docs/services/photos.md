@@ -269,6 +269,13 @@ True
 
 ## Errors
 
+Photo and video downloads use temporary CloudKit asset URLs. When a download
+from a CloudKit-backed library returns HTTP 410, the service looks up the
+original records in that library and retries once with a fresh URL, provided
+that the resource metadata is unchanged. If the record or URL is unavailable,
+the service raises `PhotosApiError` rather than assuming Apple removed the API.
+Legacy Shared Albums are not covered by this recovery path.
+
 Photos transport and API failures derive from `PhotosServiceException`, which
 itself derives from `PyiCloudException`, so a single `except PyiCloudException`
 block still catches everything:
