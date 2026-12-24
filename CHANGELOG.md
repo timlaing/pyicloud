@@ -19,6 +19,12 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   `shared-album` scope and a `title`, and their photos can be listed.
   A copy job iCloud reports `FAILED` counts as done when its photos reached
   the album in this batch.
+- Add date alarms so timed reminders alert on Apple devices: a due date alone
+  does not. Use `RemindersService.create(..., alarm=True)` or
+  `RemindersService.add_date_alarm(reminder)`, and `--alarm` on
+  `icloud reminders create` and `icloud reminders update` (#623).
+  `RemindersService.update` moves date alarms with the due date, and deletes
+  them when the due date is cleared or made all-day.
 
 ### Fixed
 

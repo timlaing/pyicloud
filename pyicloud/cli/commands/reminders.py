@@ -177,7 +177,7 @@ def _reminders_call(api: PyiCloudService, fn: Callable[[], Any]) -> Any:
         return service_call(REMINDERS, fn, account_name=api.account_name)
     except (
         LookupError,
-        ValidationError,
+        ValueError,
         RemindersApiError,
         RemindersAuthError,
     ) as err:
@@ -736,6 +736,11 @@ def reminders_create(
         "--parent-reminder-id",
         help="Parent reminder id for a subtask.",
     ),
+    alarm: bool = typer.Option(
+        False,
+        "--alarm",
+        help="Alert at the due date on Apple devices. Needs a timed due date.",
+    ),
     username: UsernameOption = None,
     session_dir: SessionDirOption = None,
     http_proxy: HttpProxyOption = None,
@@ -745,6 +750,9 @@ def reminders_create(
     log_level: LogLevelOption = DEFAULT_LOG_LEVEL,
 ) -> None:
     """Create a reminder."""
+
+    if alarm and (due_date is None or all_day):
+        raise typer.BadParameter("--alarm needs a timed --due-date.")
 
     store_command_options(
         ctx,
@@ -772,6 +780,7 @@ def reminders_create(
             all_day=all_day,
             time_zone=time_zone,
             parent_reminder_id=parent_reminder_id,
+            alarm=alarm,
         ),
     )
     if state.json_output:
@@ -849,6 +858,11 @@ def reminders_update(  # noqa: S3776
             "Per-account Urgent person id, learned from a reminder the "
             "Reminders app marked Urgent."
         ),
+    ),
+    alarm: bool = typer.Option(
+        False,
+        "--alarm",
+        help="Add an alert at the due date on Apple devices.",
     ),
     username: UsernameOption = None,
     session_dir: SessionDirOption = None,
@@ -936,8 +950,15 @@ def reminders_update(  # noqa: S3776
         and not early_alerts
         and not clear_early_reminders
         and urgent is None
+        and not alarm
     ):
         raise CLIAbort("No reminder updates were requested.")
+
+    if alarm and (reminder.due_date is None or reminder.all_day):
+        raise typer.BadParameter("--alarm needs a timed due date.")
+    if alarm:
+        # The alarm is written last: reject it before anything is saved.
+        _reminders_call(api, lambda: reminders.check_date_alarm(reminder))
 
     if changed:
         _reminders_call(api, lambda: reminders.update(reminder))
@@ -949,6 +970,8 @@ def reminders_update(  # noqa: S3776
             api,
             lambda: reminders.set_urgent(reminder, urgent, person_id=urgent_person_id),
         )
+    if alarm:
+        _reminders_call(api, lambda: reminders.add_date_alarm(reminder))
 
     if state.json_output:
         state.write_json(reminder)
