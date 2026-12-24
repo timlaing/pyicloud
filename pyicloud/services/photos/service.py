@@ -2440,19 +2440,22 @@ class PhotoAsset:
             try:
                 return client.download_asset_bytes(url)
             except PhotosApiError as exc:
-                if exc.status != HTTP_GONE or not isinstance(
-                    self._library, PhotoLibrary
-                ):
+                library = self._library
+                if exc.status != HTTP_GONE or not isinstance(library, PhotoLibrary):
                     raise
-                return self._retry_expired_download(version, url, client)
+                return self._retry_expired_download(version, url, client, library)
         response = self._service.session.get(url, stream=True, **kwargs)
         return response.raw.read()
 
     def _retry_expired_download(
-        self, version: str, url: str, client: PhotosCloudKitClient
+        self,
+        version: str,
+        url: str,
+        client: PhotosCloudKitClient,
+        library: PhotoLibrary,
     ) -> bytes:
         """Refresh an expired CloudKit CDN URL and retry at most once."""
-        fresh_url = self._refresh_download_url(version, url)
+        fresh_url = self._refresh_download_url(version, url, library)
         if fresh_url is None:
             raise PhotosApiError(
                 "Photo download URL is no longer available and could not be refreshed.",
@@ -2468,10 +2471,10 @@ class PhotoAsset:
                 status=HTTP_GONE,
             ) from None
 
-    def _refresh_download_url(self, version: str, url: str) -> str | None:
+    def _refresh_download_url(
+        self, version: str, url: str, library: PhotoLibrary
+    ) -> str | None:
         """Look up the original record pair in its own library before retrying."""
-        library = self._library
-        assert isinstance(library, PhotoLibrary)
         client = library._client  # pylint: disable=protected-access
         if client is None:
             return None
