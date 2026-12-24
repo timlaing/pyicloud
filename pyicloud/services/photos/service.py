@@ -1251,6 +1251,24 @@ class PhotoLibrary(BasePhotoLibrary):
                         self._title = title
         return self._title
 
+    def owned_zone_id(self) -> dict[str, str]:
+        """Return this library's zone ID with its owner.
+
+        The private library is addressed without an owner, which queries accept
+        but ``records/copy/start`` answers with an HTTP 500: read the owner from
+        the zone list when it is missing.
+        """
+
+        zone_id = dict(self.zone_id)
+        if zone_id.get("ownerRecordName"):
+            return zone_id
+        client = self._require_typed_client("Zone owners")
+        for zone in client.zones_list().zones:
+            owner = zone.zoneID.ownerRecordName
+            if zone.zoneID.zoneName == zone_id["zoneName"] and owner:
+                return {**zone_id, "ownerRecordName": owner}
+        raise PhotosApiError(f"No owner found for zone {zone_id['zoneName']}")
+
     def _require_typed_client(self, feature: str) -> PhotosCloudKitClient:
         client = self._client
         if client is None or not _can_use_typed_cloudkit(self.service.session):
@@ -1299,45 +1317,17 @@ class PhotoLibrary(BasePhotoLibrary):
         if resuming:
             already = self._copied_in_batch(client, wanted, batch_id)
             by_zone = self._drop_copied_zones(by_zone, already)
-        if not by_zone:
-            statuses: list[PhotosCopyJobStatus] = []
-        else:
-            job_ids = self._start_copy_jobs(client, by_zone, batch_id)
-            deadline = time.monotonic() + max(timeout, 0.0)
-            statuses = []
-            try:
-                self._run_copy_jobs(client, job_ids, deadline, interval, statuses)
-            except PhotosApiError as exc:
-                raise self._partial_failure(
-                    str(exc), client, batch_id, wanted, statuses, payload=exc.payload
-                ) from exc
-            failed = next(
-                (status for status in statuses if not status.is_success), None
-            )
-            if failed is not None:
-                copied = self._copied_in_batch(client, wanted, batch_id)
-                if copied != set(wanted):
-                    raise self._partial_failure(
-                        f"Photos copy job {failed.jobID} ended {failed.status}: "
-                        f"{failed.serverErrorCode or failed.reason or 'no reason'}",
-                        client,
-                        batch_id,
-                        wanted,
-                        statuses,
-                        payload=failed.model_dump(mode="json"),
-                    )
+        statuses: list[PhotosCopyJobStatus] = []
         try:
+            if by_zone:
+                job_ids = self._start_copy_jobs(client, by_zone, batch_id)
+                deadline = time.monotonic() + max(timeout, 0.0)
+                self._run_copy_jobs(client, job_ids, deadline, interval, statuses)
+                self._check_copy_jobs(client, statuses, wanted, batch_id)
             self._create_post(client, batch_id)
-        except PhotosApiError as exc:
-            copied_now = self._copied_in_batch(client, wanted, batch_id)
+        except PhotosServiceException as exc:
             raise self._partial_failure(
-                str(exc),
-                client,
-                batch_id,
-                wanted,
-                statuses,
-                payload=exc.payload,
-                copied=sorted(copied_now),
+                exc, client, batch_id, wanted, statuses
             ) from exc
         return statuses
 
@@ -1354,10 +1344,12 @@ class PhotoLibrary(BasePhotoLibrary):
                 raise PhotosServiceException(
                     f"Photo {photo.id} does not come from this account's libraries"
                 )
-            zone = dict(source.zone_id)
-            entry = by_zone.setdefault(zone["zoneName"], (zone, []))
-            if photo.id not in entry[1]:
-                entry[1].append(photo.id)
+            zone_name = source.zone_id["zoneName"]
+            if zone_name not in by_zone:
+                by_zone[zone_name] = (source.owned_zone_id(), [])
+            names = by_zone[zone_name][1]
+            if photo.id not in names:
+                names.append(photo.id)
         return by_zone
 
     @staticmethod
@@ -1410,30 +1402,49 @@ class PhotoLibrary(BasePhotoLibrary):
                 )
             )
 
+    def _check_copy_jobs(
+        self,
+        client: PhotosCloudKitClient,
+        statuses: list[PhotosCopyJobStatus],
+        wanted: list[str],
+        batch_id: str,
+    ) -> None:
+        """Raise if a job failed without its photos reaching the album."""
+        failed = next((status for status in statuses if not status.is_success), None)
+        if failed is None:
+            return
+        if self._copied_in_batch(client, wanted, batch_id) != set(wanted):
+            raise PhotosApiError(
+                f"Photos copy job {failed.jobID} ended {failed.status}: "
+                f"{failed.serverErrorCode or failed.reason or 'no reason'}",
+                payload=failed.model_dump(mode="json"),
+            )
+
     def _partial_failure(
         self,
-        message: str,
+        cause: PhotosServiceException,
         client: PhotosCloudKitClient,
         batch_id: str,
         wanted: list[str],
         statuses: list[PhotosCopyJobStatus],
-        *,
-        payload: object | None = None,
-        copied: list[str] | None = None,
     ) -> PhotosSharedAlbumCopyError:
-        """Build a partial-failure error carrying the batch's state."""
-        if copied is None:
-            try:
-                confirmed = self._copied_in_batch(client, wanted, batch_id)
-            except PhotosApiError:
-                confirmed = set()
-            copied = [name for name in wanted if name in confirmed]
+        """Build a partial-failure error carrying the batch's state.
+
+        The album is read back on a best-effort basis: failing to read it must
+        not hide the batch id the caller needs to resume.
+        """
+        try:
+            confirmed = self._copied_in_batch(client, wanted, batch_id)
+        except PhotosServiceException:
+            LOGGER.debug("Could not read back batch %s", batch_id, exc_info=True)
+            confirmed = set()
         return PhotosSharedAlbumCopyError(
-            message,
+            str(cause),
             batch_id=batch_id,
             statuses=list(statuses),
-            copied=list(copied),
-            payload=payload,
+            copied=[name for name in wanted if name in confirmed],
+            payload=getattr(cause, "payload", None),
+            status=getattr(cause, "status", None),
         )
 
     def _copied_in_batch(

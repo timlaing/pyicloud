@@ -16,12 +16,14 @@ from pyicloud.common.cloudkit.models import (
     CKLookupResponse,
     CKModifyResponse,
     CKRecord,
+    CKZoneListResponse,
 )
 from pyicloud.const import CONTENT_TYPE, CONTENT_TYPE_TEXT
 from pyicloud.services.photos.client import PhotosCloudKitClient
-from pyicloud.services.photos.constants import SmartAlbumEnum
+from pyicloud.services.photos.constants import PRIMARY_ZONE, SmartAlbumEnum
 from pyicloud.services.photos.exceptions import (
     PhotosApiError,
+    PhotosRateLimited,
     PhotosServiceException,
     PhotosSharedAlbumCopyError,
 )
@@ -702,3 +704,98 @@ def test_add_photos_shares_one_deadline_across_jobs(monkeypatch: Any) -> None:
     with pytest.raises(PhotosApiError, match="did not finish"):
         album.add_photos(photos, timeout=5, interval=1)
     assert sleeps["n"] == 5
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [PhotosApiError("refused", status=503), PhotosRateLimited("refused")],
+)
+def test_add_photos_can_resume_when_a_later_job_does_not_start(
+    refusal: PhotosServiceException,
+) -> None:
+    """A refused second job still gives the batch id; a retry copies the rest."""
+    service = _service()
+    client = MagicMock(spec=PhotosCloudKitClient)
+    client.start_copy_records.side_effect = ["job-root", refusal, "job-shared"]
+    client.copy_records_status.return_value = _status("COMPLETED", jobID="job-shared")
+    client.modify.return_value = _ok_modify()
+
+    def lookup(*, record_names: list[str], zone_id: Any) -> CKLookupResponse:
+        batch_id = client.start_copy_records.call_args.args[0]["batchId"]
+        records = [_album_asset("A", batch_id)] if "A" in record_names else []
+        return CKLookupResponse.model_validate({"records": records})
+
+    client.lookup.side_effect = lookup
+    album = _library(service, ALBUM_ZONE, "shared-album", client)
+    root = _library(service, ROOT_ZONE, "private")
+    shared = _library(service, SHARED_ZONE, "shared-library")
+    photos = [_photo(service, root, "A"), _photo(service, shared, "B")]
+
+    with pytest.raises(PhotosSharedAlbumCopyError, match="refused") as exc_info:
+        album.add_photos(photos)
+    err = exc_info.value
+    assert err.__cause__ is refusal
+    assert err.copied == ["A"]
+    assert not err.statuses
+    client.modify.assert_not_called()
+
+    album.add_photos(photos, batch_id=err.batch_id)
+    payload = client.start_copy_records.call_args.args[0]
+    assert payload["batchId"] == err.batch_id
+    assert payload["includeRecords"] == ["B"]
+    client.modify.assert_called_once()
+
+
+def test_add_photos_keeps_the_batch_id_when_the_album_cannot_be_read() -> None:
+    """Losing the connection at the post must not hide the batch id."""
+    service = _service()
+    client = MagicMock(spec=PhotosCloudKitClient)
+    client.start_copy_records.return_value = "job"
+    client.copy_records_status.return_value = _status("COMPLETED")
+    client.lookup.side_effect = PhotosApiError("offline")
+    album = _library(service, ALBUM_ZONE, "shared-album", client)
+    photo = _photo(service, _library(service, ROOT_ZONE, "private"), "A")
+
+    with pytest.raises(PhotosSharedAlbumCopyError, match="offline") as exc_info:
+        album.add_photos([photo])
+    err = exc_info.value
+    assert err.batch_id == client.start_copy_records.call_args.args[0]["batchId"]
+    assert [status.status for status in err.statuses] == ["COMPLETED"]
+    assert not err.copied
+
+
+def test_add_photos_names_the_private_library_owner() -> None:
+    """The private zone is sent with its owner, without which iCloud answers 500."""
+    service = _service()
+    source_client = MagicMock(spec=PhotosCloudKitClient)
+    source_client.zones_list.return_value = CKZoneListResponse.model_validate({
+        "zones": [{"zoneID": ALBUM_ZONE}, {"zoneID": ROOT_ZONE}]
+    })
+    client = MagicMock(spec=PhotosCloudKitClient)
+    client.start_copy_records.return_value = "job"
+    client.copy_records_status.return_value = _status("COMPLETED")
+    client.lookup.return_value = CKLookupResponse(records=[])
+    client.modify.return_value = _ok_modify()
+    root = _library(service, PRIMARY_ZONE, "private", source_client)
+    album = _library(service, ALBUM_ZONE, "shared-album", client)
+
+    album.add_photos([_photo(service, root, "A"), _photo(service, root, "B")])
+
+    payload = client.start_copy_records.call_args.args[0]
+    assert payload["sourceZoneID"] == ROOT_ZONE
+    source_client.zones_list.assert_called_once_with()
+
+
+def test_add_photos_needs_the_private_library_owner() -> None:
+    """Nothing is copied when the source zone's owner cannot be found."""
+    service = _service()
+    source_client = MagicMock(spec=PhotosCloudKitClient)
+    source_client.zones_list.return_value = CKZoneListResponse(zones=[])
+    client = MagicMock(spec=PhotosCloudKitClient)
+    root = _library(service, PRIMARY_ZONE, "private", source_client)
+    album = _library(service, ALBUM_ZONE, "shared-album", client)
+    photos = [_photo(service, root, "A")]
+
+    with pytest.raises(PhotosApiError, match="No owner found"):
+        album.add_photos(photos)
+    client.start_copy_records.assert_not_called()
