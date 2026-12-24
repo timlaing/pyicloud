@@ -2490,17 +2490,28 @@ class PhotoAsset:
         master, asset = pair
         candidate = PhotoAsset(self._service, master, asset, library=library)
         fresh_url = candidate.download_url(version)
-        if not fresh_url or fresh_url == url:
+        requested = self.resources.get(version)
+        fresh_requested = candidate.resources.get(version)
+        if (
+            requested is None
+            or fresh_requested is None
+            or not fresh_url
+            or fresh_url == url
+            or replace(requested, url=fresh_url) != fresh_requested
+        ):
             return None
         # Sync may already hold resource metadata from before the refresh.
-        # Do not silently substitute a different rendition or filename.
-        for key, resource in self.resources.items():
+        # Renew URLs for unchanged renditions, but keep cached metadata for a
+        # missing or changed unrelated rendition instead of substituting a
+        # different rendition or blocking the requested download.
+        resources = dict(self.resources)
+        for key, resource in resources.items():
             fresh = candidate.resources.get(key)
-            if fresh is None or replace(resource, url=fresh.url) != fresh:
-                return None
+            if fresh is not None and replace(resource, url=fresh.url) == fresh:
+                resources[key] = fresh
         self._master_record = master
         self._asset_record = asset
-        self._resources = candidate.resources
+        self._resources = resources
         return fresh_url
 
     def _download_record_pair(

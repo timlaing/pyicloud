@@ -689,6 +689,21 @@ def _download_fields(url: str) -> dict[str, Any]:
     }
 
 
+def _thumb_fields(
+    url: str, *, size: int = 4, checksum: str = "thumb-checksum"
+) -> dict[str, Any]:
+    return {
+        "resJPEGThumbWidth": {"type": "INT64", "value": 1},
+        "resJPEGThumbHeight": {"type": "INT64", "value": 1},
+        "resJPEGThumbFileType": {"type": "STRING", "value": "public.jpeg"},
+        "resJPEGThumbFingerprint": {"type": "STRING", "value": checksum},
+        "resJPEGThumbRes": {
+            "type": "ASSETID",
+            "value": {"size": size, "downloadURL": url},
+        },
+    }
+
+
 def _expired_download_case(
     *, zone_id: dict[str, str] | None = None
 ) -> tuple[PhotoAsset, Any, Any, CKRecord, CKRecord]:
@@ -819,7 +834,6 @@ def test_expired_download_retry_failure_is_bounded(status: int) -> None:
         "old-url",
         "missing-url",
         "changed-size",
-        "missing-other-resource",
     ],
 )
 def test_expired_download_rejects_unusable_refresh(case: str) -> None:
@@ -874,10 +888,6 @@ def test_expired_download_rejects_unusable_refresh(case: str) -> None:
         del master.fields["resOriginalRes"]
     elif case == "changed-size":
         master.fields.get_value("resOriginalRes").size = 99
-    else:
-        photo.resources["thumb"] = PhotoResource(
-            "thumb", "photo.jpg", "https://cdn.example.com/thumb.jpg", 1, None
-        )
     lookup.lookup.return_value = CKLookupResponse.model_validate({"records": records})
     old_master = photo.master_record
     old_asset = photo.asset_record
@@ -889,6 +899,38 @@ def test_expired_download_rejects_unusable_refresh(case: str) -> None:
     assert photo.download_url() == _OLD_DOWNLOAD
     download.download_asset_bytes.assert_called_once_with(_OLD_DOWNLOAD)
     lookup.lookup.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["missing", "changed"])
+def test_expired_download_ignores_unrelated_rendition_change(case: str) -> None:
+    """A missing or changed unrelated rendition must not block the requested URL."""
+    photo, download, lookup, master, asset = _expired_download_case()
+    thumb_url = "https://cdn.example.com/old-thumb.jpg"
+    photo.master_record.fields.update(
+        _ck_record("CPLMaster", "master-1", _thumb_fields(thumb_url)).fields
+    )
+    if case == "missing":
+        for key in list(master.fields):
+            if key.startswith("resJPEGThumb"):
+                del master.fields[key]
+    else:
+        master.fields.update(
+            _ck_record(
+                "CPLMaster",
+                "master-1",
+                _thumb_fields(thumb_url, size=99, checksum="new-thumb-checksum"),
+            ).fields
+        )
+    lookup.lookup.return_value = CKLookupResponse(records=[asset, master])
+    original_thumb = photo.resources["thumb"]
+    assert photo.download() == b"photo bytes"
+    assert photo.download_url() == _NEW_DOWNLOAD
+    assert [call.args[0] for call in download.download_asset_bytes.call_args_list] == [
+        _OLD_DOWNLOAD,
+        _NEW_DOWNLOAD,
+    ]
+    # Sync's cached metadata for the unrelated rendition is never substituted.
+    assert photo.resources["thumb"] == original_thumb
 
 
 def test_expired_download_propagates_lookup_rate_limit() -> None:
