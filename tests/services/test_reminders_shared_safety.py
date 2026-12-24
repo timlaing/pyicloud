@@ -24,6 +24,7 @@ from pyicloud.exceptions import (
     PyiCloudConnectionException,
 )
 from pyicloud.services.reminders import RemindersService
+from pyicloud.services.reminders._reads import RemindersReadAPI
 from pyicloud.services.reminders.exceptions import RemindersApiError, RemindersAuthError
 from pyicloud.services.reminders.models import Hashtag, Reminder, RemindersList
 
@@ -52,8 +53,11 @@ def changes(records: list[CKRecord | CKErrorItem]) -> CKZoneChangesResponse:
 
 
 @pytest.fixture(name="service")
-def service_fixture() -> Any:
+def service_fixture(monkeypatch: pytest.MonkeyPatch) -> Any:
     """An entirely mocked private/shared transport with a valid private list."""
+    # Private lists come from the changes feed here; the list query is
+    # covered in test_reminders_list_query.py.
+    monkeypatch.setattr(RemindersReadAPI, "_private_list_query", lambda self: None)
     svc = RemindersService("https://example.invalid", MagicMock(), {})
     svc._raw = MagicMock()
     svc._raw.changes.return_value = changes([list_record("List/PRIVATE")])

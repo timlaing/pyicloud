@@ -53,6 +53,7 @@ from pyicloud.services.reminders._protocol import (
 from pyicloud.services.reminders._protocol import (
     _generate_resolution_token_map as generate_resolution_token_map,
 )
+from pyicloud.services.reminders._reads import RemindersReadAPI
 from pyicloud.services.reminders.client import (
     CloudKitRemindersClient,
     RemindersApiError,
@@ -3035,6 +3036,11 @@ class TestAdditionalWriteApis:
 
 class TestReminderReadPaths:
     """Validate reminders() and list_reminders() query behavior."""
+
+    @pytest.fixture(autouse=True)
+    def _lists_from_changes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Private lists come from the changes feed in these tests."""
+        monkeypatch.setattr(RemindersReadAPI, "_private_list_query", lambda self: None)
 
     LIST_A = "List/LIST-A"
     LIST_B = "List/LIST-B"

@@ -24,6 +24,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   whole `ResolutionTokenMap`, so tokens such as `dueDate`, `titleDocument`, and
   `hashtagIDs` were lost; they now bump only their own token on top of the
   server's current map, as hashtag links already did.
+- Find private Reminders lists with a query instead of replaying the zone's
+  whole change history: `RemindersService.lists()`, and `list_reminders()` with
+  a list ID string, went from about 45 seconds to under a second on a
+  long-used account. The changes feed remains the fallback.
 
 ### Documentation
 
