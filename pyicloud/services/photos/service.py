@@ -1289,62 +1289,24 @@ class PhotoLibrary(BasePhotoLibrary):
                 "Photos can only be added this way to a shared album library"
             )
         client = self._require_typed_client("Shared album writes")
-        by_zone: dict[str, tuple[dict[str, str], list[str]]] = {}
-        for photo in photos:
-            source = photo._library  # pylint: disable=protected-access
-            if source is None or photo._service is not self.service:  # pylint: disable=protected-access
-                raise PhotosServiceException(
-                    f"Photo {photo.id} does not come from this account's libraries"
-                )
-            zone = dict(source.zone_id)
-            entry = by_zone.setdefault(zone["zoneName"], (zone, []))
-            if photo.id not in entry[1]:
-                entry[1].append(photo.id)
+        by_zone = self._group_photos_by_zone(photos, self.service)
         if not by_zone:
             return []
         wanted = [name for _, names in by_zone.values() for name in names]
 
         resuming = batch_id is not None
         batch_id = batch_id if batch_id is not None else str(uuid.uuid4()).upper()
-        # Skip assets that already reached the album in this batch, e.g. on a
-        # retry after a post failure.
         if resuming:
             already = self._copied_in_batch(client, wanted, batch_id)
-            for zone_name in list(by_zone):
-                _, names = by_zone[zone_name]
-                remaining = [name for name in names if name not in already]
-                if remaining:
-                    by_zone[zone_name] = (by_zone[zone_name][0], remaining)
-                else:
-                    del by_zone[zone_name]
-            if not by_zone:
-                # Everything is already copied; fall through to post/idempotency.
-                pass
+            by_zone = self._drop_copied_zones(by_zone, already)
         if not by_zone:
             statuses: list[PhotosCopyJobStatus] = []
         else:
-            job_ids: list[str] = []
-            for zone_name, (source_zone, record_names) in by_zone.items():
-                payload: dict[str, Any] = {
-                    "sourceZoneID": source_zone,
-                    "targetZoneID": dict(self.zone_id),
-                    "targetShareName": ZONE_SHARE_RECORD_NAME,
-                    "batchId": batch_id,
-                    "includeRecords": record_names,
-                }
-                if _is_shared_library_zone_name(zone_name):
-                    payload["sourceShareName"] = ZONE_SHARE_RECORD_NAME
-                job_ids.append(client.start_copy_records(payload))
-
+            job_ids = self._start_copy_jobs(client, by_zone, batch_id)
             deadline = time.monotonic() + max(timeout, 0.0)
             statuses = []
             try:
-                for job_id in job_ids:
-                    statuses.append(
-                        self._wait_for_copy_job(
-                            client, job_id, deadline=deadline, interval=interval
-                        )
-                    )
+                self._run_copy_jobs(client, job_ids, deadline, interval, statuses)
             except PhotosApiError as exc:
                 raise self._partial_failure(
                     str(exc), client, batch_id, wanted, statuses, payload=exc.payload
@@ -1353,9 +1315,6 @@ class PhotoLibrary(BasePhotoLibrary):
                 (status for status in statuses if not status.is_success), None
             )
             if failed is not None:
-                # iCloud can report a job FAILED (ATOMIC_ERROR) after copying every
-                # asset, as seen with a shared album that has several participants.
-                # What counts is whether this batch reached the album.
                 copied = self._copied_in_batch(client, wanted, batch_id)
                 if copied != set(wanted):
                     raise self._partial_failure(
@@ -1381,6 +1340,75 @@ class PhotoLibrary(BasePhotoLibrary):
                 copied=sorted(copied_now),
             ) from exc
         return statuses
+
+    def _group_photos_by_zone(
+        self,
+        photos: Iterable[PhotoAsset],
+        service: Any,
+    ) -> dict[str, tuple[dict[str, str], list[str]]]:
+        """Group photos by source zone, validating their origin."""
+        by_zone: dict[str, tuple[dict[str, str], list[str]]] = {}
+        for photo in photos:
+            source = photo._library  # pylint: disable=protected-access
+            if source is None or photo._service is not service:  # pylint: disable=protected-access
+                raise PhotosServiceException(
+                    f"Photo {photo.id} does not come from this account's libraries"
+                )
+            zone = dict(source.zone_id)
+            entry = by_zone.setdefault(zone["zoneName"], (zone, []))
+            if photo.id not in entry[1]:
+                entry[1].append(photo.id)
+        return by_zone
+
+    @staticmethod
+    def _drop_copied_zones(
+        by_zone: dict[str, tuple[dict[str, str], list[str]]],
+        already: set[str],
+    ) -> dict[str, tuple[dict[str, str], list[str]]]:
+        """Drop zones whose photos all reached the album in an earlier batch."""
+        result: dict[str, tuple[dict[str, str], list[str]]] = {}
+        for zone_name, (zone, names) in by_zone.items():
+            remaining = [name for name in names if name not in already]
+            if remaining:
+                result[zone_name] = (zone, remaining)
+        return result
+
+    def _start_copy_jobs(
+        self,
+        client: PhotosCloudKitClient,
+        by_zone: dict[str, tuple[dict[str, str], list[str]]],
+        batch_id: str,
+    ) -> list[str]:
+        """Start one copy job per source zone, sharing ``batch_id``."""
+        job_ids: list[str] = []
+        for zone_name, (source_zone, record_names) in by_zone.items():
+            payload: dict[str, Any] = {
+                "sourceZoneID": source_zone,
+                "targetZoneID": dict(self.zone_id),
+                "targetShareName": ZONE_SHARE_RECORD_NAME,
+                "batchId": batch_id,
+                "includeRecords": record_names,
+            }
+            if _is_shared_library_zone_name(zone_name):
+                payload["sourceShareName"] = ZONE_SHARE_RECORD_NAME
+            job_ids.append(client.start_copy_records(payload))
+        return job_ids
+
+    def _run_copy_jobs(
+        self,
+        client: PhotosCloudKitClient,
+        job_ids: list[str],
+        deadline: float,
+        interval: float,
+        statuses: list[PhotosCopyJobStatus],
+    ) -> None:
+        """Wait for every copy job, appending statuses and raising on failure."""
+        for job_id in job_ids:
+            statuses.append(
+                self._wait_for_copy_job(
+                    client, job_id, deadline=deadline, interval=interval
+                )
+            )
 
     def _partial_failure(
         self,
