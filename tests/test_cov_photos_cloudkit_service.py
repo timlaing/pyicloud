@@ -936,8 +936,8 @@ def test_expired_download_ignores_unrelated_rendition_change(case: str) -> None:
     assert photo.resources["thumb"] == original_thumb
 
 
-def test_expired_download_does_not_expand_resources_during_sync() -> None:
-    """A refresh must not make a previously unusable rendition appear mid-pass."""
+def test_expired_download_signals_companion_refresh_for_sync() -> None:
+    """A refreshed companion increments the generation that defers sync deletion."""
     photo, _, lookup, master, asset = _expired_download_case()
     photo.master_record.fields.update(
         _ck_record("CPLMaster", "master-1", _thumb_fields("")).fields
@@ -948,9 +948,11 @@ def test_expired_download_does_not_expand_resources_during_sync() -> None:
     )
     lookup.lookup.return_value = CKLookupResponse(records=[asset, master])
     assert photo.download_url("thumb") == ""
+    assert photo._download_refreshes == 0
     assert photo.download() == b"photo bytes"
     assert photo.download_url() == _NEW_DOWNLOAD
-    assert photo.download_url("thumb") == ""
+    assert photo.download_url("thumb") == thumb_fresh_url
+    assert photo._download_refreshes == 1
 
 
 @pytest.mark.parametrize("retry_fails", [False, True])
