@@ -1000,6 +1000,67 @@ def test_run_photo_sync_keep_icloud_recent_days_deletes_old_remote_assets() -> N
         temp_dir.rmdir()
 
 
+def test_run_photo_sync_defers_deletion_when_download_refreshes() -> None:
+    """A refreshed companion must be confirmed locally before remote deletion."""
+
+    class _RefreshingAsset(DummyAsset):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._download_refreshes = 0
+            self._refreshed = False
+
+        def download(self, version: str = "original", **kwargs: Any) -> bytes:
+            data = super().download(version, **kwargs)
+            if not self._refreshed:
+                self._refreshed = True
+                self._download_refreshes += 1
+                self.resources["original_video"] = PhotoResource(
+                    key="original_video",
+                    filename=self.filename,
+                    url="https://example.com/asset-old/video",
+                    size=len(b"video"),
+                    type="com.apple.quicktime-movie",
+                )
+            return data
+
+    asset = _RefreshingAsset(
+        "asset-old",
+        "old.jpg",
+        added_days_ago=10,
+        is_live_photo=True,
+        payloads={"original_video": b"video"},
+    )
+    service = DummyService(DummyAlbum("All Photos", [asset]), cursor="cursor-refresh")
+    temp_dir = Path(tempfile.mkdtemp(prefix="photos-sync-refresh-", dir=TEST_BASE))
+    try:
+        output_dir = temp_dir / "output"
+        state_dir = temp_dir / "state"
+        options = PhotoSyncOptions(
+            directory=output_dir,
+            state_dir=state_dir,
+            keep_icloud_recent_days=0,
+        )
+        first = run_photo_sync(service, options)
+        assert first.downloaded_count == 1
+        assert asset._download_refreshes == 1
+        assert asset.deleted is False
+        assert first.deleted_count == 0
+
+        # Next pass sees the refreshed companion and confirms both locally.
+        second = run_photo_sync(service, options)
+        assert second.downloaded_count == 1
+        assert asset.downloaded_versions == ["original", "original_video"]
+        assert asset.deleted is True
+        assert second.deleted_count == 1
+    finally:
+        for path in sorted(temp_dir.rglob("*"), reverse=True):
+            if path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                path.rmdir()
+        temp_dir.rmdir()
+
+
 def test_run_photo_sync_recent_uses_asset_date_when_added_date_missing() -> None:
     """Recent filtering should fall back to asset_date when added_date is missing."""
 

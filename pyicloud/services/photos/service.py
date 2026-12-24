@@ -2788,6 +2788,7 @@ class PhotoAsset:
         self._master_record = master_record
         self._asset_record = asset_record
         self._resources: dict[str, PhotoResource] | None = None
+        self._download_refreshes = 0
         self._library: PhotoLibrary | None = library
 
     @property
@@ -3012,10 +3013,18 @@ class PhotoAsset:
             or replace(requested, url=fresh_url) != fresh_requested
         ):
             return None
-        # Leave the mutation records and unrelated renditions untouched: writes
-        # must retain the verified zone, and sync must not see new resources
-        # after selecting its downloads. Renew only the requested cache entry.
-        self.resources[version] = replace(requested, url=fresh_url)
+        # Leave the mutation records untouched so writes retain the verified
+        # zone. Renew matching resource URLs, including renditions that become
+        # usable, while preserving cached metadata for missing or changed ones.
+        # Sync uses _download_refreshes to defer deletion when this changes the
+        # selection after its downloads were chosen.
+        resources = dict(self.resources)
+        for key, resource in resources.items():
+            fresh = candidate.resources.get(key)
+            if fresh is not None and replace(resource, url=fresh.url) == fresh:
+                resources[key] = fresh
+        self._resources = resources
+        self._download_refreshes += 1
         return fresh_url
 
     def _download_record_pair(

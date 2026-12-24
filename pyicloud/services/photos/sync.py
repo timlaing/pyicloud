@@ -274,6 +274,7 @@ def run_photo_sync(  # noqa: S3776
             added_at = _asset_datetime(asset, "added_date", "asset_date")
             if cutoff is not None and (added_at is None or added_at < cutoff):
                 continue
+            refreshes_before = getattr(asset, "_download_refreshes", 0)
             resources = _select_resources(asset, options)
             if not resources:
                 continue
@@ -407,6 +408,11 @@ def run_photo_sync(  # noqa: S3776
                 result.downloaded_count += 1
                 asset_confirmed_local = True
 
+            if getattr(asset, "_download_refreshes", 0) != refreshes_before:
+                # A refreshed download can expose companion renditions that
+                # were absent from this pass's selection; defer remote deletion
+                # until a later pass confirms the refreshed selection.
+                asset_ready_for_delete = False
             if _should_delete_remote_asset(
                 asset=asset,
                 options=options,
