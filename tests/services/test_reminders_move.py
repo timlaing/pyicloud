@@ -868,3 +868,55 @@ def test_reconcile_move_rejects_a_late_subtask_with_a_source_parent() -> None:
         svc.reconcile_move(reminder, SOURCE, target, [parent])
 
     raw.modify.assert_not_called()
+
+
+def test_reconcile_move_rejects_a_deleted_target_list() -> None:
+    """A target soft-deleted before recovery cannot receive late subtasks."""
+    late = _reminder_record("Reminder/LATE", parent="Reminder/R")
+    svc, raw = _service(
+        _reminder_record("Reminder/R", list_id=TARGET),
+        late,
+        _list_record(SOURCE, "title"),
+        _list_record(TARGET, "title", Deleted={"type": "INT64", "value": 1}),
+    )
+    _list_queries(raw, [late])
+    reminder = _reminder()
+    reminder.list_id = TARGET
+    target = _target()
+
+    with pytest.raises(ValueError, match="it is a deleted list"):
+        svc.reconcile_move(reminder, SOURCE, target)
+
+    raw.modify.assert_not_called()
+
+
+def test_reconcile_move_uses_the_reminder_route_for_string_ids() -> None:
+    """Recovery interprets string IDs in the moved reminder's own zone."""
+    svc = RemindersService("https://ckdatabasews.icloud.com", MagicMock(), {})
+    shared_raw = _fake_raw(
+        _reminder_record("Reminder/R", list_id=TARGET),
+        _list_record(SOURCE, "title"),
+        _list_record(TARGET, "title"),
+    )
+    svc._shared_raw = shared_raw
+    private_raw = MagicMock()
+    svc._raw = private_raw
+    # An ambiguous cached private route must not redirect reconciliation.
+    svc._list_zones[(SOURCE, "private", "Reminders", None)] = RemindersList(
+        id=SOURCE, title="Private decoy"
+    )
+    svc._list_zones[(TARGET, "private", "Reminders", None)] = RemindersList(
+        id=TARGET, title="Private decoy"
+    )
+    reminder = _reminder(**SHARED_ROUTE)
+    reminder.list_id = TARGET
+
+    assert not svc.reconcile_move(reminder, SOURCE, TARGET)
+
+    assert shared_raw.query.call_args.kwargs["zone_id"].ownerRecordName == "OWNER"
+    private_raw.query.assert_not_called()
+    private_raw.modify.assert_not_called()
+
+    bad_target = _target()
+    with pytest.raises(ValueError, match="another zone"):
+        svc.reconcile_move(reminder, SOURCE, bad_target)
