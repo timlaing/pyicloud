@@ -283,20 +283,17 @@ class RemindersWriteAPI:
         token_field_name: str,
         raw_ids: list[str],
     ) -> CKModifyOperation:
-        """Build a Reminder update operation for an ID-list field."""
+        """Build a Reminder update operation for an ID-list field.
+
+        The server's current ResolutionTokenMap is read and only the tokens of
+        the written fields are bumped, so the other fields' tokens (due date,
+        title, hashtags, ...) survive the write.
+        """
         now_ms = int(time.time() * 1000)
-        modified_fields = [token_field_name, "lastModifiedDate"]
         reminder_record_name = self._reminder_record_name(reminder.id)
-        if field_name == "HashtagIDs":
-            current_fields = self._lookup_current_fields(reminder_record_name)
-            token_map = _merge_resolution_token_map(
-                current_fields.get_value("ResolutionTokenMap")
-                if current_fields is not None
-                else None,
-                modified_fields,
-            )
-        else:
-            token_map = _generate_resolution_token_map(modified_fields)
+        token_map = self._merged_token_map(
+            reminder_record_name, [token_field_name, "lastModifiedDate"]
+        )
         return CKModifyOperation(
             operationType="update",
             record=self._write_record(
@@ -309,6 +306,16 @@ class RemindersWriteAPI:
                     "LastModifiedDate": {"type": "TIMESTAMP", "value": now_ms},
                 },
             ),
+        )
+
+    def _merged_token_map(self, record_name: str, fields_modified: list[str]) -> str:
+        """Return the server's ResolutionTokenMap with ``fields_modified`` bumped."""
+        current_fields = self._lookup_current_fields(record_name)
+        return _merge_resolution_token_map(
+            current_fields.get_value("ResolutionTokenMap")
+            if current_fields is not None
+            else None,
+            fields_modified,
         )
 
     def _submit_single_record_update(
@@ -1128,7 +1135,9 @@ class RemindersWriteAPI:
             _as_raw_id(x, "Alarm") for x in (reminder.alarm_ids or [])
         ]
         existing_alarm_ids.append(alarm_uuid)
-        token_map = _generate_resolution_token_map(["alarmIDs", "lastModifiedDate"])
+        token_map = self._merged_token_map(
+            reminder_record_name, ["alarmIDs", "lastModifiedDate"]
+        )
         reminder_op = CKModifyOperation(
             operationType="update",
             record=self._write_record(

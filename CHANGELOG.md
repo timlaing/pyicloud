@@ -19,6 +19,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   selectors when creating a rule. CloudKit rejected the `EMPTY_LIST` and
   `INT64_LIST` values written since 2026.12.1 with `BAD_REQUEST`, so
   `create_recurrence_rule()` failed for every rule, including plain daily ones.
+- Keep a reminder's other resolution tokens when linking or unlinking a
+  recurrence rule, attachment, or location alarm. These writes replaced the
+  whole `ResolutionTokenMap`, so tokens such as `dueDate`, `titleDocument`, and
+  `hashtagIDs` were lost; they now bump only their own token on top of the
+  server's current map, as hashtag links already did.
 
 ### Documentation
 
