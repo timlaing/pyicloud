@@ -25,6 +25,7 @@ from .exceptions import (
     PhotosAuthError,
     PhotosRateLimited,
     PhotosServiceException,
+    PhotosSharedAlbumCopyError,
     PhotosZoneNotFoundError,
 )
 from .mappers import record_change_tag
@@ -98,6 +99,7 @@ __all__ = [
     "PhotosRateLimited",
     "PhotosService",
     "PhotosServiceException",
+    "PhotosSharedAlbumCopyError",
     "PhotosUploadResponse",
     "PhotosZoneNotFoundError",
     "SQLitePhotoSyncState",

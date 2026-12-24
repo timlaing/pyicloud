@@ -1,9 +1,10 @@
 """Tests for adding library photos to new-style shared albums."""
 
-# pylint: disable=protected-access
+# pylint: disable=protected-access,unused-argument
 
 from __future__ import annotations
 
+import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +23,7 @@ from pyicloud.services.photos.constants import SmartAlbumEnum
 from pyicloud.services.photos.exceptions import (
     PhotosApiError,
     PhotosServiceException,
+    PhotosSharedAlbumCopyError,
 )
 from pyicloud.services.photos.models import PhotosCopyJobStatus
 from pyicloud.services.photos.service import (
@@ -162,7 +164,8 @@ def test_copy_records_status_parses_the_job() -> None:
         {"jobID": "job-1"},
         headers={CONTENT_TYPE: CONTENT_TYPE_TEXT},
     )
-    assert status.is_finished and status.is_success
+    assert status.is_finished
+    assert status.is_success
     assert status.itemsProcessed == 3
 
 
@@ -322,7 +325,7 @@ def test_add_photos_with_nothing_to_add_does_nothing() -> None:
     client = MagicMock(spec=PhotosCloudKitClient)
     album = _library(_service(), ALBUM_ZONE, "shared-album", client)
 
-    assert album.add_photos([]) == []
+    assert not album.add_photos([])
     client.start_copy_records.assert_not_called()
     client.modify.assert_not_called()
 
@@ -385,8 +388,9 @@ def test_add_photos_raises_when_the_copy_fails(
     album = _library(service, ALBUM_ZONE, "shared-album", client)
     root = _library(service, ROOT_ZONE, "private")
 
+    photo = _photo(service, root, "A")
     with pytest.raises(PhotosApiError, match=message):
-        album.add_photos([_photo(service, root, "A")])
+        album.add_photos([photo])
     client.modify.assert_not_called()
 
 
@@ -430,9 +434,10 @@ def test_add_photos_checks_the_album_when_a_job_reports_failure(
     root = _library(service, ROOT_ZONE, "private")
 
     def lookup(*, record_names: list[str], zone_id: Any) -> CKLookupResponse:
-        assert record_names == ["A", "B"]
         assert zone_id.zoneName == ALBUM_ZONE["zoneName"]
         batch_id = client.start_copy_records.call_args.args[0]["batchId"]
+        if record_names != ["A", "B"]:
+            return CKLookupResponse.model_validate({"records": []})
         records = {
             "this-batch": [_album_asset("A", batch_id), _album_asset("B", batch_id)],
             "other-batch": [_album_asset("A", batch_id), _album_asset("B", "OLD")],
@@ -476,7 +481,8 @@ def test_copy_records_status_reads_a_failed_job_from_an_http_error() -> None:
 
     status = client.copy_records_status("job-1")
 
-    assert status.is_finished and not status.is_success
+    assert status.is_finished
+    assert not status.is_success
     assert status.serverErrorCode == "ATOMIC_ERROR"
 
 
@@ -501,8 +507,9 @@ def test_add_photos_raises_when_the_copy_does_not_finish() -> None:
     album = _library(service, ALBUM_ZONE, "shared-album", client)
     root = _library(service, ROOT_ZONE, "private")
 
+    photo = _photo(service, root, "A")
     with pytest.raises(PhotosApiError, match="did not finish"):
-        album.add_photos([_photo(service, root, "A")], timeout=0)
+        album.add_photos([photo], timeout=0)
     client.modify.assert_not_called()
 
 
@@ -519,6 +526,179 @@ def test_add_photos_raises_when_the_post_is_rejected() -> None:
     album = _library(service, ALBUM_ZONE, "shared-album", client)
     root = _library(service, ROOT_ZONE, "private")
 
+    photo = _photo(service, root, "A")
     with pytest.raises(PhotosApiError, match="post .* was rejected"):
-        album.add_photos([_photo(service, root, "A")])
+        album.add_photos([photo])
     assert isinstance(client.modify.return_value.records[0], CKErrorItem)
+
+
+# Retry / partial result ---------------------------------------------------
+
+
+def test_add_photos_retries_a_rejected_post_without_recopying() -> None:
+    """A rejected post can be retried with the same batch id, no second copy."""
+    service = _service()
+    client = MagicMock(spec=PhotosCloudKitClient)
+    client.start_copy_records.return_value = "job"
+    client.copy_records_status.return_value = _status("COMPLETED")
+    client.modify.side_effect = [
+        CKModifyResponse.model_validate({
+            "records": [{"recordName": "B", "serverErrorCode": "CONFLICT"}]
+        }),
+        _ok_modify(),
+    ]
+    album = _library(service, ALBUM_ZONE, "shared-album", client)
+    root = _library(service, ROOT_ZONE, "private")
+    photo = _photo(service, root, "A")
+
+    def lookup(*, record_names: list[str], zone_id: Any) -> CKLookupResponse:
+        batch_id = client.start_copy_records.call_args.args[0]["batchId"]
+        if record_names == ["A"]:
+            return CKLookupResponse.model_validate({
+                "records": [_album_asset("A", batch_id)]
+            })
+        return CKLookupResponse.model_validate({"records": []})
+
+    client.lookup.side_effect = lookup
+
+    with pytest.raises(
+        PhotosSharedAlbumCopyError, match="post .* was rejected"
+    ) as exc_info:
+        album.add_photos([photo])
+    err = exc_info.value
+    assert err.copied == ["A"]
+    assert err.statuses
+    assert err.statuses[0].status == "COMPLETED"
+    assert client.start_copy_records.call_count == 1
+
+    statuses = album.add_photos([photo], batch_id=err.batch_id)
+    assert not statuses
+    assert client.start_copy_records.call_count == 1
+    assert client.modify.call_count == 2
+
+
+def test_add_photos_retry_skips_post_already_created() -> None:
+    """A retry finds a post created by an earlier attempt and posts nothing."""
+    service = _service()
+    client = MagicMock(spec=PhotosCloudKitClient)
+    client.start_copy_records.return_value = "job"
+    client.copy_records_status.return_value = _status("COMPLETED")
+
+    modify_calls = {"n": 0}
+
+    def modify_side_effect(*args: Any, **kwargs: Any) -> CKModifyResponse:
+        modify_calls["n"] += 1
+        if modify_calls["n"] == 1:
+            raise PhotosApiError("boom", status=500)
+        return _ok_modify()
+
+    client.modify.side_effect = modify_side_effect
+
+    album = _library(service, ALBUM_ZONE, "shared-album", client)
+    root = _library(service, ROOT_ZONE, "private")
+    photo = _photo(service, root, "A")
+
+    def lookup(*, record_names: list[str], zone_id: Any) -> CKLookupResponse:
+        batch_id = client.start_copy_records.call_args.args[0]["batchId"]
+        if record_names == ["A"]:
+            return CKLookupResponse.model_validate({
+                "records": [_album_asset("A", batch_id)]
+            })
+        if modify_calls["n"] >= 1:
+            return CKLookupResponse.model_validate({
+                "records": [
+                    {
+                        "recordName": batch_id,
+                        "recordType": "CPLPost",
+                        "fields": {},
+                    }
+                ]
+            })
+        return CKLookupResponse.model_validate({"records": []})
+
+    client.lookup.side_effect = lookup
+
+    with pytest.raises(PhotosSharedAlbumCopyError):
+        album.add_photos([photo])
+    assert client.modify.call_count == 1
+
+    statuses = album.add_photos(
+        [photo], batch_id=client.start_copy_records.call_args.args[0]["batchId"]
+    )
+    assert not statuses
+    assert client.modify.call_count == 1
+
+
+def test_add_photos_reports_partial_result_when_a_later_job_fails() -> None:
+    """A failed later job leaves the earlier job's status and copied ids."""
+    service = _service()
+    client = MagicMock(spec=PhotosCloudKitClient)
+    client.start_copy_records.side_effect = ["job-root", "job-shared"]
+    client.copy_records_status.side_effect = [
+        _status("COMPLETED", jobID="job-root"),
+        _status("FAILED", jobID="job-shared", serverErrorCode="QUOTA"),
+    ]
+
+    def lookup(*, record_names: list[str], zone_id: Any) -> CKLookupResponse:
+        batch_id = client.start_copy_records.call_args.args[0]["batchId"]
+        records: list[Any] = []
+        if "A" in record_names:
+            records.append(_album_asset("A", batch_id))
+        if "B" in record_names:
+            records.append({"recordName": "B", "serverErrorCode": "NOT_FOUND"})
+        return CKLookupResponse.model_validate({"records": records})
+
+    client.lookup.side_effect = lookup
+
+    album = _library(service, ALBUM_ZONE, "shared-album", client)
+    root = _library(service, ROOT_ZONE, "private")
+    shared = _library(service, SHARED_ZONE, "shared-library")
+    photos = [_photo(service, root, "A"), _photo(service, shared, "B")]
+
+    with pytest.raises(PhotosSharedAlbumCopyError) as exc_info:
+        album.add_photos(photos)
+    err = exc_info.value
+    assert [status.jobID for status in err.statuses] == ["job-root", "job-shared"]
+    assert err.copied == ["A"]
+    client.modify.assert_not_called()
+
+
+def test_add_photos_shares_one_deadline_across_jobs(monkeypatch: Any) -> None:
+    """A multi-library copy uses one deadline, not one per job."""
+    service = _service()
+    client = MagicMock(spec=PhotosCloudKitClient)
+    client.start_copy_records.side_effect = ["job-1", "job-2"]
+
+    job1_calls = {"n": 0}
+
+    def status(job_id: str) -> PhotosCopyJobStatus:
+        if job_id == "job-1":
+            job1_calls["n"] += 1
+            if job1_calls["n"] < 4:
+                return _status("IN_PROGRESS", jobID="job-1")
+            return _status("COMPLETED", jobID="job-1")
+        return _status("IN_PROGRESS", jobID="job-2")
+
+    client.copy_records_status.side_effect = status
+
+    now = {"t": 0.0}
+    sleeps = {"n": 0}
+
+    def fake_monotonic() -> float:
+        return now["t"]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps["n"] += 1
+        now["t"] += seconds
+
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+
+    album = _library(service, ALBUM_ZONE, "shared-album", client)
+    root = _library(service, ROOT_ZONE, "private")
+    shared = _library(service, SHARED_ZONE, "shared-library")
+    photos = [_photo(service, root, "A"), _photo(service, shared, "B")]
+
+    with pytest.raises(PhotosApiError, match="did not finish"):
+        album.add_photos(photos, timeout=5, interval=1)
+    assert sleeps["n"] == 5

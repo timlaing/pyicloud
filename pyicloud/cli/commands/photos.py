@@ -36,7 +36,11 @@ from pyicloud.cli.options import (
     store_command_options,
 )
 from pyicloud.cli.output import console_table, print_json_text, to_json_string
-from pyicloud.services.photos import PhotosServiceException, PhotoSyncOptions
+from pyicloud.services.photos import (
+    PhotosServiceException,
+    PhotosSharedAlbumCopyError,
+    PhotoSyncOptions,
+)
 from pyicloud.services.photos.constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
@@ -587,6 +591,11 @@ def photos_add_to_shared_album(
     library: str = typer.Option(
         "root", "--library", help="Library key the photos come from."
     ),
+    batch_id: str | None = typer.Option(
+        None,
+        "--batch-id",
+        help="Retry a partially applied batch id from a previous error.",
+    ),
     username: UsernameOption = None,
     session_dir: SessionDirOption = None,
     http_proxy: HttpProxyOption = None,
@@ -623,9 +632,15 @@ def photos_add_to_shared_album(
     try:
         statuses = service_call(
             "Photos",
-            lambda: target.add_photos(selected),
+            lambda: target.add_photos(selected, batch_id=batch_id),
             account_name=api.account_name,
         )
+    except PhotosSharedAlbumCopyError as err:
+        detail = (
+            f"{err} ({len(err.copied)} photo(s) already in the album; "
+            f"retry with --batch-id {err.batch_id})"
+        )
+        raise CLIAbort(detail) from err
     except PhotosServiceException as err:
         raise CLIAbort(str(err)) from err
     payload = {

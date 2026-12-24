@@ -60,6 +60,7 @@ from .exceptions import (
     PhotosApiError,
     PhotosRateLimited,
     PhotosServiceException,
+    PhotosSharedAlbumCopyError,
     PhotosZoneNotFoundError,
 )
 from .mappers import (
@@ -1262,6 +1263,7 @@ class PhotoLibrary(BasePhotoLibrary):
         *,
         timeout: float = SHARED_ALBUM_COPY_TIMEOUT,
         interval: float = SHARED_ALBUM_COPY_INTERVAL,
+        batch_id: str | None = None,
     ) -> list[PhotosCopyJobStatus]:
         """Add photos that are already in iCloud Photos to this shared album.
 
@@ -1269,8 +1271,17 @@ class PhotoLibrary(BasePhotoLibrary):
         does, so nothing is uploaded again. The photos are grouped by the
         library they come from, one copy job per library, and all of them are
         posted to the album as one batch. Waits up to ``timeout`` seconds for
-        the jobs and raises ``PhotosApiError`` if one does not finish, or fails
-        without its photos reaching the album.
+        the jobs and raises ``PhotosApiError`` (usually
+        ``PhotosSharedAlbumCopyError``) if one does not finish, or fails
+        without its photos reaching the album. The timeout is shared across the
+        whole batch, not per job.
+
+        ``batch_id`` lets a caller retry a partially applied batch without
+        starting a second copy or posting twice: pass the ``batch_id`` from a
+        raised ``PhotosSharedAlbumCopyError``. Asset ids already present in the
+        album for that batch are skipped. The raised error carries the
+        ``batch_id``, the completed job ``statuses`` and the ``copied`` asset
+        ids so callers can resume or report what happened.
         """
 
         if self.scope != "shared-album":
@@ -1291,39 +1302,111 @@ class PhotoLibrary(BasePhotoLibrary):
                 entry[1].append(photo.id)
         if not by_zone:
             return []
+        wanted = [name for _, names in by_zone.values() for name in names]
 
-        batch_id = str(uuid.uuid4()).upper()
-        job_ids = []
-        for zone_name, (source_zone, record_names) in by_zone.items():
-            payload: dict[str, Any] = {
-                "sourceZoneID": source_zone,
-                "targetZoneID": dict(self.zone_id),
-                "targetShareName": ZONE_SHARE_RECORD_NAME,
-                "batchId": batch_id,
-                "includeRecords": record_names,
-            }
-            if _is_shared_library_zone_name(zone_name):
-                payload["sourceShareName"] = ZONE_SHARE_RECORD_NAME
-            job_ids.append(client.start_copy_records(payload))
+        resuming = batch_id is not None
+        batch_id = batch_id if batch_id is not None else str(uuid.uuid4()).upper()
+        # Skip assets that already reached the album in this batch, e.g. on a
+        # retry after a post failure.
+        if resuming:
+            already = self._copied_in_batch(client, wanted, batch_id)
+            for zone_name in list(by_zone):
+                _, names = by_zone[zone_name]
+                remaining = [name for name in names if name not in already]
+                if remaining:
+                    by_zone[zone_name] = (by_zone[zone_name][0], remaining)
+                else:
+                    del by_zone[zone_name]
+            if not by_zone:
+                # Everything is already copied; fall through to post/idempotency.
+                pass
+        if not by_zone:
+            statuses: list[PhotosCopyJobStatus] = []
+        else:
+            job_ids: list[str] = []
+            for zone_name, (source_zone, record_names) in by_zone.items():
+                payload: dict[str, Any] = {
+                    "sourceZoneID": source_zone,
+                    "targetZoneID": dict(self.zone_id),
+                    "targetShareName": ZONE_SHARE_RECORD_NAME,
+                    "batchId": batch_id,
+                    "includeRecords": record_names,
+                }
+                if _is_shared_library_zone_name(zone_name):
+                    payload["sourceShareName"] = ZONE_SHARE_RECORD_NAME
+                job_ids.append(client.start_copy_records(payload))
 
-        statuses = [
-            self._wait_for_copy_job(client, job_id, timeout=timeout, interval=interval)
-            for job_id in job_ids
-        ]
-        failed = next((status for status in statuses if not status.is_success), None)
-        if failed is not None:
-            # iCloud can report a job FAILED (ATOMIC_ERROR) after copying every
-            # asset, as seen with a shared album that has several participants.
-            # What counts is whether this batch reached the album.
-            wanted = [name for _, names in by_zone.values() for name in names]
-            if self._copied_in_batch(client, wanted, batch_id) != set(wanted):
-                raise PhotosApiError(
-                    f"Photos copy job {failed.jobID} ended {failed.status}: "
-                    f"{failed.serverErrorCode or failed.reason or 'no reason'}",
-                    payload=failed.model_dump(mode="json"),
-                )
-        self._create_post(client, batch_id)
+            deadline = time.monotonic() + max(timeout, 0.0)
+            statuses = []
+            try:
+                for job_id in job_ids:
+                    statuses.append(
+                        self._wait_for_copy_job(
+                            client, job_id, deadline=deadline, interval=interval
+                        )
+                    )
+            except PhotosApiError as exc:
+                raise self._partial_failure(
+                    str(exc), client, batch_id, wanted, statuses, payload=exc.payload
+                ) from exc
+            failed = next(
+                (status for status in statuses if not status.is_success), None
+            )
+            if failed is not None:
+                # iCloud can report a job FAILED (ATOMIC_ERROR) after copying every
+                # asset, as seen with a shared album that has several participants.
+                # What counts is whether this batch reached the album.
+                copied = self._copied_in_batch(client, wanted, batch_id)
+                if copied != set(wanted):
+                    raise self._partial_failure(
+                        f"Photos copy job {failed.jobID} ended {failed.status}: "
+                        f"{failed.serverErrorCode or failed.reason or 'no reason'}",
+                        client,
+                        batch_id,
+                        wanted,
+                        statuses,
+                        payload=failed.model_dump(mode="json"),
+                    )
+        try:
+            self._create_post(client, batch_id)
+        except PhotosApiError as exc:
+            copied_now = self._copied_in_batch(client, wanted, batch_id)
+            raise self._partial_failure(
+                str(exc),
+                client,
+                batch_id,
+                wanted,
+                statuses,
+                payload=exc.payload,
+                copied=sorted(copied_now),
+            ) from exc
         return statuses
+
+    def _partial_failure(
+        self,
+        message: str,
+        client: PhotosCloudKitClient,
+        batch_id: str,
+        wanted: list[str],
+        statuses: list[PhotosCopyJobStatus],
+        *,
+        payload: object | None = None,
+        copied: list[str] | None = None,
+    ) -> PhotosSharedAlbumCopyError:
+        """Build a partial-failure error carrying the batch's state."""
+        if copied is None:
+            try:
+                confirmed = self._copied_in_batch(client, wanted, batch_id)
+            except PhotosApiError:
+                confirmed = set()
+            copied = [name for name in wanted if name in confirmed]
+        return PhotosSharedAlbumCopyError(
+            message,
+            batch_id=batch_id,
+            statuses=list(statuses),
+            copied=list(copied),
+            payload=payload,
+        )
 
     def _copied_in_batch(
         self, client: PhotosCloudKitClient, record_names: list[str], batch_id: str
@@ -1346,10 +1429,9 @@ class PhotoLibrary(BasePhotoLibrary):
         client: PhotosCloudKitClient,
         job_id: str,
         *,
-        timeout: float,
+        deadline: float,
         interval: float,
     ) -> PhotosCopyJobStatus:
-        deadline = time.monotonic() + max(timeout, 0.0)
         while True:
             status = client.copy_records_status(job_id)
             if status.is_finished:
@@ -1362,8 +1444,20 @@ class PhotoLibrary(BasePhotoLibrary):
             time.sleep(interval)
 
     def _create_post(self, client: PhotosCloudKitClient, batch_id: str) -> None:
-        """Record the batch as one post in the album's activity, as iCloud does."""
+        """Record the batch as one post in the album's activity, as iCloud does.
 
+        Idempotent: if a ``CPLPost`` for ``batch_id`` already exists in the
+        album (e.g. a previous attempt created it before a transport error),
+        nothing is created again.
+        """
+        lookup = client.lookup(
+            record_names=[batch_id], zone_id=CKZoneIDReq(**self.zone_id)
+        )
+        if any(
+            isinstance(record, CKRecord) and record.recordType == "CPLPost"
+            for record in lookup.records
+        ):
+            return
         operation = CKModifyOperation(
             operationType="create",
             record=CKWriteRecord(

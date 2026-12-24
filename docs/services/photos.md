@@ -297,11 +297,20 @@ To add photos that are already in iCloud Photos, from the private library or
 the Shared Library, call `add_photos` on the shared album. iCloud copies the
 assets server-side, as the iCloud Photos web client does, so nothing is
 uploaded again; the call waits for the copy jobs and then posts the batch to
-the album's activity. It returns one `PhotosCopyJobStatus` per source library
-and raises `PhotosApiError` if a job does not finish within `timeout` seconds
-(120 by default), or fails without its photos reaching the album. iCloud can
-report a job `FAILED` (`ATOMIC_ERROR`) after copying every photo to an album
-with several participants, so a failed job is checked against the album.
+the album's activity. It returns one `PhotosCopyJobStatus` per source library and raises
+`PhotosApiError` (usually `PhotosSharedAlbumCopyError`) if a job does not
+finish within `timeout` seconds (120 by default), or fails without its photos
+reaching the album. The timeout is shared across the whole batch, not per
+source library. iCloud can report a job `FAILED` (`ATOMIC_ERROR`) after
+copying every photo to an album with several participants, so a failed job is
+checked against the album.
+
+A failed call may have already copied some or all of the photos and may have
+created the album's activity post, so retrying blindly starts a new batch and
+can add a duplicate post. The raised error carries `batch_id`, the completed
+job `statuses` and the `copied` asset ids; pass `batch_id` back to
+`add_photos(..., batch_id=...)` to resume the same batch: already copied
+assets are skipped and an existing post is not created twice.
 
 ```pycon
 >>> album = next(

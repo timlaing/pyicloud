@@ -45,6 +45,9 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   `recordName` filter in a Shared Library, so the lookup fell back to paging
   every photo: about three minutes on a 10,000-item library, now a quarter of
   a second.
+- `PhotoLibrary.add_photos` now exposes partial progress (`batch_id`,
+  `statuses`, `copied`) on failure, retries a batch safely through
+  `batch_id=...`, and shares one timeout across the whole batch.
 
 ### Documentation
 

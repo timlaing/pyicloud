@@ -5270,7 +5270,9 @@ class FakeSharedAlbumLibrary:
         self.added: list[Any] = []
         self._error = error
 
-    def add_photos(self, photos: list[Any]) -> list[Any]:
+    def add_photos(  # pylint: disable=unused-argument
+        self, photos: list[Any], batch_id: str | None = None
+    ) -> list[Any]:
         """Record the photos, or fail like the service would."""
         if self._error is not None:
             raise self._error
