@@ -955,6 +955,33 @@ def test_expired_download_signals_companion_refresh_for_sync() -> None:
     assert photo._download_refreshes == 1
 
 
+@pytest.mark.parametrize("fresh_thumb_url", ["", None])
+def test_expired_download_preserves_usable_url_when_refresh_is_empty(
+    fresh_thumb_url: str | None,
+) -> None:
+    """An unrelated rendition without a refreshed URL must keep its cached URL."""
+    photo, download, lookup, master, asset = _expired_download_case()
+    thumb_url = "https://cdn.example.com/old-thumb.jpg"
+    photo.master_record.fields.update(
+        _ck_record("CPLMaster", "master-1", _thumb_fields(thumb_url)).fields
+    )
+    master.fields.update(
+        _ck_record(
+            "CPLMaster",
+            "master-1",
+            _thumb_fields(fresh_thumb_url),  # type: ignore[arg-type]
+        ).fields
+    )
+    lookup.lookup.return_value = CKLookupResponse(records=[asset, master])
+    assert photo.download() == b"photo bytes"
+    assert photo.download_url() == _NEW_DOWNLOAD
+    assert photo.download_url("thumb") == thumb_url
+    assert [call.args[0] for call in download.download_asset_bytes.call_args_list] == [
+        _OLD_DOWNLOAD,
+        _NEW_DOWNLOAD,
+    ]
+
+
 @pytest.mark.parametrize("retry_fails", [False, True])
 def test_expired_download_preserves_write_zone(retry_fails: bool) -> None:
     """A lookup result without zoneID must not redirect subsequent writes."""

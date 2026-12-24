@@ -411,8 +411,11 @@ def run_photo_sync(  # noqa: S3776
             if getattr(asset, "_download_refreshes", 0) != refreshes_before:
                 # A refreshed download can expose companion renditions that
                 # were absent from this pass's selection; defer remote deletion
-                # until a later pass confirms the refreshed selection.
+                # and keep the pass incomplete so a later run cannot
+                # short-circuit before confirming the refreshed selection.
                 asset_ready_for_delete = False
+                sync_complete = False
+                state.set_sync_cursor(None)
             if _should_delete_remote_asset(
                 asset=asset,
                 options=options,
