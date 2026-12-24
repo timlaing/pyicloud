@@ -3014,14 +3014,19 @@ class PhotoAsset:
         ):
             return None
         # Leave the mutation records untouched so writes retain the verified
-        # zone. Renew matching resource URLs, including renditions that become
-        # usable, while preserving cached metadata for missing or changed ones.
+        # zone. Renew matching resource URLs with a usable URL, including
+        # renditions that become usable, while preserving cached metadata for
+        # missing, changed, or newly unavailable ones.
         # Sync uses _download_refreshes to defer deletion when this changes the
         # selection after its downloads were chosen.
         resources = dict(self.resources)
         for key, resource in resources.items():
             fresh = candidate.resources.get(key)
-            if fresh is not None and replace(resource, url=fresh.url) == fresh:
+            if (
+                fresh is not None
+                and fresh.url
+                and replace(resource, url=fresh.url) == fresh
+            ):
                 resources[key] = fresh
         self._resources = resources
         self._download_refreshes += 1
