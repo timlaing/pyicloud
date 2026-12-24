@@ -20,12 +20,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from pyicloud.common.cloudkit import (
+    CKLookupResponse,
     CKQueryResponse,
     CKRecord,
     CKTombstoneRecord,
     CKZoneID,
 )
-from pyicloud.exceptions import PyiCloudException
+from pyicloud.exceptions import PyiCloudEndpointGoneException, PyiCloudException
+from pyicloud.services.photos.client import PhotosCloudKitClient
 from pyicloud.services.photos.constants import (
     PRIMARY_ZONE,
     AlbumTypeEnum,
@@ -34,11 +36,14 @@ from pyicloud.services.photos.constants import (
     ObjectTypeEnum,
     SmartAlbumEnum,
 )
+from pyicloud.services.photos.exceptions import PhotosApiError, PhotosRateLimited
+from pyicloud.services.photos.mappers import record_zone
 from pyicloud.services.photos.models import (
     PhotoResource,
     PhotosServiceException,
 )
 from pyicloud.services.photos.service import (
+    PHOTO_DESIRED_KEYS,
     AlbumContainer,
     BasePhotoAlbum,
     BasePhotoLibrary,
@@ -669,6 +674,346 @@ def test_asset_download_uses_typed_private_client() -> None:
         )
     }
     assert asset.download() == b"payload"
+
+
+_OLD_DOWNLOAD = "https://cdn.example.com/expired.jpg"
+_NEW_DOWNLOAD = "https://cdn.example.com/refreshed.jpg"
+
+
+def _download_fields(url: str) -> dict[str, Any]:
+    return {
+        "itemType": {"type": "STRING", "value": "public.jpeg"},
+        "resOriginalRes": {
+            "type": "ASSETID",
+            "value": {"size": 12, "downloadURL": url},
+        },
+    }
+
+
+def _thumb_fields(
+    url: str, *, size: int = 4, checksum: str = "thumb-checksum"
+) -> dict[str, Any]:
+    return {
+        "resJPEGThumbWidth": {"type": "INT64", "value": 1},
+        "resJPEGThumbHeight": {"type": "INT64", "value": 1},
+        "resJPEGThumbFileType": {"type": "STRING", "value": "public.jpeg"},
+        "resJPEGThumbFingerprint": {"type": "STRING", "value": checksum},
+        "resJPEGThumbRes": {
+            "type": "ASSETID",
+            "value": {"size": size, "downloadURL": url},
+        },
+    }
+
+
+def _expired_download_case(
+    *, zone_id: dict[str, str] | None = None
+) -> tuple[PhotoAsset, Any, Any, CKRecord, CKRecord]:
+    download_client = MagicMock()
+    download_client.download_asset_bytes.side_effect = [
+        PhotosApiError("Gone", status=410),
+        b"photo bytes",
+    ]
+    lookup_client = MagicMock()
+    library = _raw_library(client=lookup_client, zone_id=zone_id)
+    service = SimpleNamespace(private_client=download_client, session=object())
+    fields = {"masterRef": {"type": "REFERENCE", "value": {"recordName": "master-1"}}}
+    asset = _asset(
+        _download_fields(_OLD_DOWNLOAD), fields, service=service, library=library
+    )
+    refreshed_master = _ck_record(
+        "CPLMaster", "master-1", _download_fields(_NEW_DOWNLOAD)
+    )
+    refreshed_asset = _ck_record("CPLAsset", "asset-1", fields)
+    lookup_client.lookup.return_value = CKLookupResponse(
+        records=[refreshed_asset, refreshed_master]
+    )
+    return asset, download_client, lookup_client, refreshed_master, refreshed_asset
+
+
+@pytest.mark.parametrize(
+    "zone_id",
+    [PRIMARY_ZONE, {"zoneName": "SharedSync-test", "ownerRecordName": "owner-1"}],
+)
+def test_expired_download_looks_up_pair_in_library(zone_id: dict[str, str]) -> None:
+    """The CDN URL is refreshed once through the correct private/shared route."""
+    photo, download, lookup, _, _ = _expired_download_case(zone_id=zone_id)
+    old_master = photo.master_record
+    old_asset = photo.asset_record
+    assert photo.download_url() == _OLD_DOWNLOAD
+    assert photo.download() == b"photo bytes"
+    assert photo.download_url() == _NEW_DOWNLOAD
+    assert photo.master_record is old_master
+    assert photo.asset_record is old_asset
+    lookup.lookup.assert_called_once()
+    request = lookup.lookup.call_args.kwargs
+    assert request["record_names"] == ["master-1", "asset-1"]
+    assert request["zone_id"].model_dump(exclude_none=True) == zone_id
+    assert request["desired_keys"] == PHOTO_DESIRED_KEYS
+    assert [call.args[0] for call in download.download_asset_bytes.call_args_list] == [
+        _OLD_DOWNLOAD,
+        _NEW_DOWNLOAD,
+    ]
+
+
+def test_expired_download_uses_real_lookup_transport_for_requested_version() -> None:
+    """The session's withdrawn-endpoint exception is recovered by the typed client."""
+    photo, _, _, master, asset = _expired_download_case()
+    photo.master_record.fields["resJPEGMedRes"] = photo.master_record.fields[
+        "resOriginalRes"
+    ]
+    master.fields["resJPEGMedRes"] = master.fields["resOriginalRes"]
+    # The original URL is unchanged; only the medium rendition needs renewing.
+    master.fields["resOriginalRes"] = photo.master_record.fields["resOriginalRes"]
+    transport = MagicMock()
+    transport.get.side_effect = [
+        PyiCloudEndpointGoneException("cdn.example.com/expired.jpg"),
+        MagicMock(status_code=200, content=b"medium bytes"),
+    ]
+    transport.post.return_value = MagicMock(
+        status_code=200,
+        json=lambda: CKLookupResponse(records=[master, asset]).model_dump(
+            mode="json", exclude_none=True
+        ),
+    )
+    client = PhotosCloudKitClient(
+        base_url="https://example.com/database/1/container/production/private",
+        session=transport,
+        base_params={"dsid": "12345"},
+    )
+    assert photo._library is not None
+    photo._library._client = client
+    _set(photo, "_service", SimpleNamespace(private_client=client, session=object()))
+    assert photo.download("medium") == b"medium bytes"
+    assert photo.download_url("original") == _OLD_DOWNLOAD
+    assert photo.download_url("medium") == _NEW_DOWNLOAD
+    assert [call.args[0] for call in transport.get.call_args_list] == [
+        _OLD_DOWNLOAD,
+        _NEW_DOWNLOAD,
+    ]
+    transport.post.assert_called_once()
+    assert "/records/lookup?" in transport.post.call_args.args[0]
+    assert transport.post.call_args.kwargs["json"]["records"] == [
+        {"recordName": "master-1"},
+        {"recordName": "asset-1"},
+    ]
+
+
+@pytest.mark.parametrize("status", [410, 500])
+def test_expired_download_retry_failure_is_bounded(status: int) -> None:
+    """A second failure never recurses or changes an unrelated error."""
+    photo, download, lookup, _, _ = _expired_download_case()
+    download.download_asset_bytes.side_effect = [
+        PhotosApiError("Gone", status=410),
+        PhotosApiError("retry failed", status=status),
+    ]
+    with pytest.raises(PhotosApiError) as error:
+        photo.download()
+    assert error.value.status == status
+    assert str(error.value) == (
+        "Photo download URL is still unavailable after refreshing it."
+        if status == 410
+        else "retry failed"
+    )
+    assert download.download_asset_bytes.call_count == 2
+    lookup.lookup.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "error",
+        "tombstone",
+        "deleted",
+        "empty",
+        "error-field",
+        "zone",
+        "owner",
+        "duplicate",
+        "master-type",
+        "asset-type",
+        "asset-id",
+        "master-ref",
+        "old-url",
+        "missing-url",
+        "changed-size",
+    ],
+)
+def test_expired_download_rejects_unusable_refresh(case: str) -> None:
+    """Never retry a stale URL, invalid pair, or changed resource snapshot."""
+    photo, download, lookup, master, asset = _expired_download_case(
+        zone_id={"zoneName": "SharedSync-test", "ownerRecordName": "owner-1"}
+    )
+    records: list[Any] = [master, asset]
+    if case == "missing":
+        records.pop()
+    elif case == "error":
+        records[0] = {"recordName": "master-1", "serverErrorCode": "NOT_FOUND"}
+    elif case == "tombstone":
+        records[0] = {"recordName": "master-1", "deleted": True}
+    elif case == "deleted":
+        master.deleted = True
+    elif case == "empty":
+        master.fields.clear()
+    elif case == "error-field":
+        master.model_extra["serverErrorCode"] = "NOT_FOUND"  # type: ignore[index]
+    elif case == "zone":
+        master.zoneID = CKZoneID(zoneName="wrong")
+    elif case == "owner":
+        master.zoneID = CKZoneID(zoneName="SharedSync-test", ownerRecordName="wrong")
+    elif case == "duplicate":
+        records[0] = asset
+    elif case == "master-type":
+        master.recordType = "CPLAsset"
+    elif case == "asset-type":
+        asset.recordType = "CPLMaster"
+    elif case == "asset-id":
+        asset.recordName = "wrong"
+    elif case == "master-ref":
+        asset.fields.clear()
+        asset.fields.update(
+            _ck_record(
+                "CPLAsset",
+                "asset-1",
+                {
+                    "masterRef": {
+                        "type": "REFERENCE",
+                        "value": {"recordName": "wrong"},
+                    },
+                },
+            ).fields
+        )
+    elif case == "old-url":
+        records[0] = _ck_record(
+            "CPLMaster", "master-1", _download_fields(_OLD_DOWNLOAD)
+        )
+    elif case == "missing-url":
+        del master.fields["resOriginalRes"]
+    elif case == "changed-size":
+        master.fields.get_value("resOriginalRes").size = 99
+    lookup.lookup.return_value = CKLookupResponse.model_validate({"records": records})
+    old_master = photo.master_record
+    old_asset = photo.asset_record
+    with pytest.raises(PhotosApiError, match="could not be refreshed") as error:
+        photo.download()
+    assert error.value.status == 410
+    assert photo.master_record is old_master
+    assert photo.asset_record is old_asset
+    assert photo.download_url() == _OLD_DOWNLOAD
+    download.download_asset_bytes.assert_called_once_with(_OLD_DOWNLOAD)
+    lookup.lookup.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["missing", "changed"])
+def test_expired_download_ignores_unrelated_rendition_change(case: str) -> None:
+    """A missing or changed unrelated rendition must not block the requested URL."""
+    photo, download, lookup, master, asset = _expired_download_case()
+    thumb_url = "https://cdn.example.com/old-thumb.jpg"
+    photo.master_record.fields.update(
+        _ck_record("CPLMaster", "master-1", _thumb_fields(thumb_url)).fields
+    )
+    if case == "missing":
+        for key in list(master.fields):
+            if key.startswith("resJPEGThumb"):
+                del master.fields[key]
+    else:
+        master.fields.update(
+            _ck_record(
+                "CPLMaster",
+                "master-1",
+                _thumb_fields(thumb_url, size=99, checksum="new-thumb-checksum"),
+            ).fields
+        )
+    lookup.lookup.return_value = CKLookupResponse(records=[asset, master])
+    original_thumb = photo.resources["thumb"]
+    assert photo.download() == b"photo bytes"
+    assert photo.download_url() == _NEW_DOWNLOAD
+    assert [call.args[0] for call in download.download_asset_bytes.call_args_list] == [
+        _OLD_DOWNLOAD,
+        _NEW_DOWNLOAD,
+    ]
+    # Sync's cached metadata for the unrelated rendition is never substituted.
+    assert photo.resources["thumb"] == original_thumb
+
+
+def test_expired_download_does_not_expand_resources_during_sync() -> None:
+    """A refresh must not make a previously unusable rendition appear mid-pass."""
+    photo, _, lookup, master, asset = _expired_download_case()
+    photo.master_record.fields.update(
+        _ck_record("CPLMaster", "master-1", _thumb_fields("")).fields
+    )
+    thumb_fresh_url = "https://cdn.example.com/new-thumb.jpg"
+    master.fields.update(
+        _ck_record("CPLMaster", "master-1", _thumb_fields(thumb_fresh_url)).fields
+    )
+    lookup.lookup.return_value = CKLookupResponse(records=[asset, master])
+    assert photo.download_url("thumb") == ""
+    assert photo.download() == b"photo bytes"
+    assert photo.download_url() == _NEW_DOWNLOAD
+    assert photo.download_url("thumb") == ""
+
+
+@pytest.mark.parametrize("retry_fails", [False, True])
+def test_expired_download_preserves_write_zone(retry_fails: bool) -> None:
+    """A lookup result without zoneID must not redirect subsequent writes."""
+    zone_id = {"zoneName": "SharedSync-test", "ownerRecordName": "owner-1"}
+    photo, download, _, master, asset = _expired_download_case(zone_id=zone_id)
+    original_zone = dict(zone_id)
+    _set(
+        photo,
+        "_asset_record",
+        _ck_record(
+            "CPLAsset",
+            "asset-1",
+            photo.asset_record.fields,
+            zoneID=CKZoneID(**original_zone),
+        ),
+    )
+    master.zoneID = None
+    asset.zoneID = None
+    if retry_fails:
+        download.download_asset_bytes.side_effect = [
+            PhotosApiError("Gone", status=410),
+            PhotosApiError("Gone", status=410),
+        ]
+        with pytest.raises(PhotosApiError, match="still unavailable"):
+            photo.download()
+    else:
+        assert photo.download() == b"photo bytes"
+    assert record_zone(photo.asset_record) == original_zone
+
+
+def test_expired_download_propagates_lookup_rate_limit() -> None:
+    """Lookup failures retain the normal Photos exception semantics."""
+    photo, download, lookup, _, _ = _expired_download_case()
+    lookup.lookup.side_effect = PhotosRateLimited("rate limited", retry_after=10)
+    with pytest.raises(PhotosRateLimited) as error:
+        photo.download()
+    assert error.value.retry_after == 10
+    download.download_asset_bytes.assert_called_once_with(_OLD_DOWNLOAD)
+
+
+@pytest.mark.parametrize("status", [410, 500])
+def test_download_does_not_refresh_without_matching_context(status: int) -> None:
+    """Non-410 failures and assets without a CloudKit library are unchanged."""
+    photo, download, lookup, _, _ = _expired_download_case()
+    if status == 410:
+        photo._library = None
+    download.download_asset_bytes.side_effect = PhotosApiError("failure", status=status)
+    with pytest.raises(PhotosApiError, match="failure"):
+        photo.download()
+    lookup.lookup.assert_not_called()
+
+
+def test_expired_download_without_lookup_client() -> None:
+    """Do not guess a private route when the library lacks a lookup client."""
+    photo, download, lookup, _, _ = _expired_download_case()
+    assert photo._library is not None
+    photo._library._client = None
+    with pytest.raises(PhotosApiError, match="could not be refreshed"):
+        photo.download()
+    download.download_asset_bytes.assert_called_once_with(_OLD_DOWNLOAD)
+    lookup.lookup.assert_not_called()
 
 
 def test_replace_asset_record_skips_mismatched_ckrecord() -> None:

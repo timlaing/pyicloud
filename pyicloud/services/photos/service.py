@@ -7,7 +7,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import base64
 from collections.abc import Generator, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import logging
 import os
@@ -33,6 +33,7 @@ from pyicloud.common.cloudkit import (
 )
 from pyicloud.const import CONTENT_TYPE, CONTENT_TYPE_TEXT
 from pyicloud.exceptions import (
+    HTTP_GONE,
     PyiCloudException,
     PyiCloudServiceNotActivatedException,
     PyiCloudServiceUnavailable,
@@ -2435,9 +2436,115 @@ class PhotoAsset:
         if hasattr(self._service, "private_client") and _can_use_typed_cloudkit(
             getattr(self._service, "session", None)
         ):
-            return self._service.private_client.download_asset_bytes(url)
+            client = self._service.private_client
+            try:
+                return client.download_asset_bytes(url)
+            except PhotosApiError as exc:
+                library = self._library
+                if exc.status != HTTP_GONE or not isinstance(library, PhotoLibrary):
+                    raise
+                return self._retry_expired_download(version, url, client, library)
         response = self._service.session.get(url, stream=True, **kwargs)
         return response.raw.read()
+
+    def _retry_expired_download(
+        self,
+        version: str,
+        url: str,
+        client: PhotosCloudKitClient,
+        library: PhotoLibrary,
+    ) -> bytes:
+        """Refresh an expired CloudKit CDN URL and retry at most once."""
+        fresh_url = self._refresh_download_url(version, url, library)
+        if fresh_url is None:
+            raise PhotosApiError(
+                "Photo download URL is no longer available and could not be refreshed.",
+                status=HTTP_GONE,
+            ) from None
+        try:
+            return client.download_asset_bytes(fresh_url)
+        except PhotosApiError as exc:
+            if exc.status != HTTP_GONE:
+                raise
+            raise PhotosApiError(
+                "Photo download URL is still unavailable after refreshing it.",
+                status=HTTP_GONE,
+            ) from None
+
+    def _refresh_download_url(
+        self, version: str, url: str, library: PhotoLibrary
+    ) -> str | None:
+        """Look up the original record pair in its own library before retrying."""
+        client = library._client  # pylint: disable=protected-access
+        if client is None:
+            return None
+        zone = CKZoneIDReq(**library.zone_id)
+        response = client.lookup(
+            record_names=[self.master_id, self.asset_id],
+            zone_id=zone,
+            desired_keys=PHOTO_DESIRED_KEYS,
+        )
+        pair = self._download_record_pair(response.records, zone)
+        if pair is None:
+            return None
+        master, asset = pair
+        candidate = PhotoAsset(self._service, master, asset, library=library)
+        fresh_url = candidate.download_url(version)
+        requested = self.resources.get(version)
+        fresh_requested = candidate.resources.get(version)
+        if (
+            requested is None
+            or fresh_requested is None
+            or not fresh_url
+            or fresh_url == url
+            or replace(requested, url=fresh_url) != fresh_requested
+        ):
+            return None
+        # Leave the mutation records and unrelated renditions untouched: writes
+        # must retain the verified zone, and sync must not see new resources
+        # after selecting its downloads. Renew only the requested cache entry.
+        self.resources[version] = replace(requested, url=fresh_url)
+        return fresh_url
+
+    def _download_record_pair(
+        self,
+        records: list[CKRecord | CKTombstoneRecord | CKErrorItem],
+        zone: CKZoneIDReq,
+    ) -> tuple[CKRecord, CKRecord] | None:
+        """Reject errors, duplicates, and records outside the requested pair."""
+        if len(records) != 2:
+            return None
+        by_name: dict[str, CKRecord] = {}
+        for record in records:
+            if (
+                not isinstance(record, CKRecord)
+                or record.deleted
+                or not record.fields
+                or getattr(record, "serverErrorCode", None)
+            ):
+                return None
+            record_zone_id = record.zoneID
+            if record_zone_id is not None and (
+                record_zone_id.zoneName != zone.zoneName
+                or (
+                    zone.ownerRecordName is not None
+                    and record_zone_id.ownerRecordName != zone.ownerRecordName
+                )
+            ):
+                return None
+            by_name[record.recordName] = record
+        master = by_name.get(self.master_id)
+        asset = by_name.get(self.asset_id)
+        if (
+            master is None
+            or master.recordType != "CPLMaster"
+            or asset is None
+            or asset.recordType != "CPLAsset"
+            or getattr(asset.fields.get_value("masterRef"), "recordName", None)
+            != master.recordName
+        ):
+            return None
+        return master, asset
 
     def _replace_asset_record(
         self,
@@ -2490,6 +2597,7 @@ class PhotoAsset:
             return False
         self._master_record = refreshed.master_record
         self._asset_record = refreshed.asset_record
+        self._resources = None
         return True
 
     @staticmethod
