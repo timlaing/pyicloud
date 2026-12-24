@@ -511,10 +511,10 @@ class RemindersService(BaseService):
         return late
 
     @staticmethod
-    def _child_map(source: ListRemindersResult) -> dict[str, list[Reminder]]:
+    def _child_map(result: ListRemindersResult) -> dict[str, list[Reminder]]:
         """Group reminders in a list by their parent record name."""
         children: dict[str, list[Reminder]] = {}
-        for item in source.reminders:
+        for item in result.reminders:
             if item.parent_reminder_id:
                 parent = _as_record_name(item.parent_reminder_id, "Reminder")
                 children.setdefault(parent, []).append(item)
