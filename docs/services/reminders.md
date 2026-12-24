@@ -196,6 +196,12 @@ follow the due date: `update()` moves them to a new timed due date in the same
 request, and deletes them when the due date is cleared or made all-day. Call
 `add_date_alarm()` once; calling it again adds a second alarm.
 
+`add_date_alarm()` raises `ValueError` without a timed due date or a known IANA
+time zone. To change a reminder and add its alarm, call
+`reminders.check_date_alarm(reminder)` before `update()`: it raises the same
+error without any request, so nothing is saved for an invalid alarm.
+`icloud reminders update --alarm` does this.
+
 _Add location triggers and inspect alarms:_
 
 ```python

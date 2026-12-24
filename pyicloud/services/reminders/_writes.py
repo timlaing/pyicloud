@@ -126,6 +126,13 @@ def _filled_time_zone(reminder: Reminder) -> str | None:
     return _zone_key(reminder.due_date)
 
 
+def _due_date_field(due_date: datetime) -> dict[str, Any]:
+    """Encode a due date; naive values are treated as UTC."""
+    if due_date.tzinfo is None:
+        due_date = due_date.replace(tzinfo=timezone.utc)
+    return {"type": "TIMESTAMP", "value": int(due_date.timestamp() * 1000)}
+
+
 def _date_alarm_time(
     due_date: datetime | None, all_day: bool, time_zone: str | None
 ) -> datetime:
@@ -141,11 +148,23 @@ def _date_alarm_time(
         raise ValueError("A date alarm needs an IANA time zone")
     try:
         zone = ZoneInfo(time_zone)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
         raise ValueError(f"Unknown time zone for a date alarm: {time_zone}") from exc
     if due_date.tzinfo is None:
         due_date = due_date.replace(tzinfo=timezone.utc)
     return due_date.astimezone(zone)
+
+
+def reminder_date_alarm_time(reminder: Reminder) -> datetime:
+    """Return when a date alarm of ``reminder`` fires, in its own time zone.
+
+    Raises ``ValueError`` when the reminder cannot have a date alarm: no timed
+    due date, or no known IANA time zone.
+    """
+    time_zone = reminder.time_zone or _default_time_zone(
+        reminder.due_date, reminder.all_day
+    )
+    return _date_alarm_time(reminder.due_date, reminder.all_day, time_zone)
 
 
 def _date_alarm_components(value: datetime) -> dict[str, Any]:
@@ -680,8 +699,8 @@ class RemindersWriteAPI:
             "dueDate",
             "timeZone",
         ]
-        alarm_uuid = str(uuid.uuid4()).upper() if alarm_time else None
-        if alarm_uuid:
+        alarm_uuid = str(uuid.uuid4()).upper()
+        if alarm_time is not None:
             fields_mod.append("alarmIDs")
         token_map = _generate_resolution_token_map(fields_mod)
         now_ms = int(time.time() * 1000)
@@ -709,16 +728,10 @@ class RemindersWriteAPI:
         }
 
         if due_date is not None:
-            if due_date.tzinfo is None:
-                due_date = due_date.replace(tzinfo=timezone.utc)
-            record_fields["DueDate"] = {
-                "type": "TIMESTAMP",
-                "value": int(due_date.timestamp() * 1000),
-            }
-
+            record_fields["DueDate"] = _due_date_field(due_date)
         if time_zone:
             record_fields["TimeZone"] = {"type": "STRING", "value": time_zone}
-        if alarm_uuid:
+        if alarm_time is not None:
             record_fields["AlarmIDs"] = {"type": "STRING_LIST", "value": [alarm_uuid]}
 
         if parent_reminder_id:
@@ -745,7 +758,7 @@ class RemindersWriteAPI:
             order_update = self._manual_list_order_update(list_id, reminder_uuid)
             if order_update is not None:
                 operations.append(order_update)
-        if alarm_time is not None and alarm_uuid is not None:
+        if alarm_time is not None:
             operations.extend(
                 self._date_alarm_operations(
                     reminder_record_name=record_name,
@@ -1521,10 +1534,7 @@ class RemindersWriteAPI:
 
     def add_date_alarm(self, reminder: Reminder) -> tuple[Alarm, DateTrigger]:
         """Attach a date alarm at the reminder's current due date."""
-        time_zone = reminder.time_zone or _default_time_zone(
-            reminder.due_date, reminder.all_day
-        )
-        alarm_time = _date_alarm_time(reminder.due_date, reminder.all_day, time_zone)
+        alarm_time = reminder_date_alarm_time(reminder)
         alarm_uuid = str(uuid.uuid4()).upper()
         trigger_uuid = str(uuid.uuid4()).upper()
         alarm_record_name = f"Alarm/{alarm_uuid}"
@@ -1601,7 +1611,7 @@ class RemindersWriteAPI:
                 minute=alarm_time.minute,
                 second=alarm_time.second,
                 leap_month=False,
-                time_zone=time_zone,
+                time_zone=cast(ZoneInfo, alarm_time.tzinfo).key,
             ),
             record_change_tag=_response_record_change_tag(
                 modify_response, trigger_record_name

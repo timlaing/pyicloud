@@ -177,7 +177,7 @@ def _reminders_call(api: PyiCloudService, fn: Callable[[], Any]) -> Any:
         return service_call(REMINDERS, fn, account_name=api.account_name)
     except (
         LookupError,
-        ValidationError,
+        ValueError,
         RemindersApiError,
         RemindersAuthError,
     ) as err:
@@ -956,6 +956,9 @@ def reminders_update(  # noqa: S3776
 
     if alarm and (reminder.due_date is None or reminder.all_day):
         raise typer.BadParameter("--alarm needs a timed due date.")
+    if alarm:
+        # The alarm is written last: reject it before anything is saved.
+        _reminders_call(api, lambda: reminders.check_date_alarm(reminder))
 
     if changed:
         _reminders_call(api, lambda: reminders.update(reminder))

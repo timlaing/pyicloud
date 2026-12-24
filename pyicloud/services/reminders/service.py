@@ -49,7 +49,7 @@ from ._protocol import (
     _generate_resolution_token_map,
 )
 from ._reads import ListDiscoveryState, RemindersReadAPI
-from ._writes import RemindersWriteAPI
+from ._writes import RemindersWriteAPI, reminder_date_alarm_time
 from .client import CloudKitRemindersClient
 from .models import (
     Alarm,
@@ -461,6 +461,17 @@ class RemindersService(BaseService):
         Returns the created ``Alarm`` and ``DateTrigger`` records.
         """
         return self._apis_for(reminder)[1].add_date_alarm(reminder)
+
+    @staticmethod
+    def check_date_alarm(reminder: Reminder) -> None:
+        """
+        Check that ``reminder`` can have a date alarm, without any request.
+
+        Raises ``ValueError`` when it has no timed due date or no known IANA
+        time zone. Call it before ``update()`` when an ``add_date_alarm()``
+        follows, so that an invalid alarm does not leave a partial change.
+        """
+        reminder_date_alarm_time(reminder)
 
     def create_hashtag(self, reminder: Reminder, name: str) -> Hashtag:
         """Create and attach a hashtag to ``reminder``."""
