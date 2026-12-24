@@ -37,6 +37,7 @@ from pyicloud.services.photos.constants import (
     SmartAlbumEnum,
 )
 from pyicloud.services.photos.exceptions import PhotosApiError, PhotosRateLimited
+from pyicloud.services.photos.mappers import record_zone
 from pyicloud.services.photos.models import (
     PhotoResource,
     PhotosServiceException,
@@ -735,12 +736,14 @@ def _expired_download_case(
 )
 def test_expired_download_looks_up_pair_in_library(zone_id: dict[str, str]) -> None:
     """The CDN URL is refreshed once through the correct private/shared route."""
-    photo, download, lookup, master, asset = _expired_download_case(zone_id=zone_id)
+    photo, download, lookup, _, _ = _expired_download_case(zone_id=zone_id)
+    old_master = photo.master_record
+    old_asset = photo.asset_record
     assert photo.download_url() == _OLD_DOWNLOAD
     assert photo.download() == b"photo bytes"
     assert photo.download_url() == _NEW_DOWNLOAD
-    assert photo.master_record is master
-    assert photo.asset_record is asset
+    assert photo.master_record is old_master
+    assert photo.asset_record is old_asset
     lookup.lookup.assert_called_once()
     request = lookup.lookup.call_args.kwargs
     assert request["record_names"] == ["master-1", "asset-1"]
@@ -931,6 +934,53 @@ def test_expired_download_ignores_unrelated_rendition_change(case: str) -> None:
     ]
     # Sync's cached metadata for the unrelated rendition is never substituted.
     assert photo.resources["thumb"] == original_thumb
+
+
+def test_expired_download_does_not_expand_resources_during_sync() -> None:
+    """A refresh must not make a previously unusable rendition appear mid-pass."""
+    photo, _, lookup, master, asset = _expired_download_case()
+    photo.master_record.fields.update(
+        _ck_record("CPLMaster", "master-1", _thumb_fields("")).fields
+    )
+    thumb_fresh_url = "https://cdn.example.com/new-thumb.jpg"
+    master.fields.update(
+        _ck_record("CPLMaster", "master-1", _thumb_fields(thumb_fresh_url)).fields
+    )
+    lookup.lookup.return_value = CKLookupResponse(records=[asset, master])
+    assert photo.download_url("thumb") == ""
+    assert photo.download() == b"photo bytes"
+    assert photo.download_url() == _NEW_DOWNLOAD
+    assert photo.download_url("thumb") == ""
+
+
+@pytest.mark.parametrize("retry_fails", [False, True])
+def test_expired_download_preserves_write_zone(retry_fails: bool) -> None:
+    """A lookup result without zoneID must not redirect subsequent writes."""
+    zone_id = {"zoneName": "SharedSync-test", "ownerRecordName": "owner-1"}
+    photo, download, _, master, asset = _expired_download_case(zone_id=zone_id)
+    original_zone = dict(zone_id)
+    _set(
+        photo,
+        "_asset_record",
+        _ck_record(
+            "CPLAsset",
+            "asset-1",
+            photo.asset_record.fields,
+            zoneID=CKZoneID(**original_zone),
+        ),
+    )
+    master.zoneID = None
+    asset.zoneID = None
+    if retry_fails:
+        download.download_asset_bytes.side_effect = [
+            PhotosApiError("Gone", status=410),
+            PhotosApiError("Gone", status=410),
+        ]
+        with pytest.raises(PhotosApiError, match="still unavailable"):
+            photo.download()
+    else:
+        assert photo.download() == b"photo bytes"
+    assert record_zone(photo.asset_record) == original_zone
 
 
 def test_expired_download_propagates_lookup_rate_limit() -> None:

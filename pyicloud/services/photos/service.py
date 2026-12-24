@@ -2500,18 +2500,10 @@ class PhotoAsset:
             or replace(requested, url=fresh_url) != fresh_requested
         ):
             return None
-        # Sync may already hold resource metadata from before the refresh.
-        # Renew URLs for unchanged renditions, but keep cached metadata for a
-        # missing or changed unrelated rendition instead of substituting a
-        # different rendition or blocking the requested download.
-        resources = dict(self.resources)
-        for key, resource in resources.items():
-            fresh = candidate.resources.get(key)
-            if fresh is not None and replace(resource, url=fresh.url) == fresh:
-                resources[key] = fresh
-        self._master_record = master
-        self._asset_record = asset
-        self._resources = resources
+        # Leave the mutation records and unrelated renditions untouched: writes
+        # must retain the verified zone, and sync must not see new resources
+        # after selecting its downloads. Renew only the requested cache entry.
+        self.resources[version] = replace(requested, url=fresh_url)
         return fresh_url
 
     def _download_record_pair(
