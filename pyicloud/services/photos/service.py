@@ -6,9 +6,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import base64
-from collections.abc import Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from datetime import time as dt_time
 import logging
 import os
@@ -1245,7 +1245,29 @@ def _date_bound_utc(value: date | datetime | None) -> datetime | None:
         value = datetime.combine(value, dt_time.min)
     if value.tzinfo is None:
         value = value.astimezone()
-    return value.astimezone(timezone.utc)
+    try:
+        return value.astimezone(timezone.utc)
+    except OverflowError:
+        # A bound outside the representable UTC range can be clamped safely.
+        offset = value.utcoffset() or timedelta(0)
+        limit = datetime.max if offset < timedelta(0) else datetime.min
+        return limit.replace(tzinfo=timezone.utc)
+
+
+def _range_predicates(
+    newest_first: bool, lower: datetime | None, upper: datetime | None
+) -> tuple[Callable[[PhotoAsset], bool], Callable[[PhotoAsset], bool]]:
+    """Return predicates for ranks ahead of and past the requested range."""
+
+    if newest_first:
+        return (
+            lambda photo: upper is not None and photo.asset_date >= upper,
+            lambda photo: lower is not None and photo.asset_date < lower,
+        )
+    return (
+        lambda photo: lower is not None and photo.asset_date < lower,
+        lambda photo: upper is not None and photo.asset_date >= upper,
+    )
 
 
 def _in_date_range(
@@ -1551,31 +1573,10 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
     def _photo_at_rank(self, rank: int) -> PhotoAsset | None:
         return next(self._get_photos_at(rank, DirectionEnum.ASCENDING, 1), None)
 
-    def _ranked_photos_between(
-        self, lower: datetime | None, upper: datetime | None
-    ) -> Generator[PhotoAsset]:
-        """Binary-search the capture-date index, then scan the matching ranks."""
-
-        count = len(self)
-        first = self._photo_at_rank(0) if count > 0 else None
-        last = self._photo_at_rank(count - 1) if count > 1 else first
-        if first is None or last is None:
-            # Without a usable count the rank bounds are unknown: scan instead.
-            yield from self._scanned_photos_between(lower, upper)
-            return
-        newest_first = first.asset_date >= last.asset_date
-
-        def before_range(photo: PhotoAsset) -> bool:
-            """Return whether a photo sits at a rank ahead of the range."""
-            if newest_first:
-                return upper is not None and photo.asset_date >= upper
-            return lower is not None and photo.asset_date < lower
-
-        def past_range(photo: PhotoAsset) -> bool:
-            """Return whether a photo sits at a rank after the range."""
-            if newest_first:
-                return lower is not None and photo.asset_date < lower
-            return upper is not None and photo.asset_date >= upper
+    def _find_range_start(
+        self, count: int, before_range: Callable[[PhotoAsset], bool]
+    ) -> int:
+        """Binary-search the first rank that is not ahead of the range."""
 
         low, high = 0, count
         while low < high:
@@ -1585,9 +1586,19 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
                 low = middle + 1
             else:
                 high = middle
+        return low
 
-        offset = low
+    def _scan_range(
+        self,
+        start: int,
+        count: int,
+        before_range: Callable[[PhotoAsset], bool],
+        past_range: Callable[[PhotoAsset], bool],
+    ) -> Generator[PhotoAsset]:
+        """Yield in-range photos from rank ``start`` until the range ends."""
+
         seen: set[str] = set()
+        offset = start
         while offset < count:
             num_results = 0
             for photo in self._get_photos_at(
@@ -1603,6 +1614,24 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
             if num_results == 0:
                 return
             offset += num_results
+
+    def _ranked_photos_between(
+        self, lower: datetime | None, upper: datetime | None
+    ) -> Generator[PhotoAsset]:
+        """Binary-search the capture-date index, then scan the matching ranks."""
+
+        count = len(self)
+        first = self._photo_at_rank(0) if count > 0 else None
+        last = self._photo_at_rank(count - 1) if count > 1 else first
+        if first is None or last is None:
+            # Without a usable count the rank bounds are unknown: scan instead.
+            yield from self._scanned_photos_between(lower, upper)
+            return
+        before_range, past_range = _range_predicates(
+            first.asset_date >= last.asset_date, lower, upper
+        )
+        start = self._find_range_start(count, before_range)
+        yield from self._scan_range(start, count, before_range, past_range)
 
     def rename(self, value: str) -> None:
         """Rename the album to the given value."""

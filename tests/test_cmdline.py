@@ -5385,6 +5385,20 @@ def test_photos_list_filters_by_capture_date() -> None:
     )
 
 
+def test_photos_list_accepts_the_maximum_until_date() -> None:
+    """The last ISO date does not overflow when computing an exclusive end."""
+
+    fake_api = FakeAPI()
+    album = fake_api.photos.all
+    result = _invoke(
+        fake_api, "photos", "list", "--until", "9999-12-31", output_format="json"
+    )
+
+    assert result.exit_code == 0
+    assert [photo["id"] for photo in json.loads(result.stdout)] == ["photo-1"]
+    assert album.date_ranges == [(None, datetime.max.replace(tzinfo=timezone.utc))]
+
+
 def test_photos_list_rejects_an_invalid_date() -> None:
     """A malformed --since or --until value is reported, not passed through."""
 

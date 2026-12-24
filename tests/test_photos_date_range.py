@@ -100,6 +100,19 @@ def test_date_bound_utc_accepts_dates_and_datetimes() -> None:
     assert _date_bound_utc(date(2024, 12, 25)) == local_midnight.astimezone(UTC)
 
 
+def test_date_bound_utc_clamps_unrepresentable_utc_conversions() -> None:
+    """Bounds outside the UTC range are clamped rather than raising OverflowError."""
+
+    negative_offset = timezone(timedelta(hours=-5))
+    positive_offset = timezone(timedelta(hours=5))
+    assert _date_bound_utc(datetime.max.replace(tzinfo=negative_offset)) == (
+        datetime.max.replace(tzinfo=UTC)
+    )
+    assert _date_bound_utc(datetime.min.replace(tzinfo=positive_offset)) == (
+        datetime.min.replace(tzinfo=UTC)
+    )
+
+
 def test_in_date_range_is_half_open() -> None:
     """The lower bound is inclusive and the upper bound exclusive."""
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
 import time
@@ -56,13 +56,16 @@ def _parse_date_bound(value: str | None, option: str, *, end: bool) -> datetime 
         if "T" in value or " " in value:
             return datetime.fromisoformat(value)
         day = date.fromisoformat(value)
+        if end and day == date.max:
+            # No later day exists, so include through the last representable instant.
+            return datetime.max.replace(tzinfo=timezone.utc)
+        return datetime.combine(
+            day + timedelta(days=1) if end else day, datetime.min.time()
+        )
     except ValueError as err:
         raise CLIAbort(
             f"{option} expects an ISO date or datetime, such as 2024-12-25."
         ) from err
-    return datetime.combine(
-        day + timedelta(days=1) if end else day, datetime.min.time()
-    )
 
 
 def _resolve_photos_service(
@@ -459,7 +462,7 @@ def photos_libraries(
 
 @app.command("list")
 def photos_list(
-    ctx: typer.Context,
+    ctx: typer.Context,  # noqa: S107
     album: str | None = typer.Option(
         None, "--album", help="Album name. Defaults to all photos."
     ),
