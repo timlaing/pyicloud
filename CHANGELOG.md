@@ -8,6 +8,12 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [Unreleased]
 
+### Added
+
+- `BasePhotoAlbum.photos_between(start, end)` yields the photos captured in a
+  date range, using a binary search over capture-date indexes, and
+  `icloud photos list` gains `--since` and `--until` to filter by capture date.
+
 ### Fixed
 
 - Refresh expired iCloud Photos download URLs on HTTP 410 and retry once,

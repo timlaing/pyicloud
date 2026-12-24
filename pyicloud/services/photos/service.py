@@ -6,9 +6,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import base64
-from collections.abc import Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from datetime import time as dt_time
 import logging
 import os
 import time
@@ -1226,6 +1227,57 @@ class PhotoLibrary(BasePhotoLibrary):
         )
 
 
+_ASSET_DATE_LIST_TYPES = frozenset({
+    ListTypeEnum.DEFAULT,
+    ListTypeEnum.HIDDEN,
+    ListTypeEnum.SMART_ALBUM,
+    ListTypeEnum.STACK,
+    ListTypeEnum.CONTAINER_ASSET_DATE,
+})
+
+
+def _date_bound_utc(value: date | datetime | None) -> datetime | None:
+    """Return a range bound as an aware UTC datetime, reading naive values as local."""
+
+    if value is None:
+        return None
+    if not isinstance(value, datetime):
+        value = datetime.combine(value, dt_time.min)
+    if value.tzinfo is None:
+        value = value.astimezone()
+    try:
+        return value.astimezone(timezone.utc)
+    except OverflowError:
+        # A bound outside the representable UTC range can be clamped safely.
+        offset = value.utcoffset() or timedelta(0)
+        limit = datetime.max if offset < timedelta(0) else datetime.min
+        return limit.replace(tzinfo=timezone.utc)
+
+
+def _range_predicates(
+    newest_first: bool, lower: datetime | None, upper: datetime | None
+) -> tuple[Callable[[PhotoAsset], bool], Callable[[PhotoAsset], bool]]:
+    """Return predicates for ranks ahead of and past the requested range."""
+
+    if newest_first:
+        return (
+            lambda photo: upper is not None and photo.asset_date >= upper,
+            lambda photo: lower is not None and photo.asset_date < lower,
+        )
+    return (
+        lambda photo: lower is not None and photo.asset_date < lower,
+        lambda photo: upper is not None and photo.asset_date >= upper,
+    )
+
+
+def _in_date_range(
+    value: datetime, lower: datetime | None, upper: datetime | None
+) -> bool:
+    """Return whether ``value`` falls in the half-open range ``[lower, upper)``."""
+
+    return (lower is None or value >= lower) and (upper is None or value < upper)
+
+
 class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
     """Abstract photo album."""
 
@@ -1486,6 +1538,100 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
     def photo(self, index: int) -> PhotoAsset:
         """Return the photo at the given positional index."""
         return next(self._get_photos_at(index, self._direction, 1))
+
+    def photos_between(
+        self,
+        start: date | datetime | None = None,
+        end: date | datetime | None = None,
+    ) -> Generator[PhotoAsset]:
+        """Yield the photos captured from ``start`` (inclusive) to ``end`` (exclusive).
+
+        Either bound may be omitted. A ``date`` means local midnight and a naive
+        ``datetime`` is read as local time. Albums whose index is sorted by
+        capture date locate the range with a binary search over index ranks, so
+        a narrow range in a large library costs a few requests rather than a
+        full scan. Photos come in index order; other albums are scanned and
+        filtered in their usual order.
+        """
+
+        lower = _date_bound_utc(start)
+        upper = _date_bound_utc(end)
+        if lower is not None and upper is not None and lower >= upper:
+            return
+        if self._list_type not in _ASSET_DATE_LIST_TYPES:
+            yield from self._scanned_photos_between(lower, upper)
+            return
+        yield from self._ranked_photos_between(lower, upper)
+
+    def _scanned_photos_between(
+        self, lower: datetime | None, upper: datetime | None
+    ) -> Generator[PhotoAsset]:
+        for photo in self.photos:
+            if _in_date_range(photo.asset_date, lower, upper):
+                yield photo
+
+    def _photo_at_rank(self, rank: int) -> PhotoAsset | None:
+        return next(self._get_photos_at(rank, DirectionEnum.ASCENDING, 1), None)
+
+    def _find_range_start(
+        self, count: int, before_range: Callable[[PhotoAsset], bool]
+    ) -> int:
+        """Binary-search the first rank that is not ahead of the range."""
+
+        low, high = 0, count
+        while low < high:
+            middle = (low + high) // 2
+            photo = self._photo_at_rank(middle)
+            if photo is not None and before_range(photo):
+                low = middle + 1
+            else:
+                high = middle
+        return low
+
+    def _scan_range(
+        self,
+        start: int,
+        count: int,
+        before_range: Callable[[PhotoAsset], bool],
+        past_range: Callable[[PhotoAsset], bool],
+    ) -> Generator[PhotoAsset]:
+        """Yield in-range photos from rank ``start`` until the range ends."""
+
+        seen: set[str] = set()
+        offset = start
+        while offset < count:
+            num_results = 0
+            for photo in self._get_photos_at(
+                offset, DirectionEnum.ASCENDING, self.page_size
+            ):
+                num_results += 1
+                if photo.id in seen or before_range(photo):
+                    continue
+                if past_range(photo):
+                    return
+                seen.add(photo.id)
+                yield photo
+            if num_results == 0:
+                return
+            offset += num_results
+
+    def _ranked_photos_between(
+        self, lower: datetime | None, upper: datetime | None
+    ) -> Generator[PhotoAsset]:
+        """Binary-search the capture-date index, then scan the matching ranks."""
+
+        count = len(self)
+        first = self._photo_at_rank(0) if count > 0 else None
+        last = self._photo_at_rank(count - 1) if count > 1 else first
+        if first is None or last is None:
+            # Without a usable count the rank bounds are unknown: scan instead.
+            yield from self._scanned_photos_between(lower, upper)
+            return
+        before_range, past_range = _range_predicates(
+            first.asset_date >= last.asset_date, lower, upper
+        )
+        start = self._find_range_start(count, before_range)
+        yield from self._scan_range(start, count, before_range, past_range)
 
     def rename(self, value: str) -> None:
         """Rename the album to the given value."""
