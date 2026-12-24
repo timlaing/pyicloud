@@ -12,6 +12,7 @@ Public API:
   - RemindersService.update(reminder) -> None
   - RemindersService.delete(reminder) -> None
   - RemindersService.move(reminder, target_list) -> list[Reminder]
+  - RemindersService.reconcile_move(reminder, source, target, ...) -> list[Reminder]
   - RemindersService.set_early_reminders(reminder, alerts) -> None
   - RemindersService.set_urgent(reminder, enabled, person_id=None) -> None
   - RemindersService.add_location_trigger(reminder, ...) ->
@@ -54,6 +55,7 @@ from ._protocol import (
 from ._reads import ListDiscoveryState, RemindersReadAPI
 from ._writes import RemindersWriteAPI, reminder_date_alarm_time
 from .client import CloudKitRemindersClient
+from .exceptions import RemindersMoveIncompleteError
 from .models import (
     Alarm,
     AlarmWithTrigger,
@@ -404,13 +406,12 @@ class RemindersService(BaseService):
         list it is moved from is the one the server has it in, which can
         differ from a stale local ``list_id``. Its subtasks, at any depth, are
         found by reading that list (completed ones included) and are moved in
-        the same atomic request. Manually sorted lists keep a consistent
-        order: the moved reminders leave the source list's order and the
-        reminder is appended to the target list's order.
-
-        CloudKit cannot make the write depend on the list's membership, so a
-        subtask another client adds while the move is in flight can stay in
-        the source list.
+        the same atomic request. The source list is re-read afterwards, and
+        any late descendants added during the move follow in a second atomic
+        request, so children created concurrently are not left stranded.
+        Manually sorted lists keep a consistent order: the moved reminders
+        leave the source list's order and the reminder is appended to the
+        target list's order.
 
         Returns the subtasks that were moved along, read as ``reminders()``
         reads them (Urgent state included). ``reminder`` and those subtasks
@@ -424,6 +425,10 @@ class RemindersService(BaseService):
                 (for example a shared list when the reminder is private), or
                 is a list group or a deleted list.
             LookupError: ``reminder`` or ``target_list`` does not exist.
+            RemindersMoveIncompleteError: the main move committed, but reading
+                or moving late descendants failed. Call ``reconcile_move()``
+                with the error's ``source_list_id``, ``target_list_id`` and
+                ``moved_subtasks`` to repair any stranded children.
         """
         context = self._list_context(target_list)
         reads, writes = self._apis_for(reminder)
@@ -431,19 +436,99 @@ class RemindersService(BaseService):
         if context.id == source_list_id:
             return []
         subtasks = self._source_descendants(
-            reads, writes.route, source_list_id, reminder.id
+            reads, writes.route, source_list_id, [reminder.id]
         )
         writes.move(reminder, context, source_list_id, subtasks)
-        return subtasks
+        try:
+            late = self._reconcile_move(
+                reads, writes, reminder, context, source_list_id, subtasks
+            )
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            raise RemindersMoveIncompleteError(
+                f"Moved {reminder.id} to {context.id}, but reconciling late "
+                f"subtasks from {source_list_id} failed; call reconcile_move() "
+                "with this error's source and target to repair the move",
+                reminder_id=reminder.id,
+                source_list_id=source_list_id,
+                target_list_id=context.id,
+                moved_subtasks=subtasks,
+            ) from err
+        return [*subtasks, *late]
+
+    def reconcile_move(
+        self,
+        reminder: Reminder,
+        source_list: str | RemindersList,
+        target_list: str | RemindersList,
+        moved_subtasks: Sequence[Reminder] = (),
+    ) -> list[Reminder]:
+        """
+        Move any descendants left in ``source_list`` after an incomplete move.
+
+        Use this after :class:`RemindersMoveIncompleteError` to repair a
+        partial move: pass the error's ``source_list_id``, ``target_list_id``
+        and ``moved_subtasks``. The source list is re-read and any live
+        descendants of ``reminder`` or of ``moved_subtasks`` still there are
+        moved to ``target_list`` in one atomic request. Returns the subtasks
+        moved by this call.
+        """
+        source_context = self._list_context(source_list)
+        target_context = self._list_context(target_list)
+        routed = reminder.model_copy(
+            update={
+                "list_id": source_context.id,
+                "scope": source_context.scope,
+                "zone_name": source_context.zone_name,
+                "zone_owner": source_context.zone_owner,
+            }
+        )
+        reads, writes = self._apis_for(routed)
+        return self._reconcile_move(
+            reads,
+            writes,
+            reminder,
+            target_context,
+            source_context.id,
+            moved_subtasks,
+        )
+
+    def _reconcile_move(
+        self,
+        reads: RemindersReadAPI,
+        writes: RemindersWriteAPI,
+        reminder: Reminder,
+        target_list: RemindersList,
+        source_list_id: str,
+        moved_subtasks: Sequence[Reminder],
+    ) -> list[Reminder]:
+        """Re-read the source list and move descendants added during the move."""
+        roots = [reminder.id, *(item.id for item in moved_subtasks)]
+        late = self._source_descendants(reads, writes.route, source_list_id, roots)
+        if late:
+            writes.move_descendants(
+                reminder, target_list, source_list_id, moved_subtasks, late
+            )
+        return late
 
     @staticmethod
+    def _child_map(source: ListRemindersResult) -> dict[str, list[Reminder]]:
+        """Group reminders in a list by their parent record name."""
+        children: dict[str, list[Reminder]] = {}
+        for item in source.reminders:
+            if item.parent_reminder_id:
+                parent = _as_record_name(item.parent_reminder_id, "Reminder")
+                children.setdefault(parent, []).append(item)
+        return children
+
+    @classmethod
     def _source_descendants(
+        cls,
         reads: RemindersReadAPI,
         route: tuple[str, str, str | None],
         list_id: str,
-        reminder_id: str,
+        root_ids: Sequence[str],
     ) -> list[Reminder]:
-        """Return the live descendants of a reminder in a list, parents first.
+        """Return the live descendants of ``root_ids`` in a list, parents first.
 
         Deleted reminders are walked through but not returned. A live
         reminder under a deleted one is refused with ``ValueError``: moving
@@ -457,14 +542,10 @@ class RemindersService(BaseService):
             zone_name=zone_name,
             zone_owner=zone_owner,
         )
-        children: dict[str, list[Reminder]] = {}
-        for item in source.reminders:
-            if item.parent_reminder_id:
-                parent = _as_record_name(item.parent_reminder_id, "Reminder")
-                children.setdefault(parent, []).append(item)
-        root = _as_record_name(reminder_id, "Reminder")
-        pending: deque[tuple[str, str | None]] = deque([(root, None)])
-        seen = {root}
+        children = cls._child_map(source)
+        roots = [_as_record_name(name, "Reminder") for name in root_ids]
+        pending: deque[tuple[str, str | None]] = deque((name, None) for name in roots)
+        seen = set(roots)
         found: list[Reminder] = []
         while pending:
             name, deleted_ancestor = pending.popleft()
@@ -478,8 +559,8 @@ class RemindersService(BaseService):
                     continue
                 if deleted_ancestor:
                     raise ValueError(
-                        f"Cannot move {root}: its subtask {child_name} is under "
-                        f"the deleted subtask {deleted_ancestor}"
+                        f"A subtask {child_name} is under the deleted subtask "
+                        f"{deleted_ancestor}"
                     )
                 pending.append((child_name, None))
                 found.append(child)

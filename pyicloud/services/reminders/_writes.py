@@ -890,12 +890,18 @@ class RemindersWriteAPI:
             )
         return record
 
-    def _check_subtasks(self, subtasks: Sequence[Reminder], reminder_id: str) -> None:
+    def _check_subtasks(
+        self,
+        subtasks: Sequence[Reminder],
+        reminder_id: str,
+        ancestors: Sequence[str] = (),
+    ) -> None:
         """Require each subtask's parent to be moved before it.
 
-        The parent must be ``reminder_id`` or an earlier subtask.
+        The parent must be ``reminder_id``, one of ``ancestors``, or an earlier
+        subtask in ``subtasks``.
         """
-        known = {self._reminder_record_name(reminder_id)}
+        known = {self._reminder_record_name(name) for name in (reminder_id, *ancestors)}
         for child in subtasks:
             parent_name = self._reminder_record_name(child.parent_reminder_id or "")
             if parent_name not in known:
@@ -980,11 +986,84 @@ class RemindersWriteAPI:
             atomic=len(operations) > 1,
         )
         _assert_modify_success(modify_response, "Move reminder")
+        self._apply_move_result(
+            modify_response, moved, moved_names, target_list.id, now_ms
+        )
 
+    def move_descendants(
+        self,
+        reminder: Reminder,
+        target_list: RemindersList,
+        source_list_id: str,
+        moved: Sequence[Reminder],
+        subtasks: Sequence[Reminder],
+    ) -> None:
+        """Move subtasks that appeared in ``source_list_id`` after the main move.
+
+        ``moved`` are the descendants already moved with ``reminder``;
+        ``subtasks`` are the newly discovered live descendants, parents before
+        children. Every parent must already be in ``target_list`` or earlier in
+        ``subtasks``; reject the batch otherwise rather than split a hierarchy.
+        Their removal from a manually sorted source list order and model fields
+        are updated just as in ``move()``.
+        """
+        self._validate_move(reminder, target_list)
+        self._check_subtasks(
+            subtasks, reminder.id, ancestors=[item.id for item in moved]
+        )
+        moved_names = [self._reminder_record_name(item.id) for item in subtasks]
+        parent_names = {
+            self._reminder_record_name(item.parent_reminder_id or "")
+            for item in subtasks
+        } - set(moved_names)
+        records = self._lookup_records(
+            list(dict.fromkeys([*moved_names, *parent_names, source_list_id])),
+            "Look up records before moving late subtasks",
+        )
+        for name in parent_names:
+            parent = records.get(name)
+            parent_list = _ref_name(parent.fields, "List") if parent else None
+            if parent_list != target_list.id:
+                raise ValueError(
+                    f"Cannot move {name} to {target_list.id}: its parent is in "
+                    f"{parent_list or 'an unknown list'}"
+                )
+
+        now_ms = int(time.time() * 1000)
+        operations = [
+            self._move_reminder_operation(
+                item, record_name, target_list.id, records.get(record_name), now_ms
+            )
+            for item, record_name in zip(subtasks, moved_names, strict=True)
+        ]
+        source_update = self._source_order_update(
+            records.get(source_list_id), moved_names
+        )
+        if source_update is not None:
+            operations.append(source_update)
+        modify_response = self._get_raw().modify(
+            operations=operations,
+            zone_id=self._zone_id,
+            atomic=len(operations) > 1,
+        )
+        _assert_modify_success(modify_response, "Move late subtasks")
+        self._apply_move_result(
+            modify_response, subtasks, moved_names, target_list.id, now_ms
+        )
+
+    def _apply_move_result(
+        self,
+        modify_response: CKModifyResponse,
+        moved: Sequence[Reminder],
+        moved_names: Sequence[str],
+        target_list_id: str,
+        now_ms: int,
+    ) -> None:
+        """Update moved models with their new list, route, timestamp and tag."""
         modified = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
         scope, zone_name, zone_owner = self.route
         for item, record_name in zip(moved, moved_names, strict=True):
-            item.list_id = target_list.id
+            item.list_id = target_list_id
             item.modified = modified
             item.scope = scope
             item.zone_name = zone_name
@@ -1037,20 +1116,31 @@ class RemindersWriteAPI:
         order. Lists sorted any other way are left alone, as is an order that
         already has the wanted membership.
         """
-        moved_ids = [_as_raw_id(name, "Reminder") for name in moved_names]
         operations: list[CKModifyOperation] = []
-        if source is not None and source.fields.get_value("SortingStyle") == "manual":
-            order = self._mapper.reminder_ids_for_list_record(source)
-            kept = [raw_id for raw_id in order if raw_id not in moved_ids]
-            if kept != order:
-                operations.append(self._list_order_operation(source, kept))
+        source_update = self._source_order_update(source, moved_names)
+        if source_update is not None:
+            operations.append(source_update)
         if target.fields.get_value("SortingStyle") == "manual":
+            moved_id = _as_raw_id(moved_names[0], "Reminder")
             order = self._mapper.reminder_ids_for_list_record(target)
-            if moved_ids[0] not in order:
+            if moved_id not in order:
                 operations.append(
-                    self._list_order_operation(target, [*order, moved_ids[0]])
+                    self._list_order_operation(target, [*order, moved_id])
                 )
         return operations
+
+    def _source_order_update(
+        self,
+        source: CKRecord | None,
+        moved_names: Sequence[str],
+    ) -> CKModifyOperation | None:
+        """Remove moved reminders from a manually sorted source list order."""
+        if source is None or source.fields.get_value("SortingStyle") != "manual":
+            return None
+        moved_ids = {_as_raw_id(name, "Reminder") for name in moved_names}
+        order = self._mapper.reminder_ids_for_list_record(source)
+        kept = [raw_id for raw_id in order if raw_id not in moved_ids]
+        return self._list_order_operation(source, kept) if kept != order else None
 
     @staticmethod
     def _text_document_for_update(

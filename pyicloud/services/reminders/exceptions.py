@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
 from pyicloud.exceptions import PyiCloudException
+
+if TYPE_CHECKING:
+    from .models import Reminder
 
 
 class RemindersAuthError(PyiCloudException):
@@ -37,6 +43,33 @@ class RemindersZoneNotFoundError(RemindersApiError):
     ):
         super().__init__(message, payload)
         self.zone_name = zone_name
+
+
+class RemindersMoveIncompleteError(RemindersApiError):
+    """The move committed, but reconciling late subtasks failed.
+
+    CloudKit cannot tie the move to the source list's membership, so a subtask
+    another client adds while the move is in flight can stay in
+    ``source_list_id``. ``moved_subtasks`` are the descendants already moved to
+    ``target_list_id``. Call ``RemindersService.reconcile_move()`` with the
+    reminder, ``source_list_id``, ``target_list_id`` and ``moved_subtasks`` to
+    move any stranded descendants on retry.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reminder_id: str,
+        source_list_id: str,
+        target_list_id: str,
+        moved_subtasks: Sequence[Reminder] = (),
+    ):
+        super().__init__(message)
+        self.reminder_id = reminder_id
+        self.source_list_id = source_list_id
+        self.target_list_id = target_list_id
+        self.moved_subtasks = list(moved_subtasks)
 
 
 class CRDTDecodeError(ValueError):
