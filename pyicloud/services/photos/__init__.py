@@ -25,12 +25,14 @@ from .exceptions import (
     PhotosAuthError,
     PhotosRateLimited,
     PhotosServiceException,
+    PhotosSharedAlbumCopyError,
     PhotosZoneNotFoundError,
 )
 from .mappers import record_change_tag
 from .models import (
     PhotoChangeEvent,
     PhotoResource,
+    PhotosCopyJobStatus,
     PhotosPutAssetResult,
     PhotosUploadResponse,
     SmartAlbumSpec,
@@ -92,10 +94,12 @@ __all__ = [
     "PhotoSyncState",
     "PhotosApiError",
     "PhotosAuthError",
+    "PhotosCopyJobStatus",
     "PhotosPutAssetResult",
     "PhotosRateLimited",
     "PhotosService",
     "PhotosServiceException",
+    "PhotosSharedAlbumCopyError",
     "PhotosUploadResponse",
     "PhotosZoneNotFoundError",
     "SQLitePhotoSyncState",

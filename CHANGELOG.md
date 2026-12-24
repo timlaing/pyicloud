@@ -13,6 +13,12 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - `BasePhotoAlbum.photos_between(start, end)` yields the photos captured in a
   date range, using a binary search over capture-date indexes, and
   `icloud photos list` gains `--since` and `--until` to filter by capture date.
+- Add photos already in iCloud Photos to a shared album with
+  `PhotoLibrary.add_photos` and `icloud photos add-to-shared-album`. Shared
+  albums (`SharedCollection-` zones) are now discovered with the
+  `shared-album` scope and a `title`, and their photos can be listed.
+  A copy job iCloud reports `FAILED` counts as done when its photos reached
+  the album in this batch.
 
 ### Fixed
 
@@ -34,6 +40,14 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   whole change history: `RemindersService.lists()`, and `list_reminders()` with
   a list ID string, went from about 45 seconds to under a second on a
   long-used account. The changes feed remains the fallback.
+- Look up a photo by id in a library's All Photos (`library.all[photo_id]`,
+  `.get()`) with a direct record lookup. The list index ignores the
+  `recordName` filter in a Shared Library, so the lookup fell back to paging
+  every photo: about three minutes on a 10,000-item library, now a quarter of
+  a second.
+- `PhotoLibrary.add_photos` now exposes partial progress (`batch_id`,
+  `statuses`, `copied`) on failure, retries a batch safely through
+  `batch_id=...`, and shares one timeout across the whole batch.
 
 ### Documentation
 

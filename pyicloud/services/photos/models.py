@@ -217,6 +217,36 @@ class PhotosPutAssetRequest(CKModel):
     importGroup: str
 
 
+COPY_JOB_FINISHED_STATUSES = frozenset({"COMPLETED", "FAILED", "UNKNOWN"})
+
+
+class PhotosCopyJobStatus(CKModel):
+    """Status of a server-side record copy job (``/records/copy/status``).
+
+    iCloud Photos copies existing assets into a shared album with such a job
+    rather than uploading them again.
+    """
+
+    jobID: str
+    status: str
+    itemsProcessed: int = 0
+    estimatedTotalItems: int | None = None
+    reason: str = ""
+    serverErrorCode: str | None = None
+
+    @property
+    def is_finished(self) -> bool:
+        """Return whether the job stopped, successfully or not."""
+
+        return self.status in COPY_JOB_FINISHED_STATUSES
+
+    @property
+    def is_success(self) -> bool:
+        """Return whether the job copied its records."""
+
+        return self.status == "COMPLETED"
+
+
 class PhotosUploadStatusRequest(CKModel):
     """Request body for ``/photosupload/uploadStatus``."""
 

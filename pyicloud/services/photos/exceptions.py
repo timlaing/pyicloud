@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from pyicloud.exceptions import PyiCloudException
 
 if TYPE_CHECKING:
+    from .models import PhotosCopyJobStatus
     from .service import BasePhotoAlbum, PhotoAsset
 
 
@@ -66,3 +67,27 @@ class PhotosZoneNotFoundError(PhotosApiError):
     ) -> None:
         super().__init__(message, payload)
         self.zone_name = zone_name
+
+
+class PhotosSharedAlbumCopyError(PhotosApiError):
+    """A shared-album copy or post failed after partially applying a batch.
+
+    ``batch_id`` identifies the batch for a safe retry with
+    ``PhotoLibrary.add_photos(..., batch_id=...)``; ``statuses`` holds the
+    completed copy jobs and ``copied`` the asset ids already in the album.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        batch_id: str,
+        statuses: list[PhotosCopyJobStatus] | None = None,
+        copied: list[str] | None = None,
+        payload: object | None = None,
+        status: int | None = None,
+    ) -> None:
+        super().__init__(message, payload=payload, status=status)
+        self.batch_id = batch_id
+        self.statuses = statuses or []
+        self.copied = copied or []
