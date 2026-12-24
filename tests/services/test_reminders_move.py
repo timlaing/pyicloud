@@ -20,7 +20,10 @@ from pyicloud.common.cloudkit import (
 from pyicloud.services.reminders import RemindersService
 from pyicloud.services.reminders._protocol import _encode_urgent_presentation_alarms
 from pyicloud.services.reminders._writes import RemindersWriteAPI
-from pyicloud.services.reminders.exceptions import RemindersApiError
+from pyicloud.services.reminders.exceptions import (
+    RemindersApiError,
+    RemindersMoveIncompleteError,
+)
 from pyicloud.services.reminders.models import Reminder, RemindersList
 
 SOURCE = "List/SOURCE"
@@ -140,18 +143,25 @@ def _tokens(op: Any) -> dict[str, Any]:
     return tokens["map"]
 
 
-def _list_queries(raw: MagicMock, *pages: list[Any]) -> None:
-    """Answer successive ``reminderList`` queries with ``pages``.
+def _list_queries(
+    raw: MagicMock, *pages: list[Any], later: list[Any] | None = None
+) -> None:
+    """Answer the initial ``reminderList`` query with ``pages``.
 
-    The last page repeats; other queries (list discovery) find nothing.
+    Subsequent source-list reads (the post-move reconciliation) return
+    ``later``, defaulting to an empty list. Other queries find nothing.
     """
     queue = list(pages)
+    follow_up = list(later or [])
 
     def query(**kwargs: Any) -> CKQueryResponse:
         if kwargs["query"].recordType != "reminderList":
             return CKQueryResponse(records=[])
-        records = queue.pop(0) if len(queue) > 1 else queue[0]
-        return CKQueryResponse(records=records)
+        if len(queue) > 1:
+            return CKQueryResponse(records=queue.pop(0))
+        if queue:
+            return CKQueryResponse(records=queue.pop(0))
+        return CKQueryResponse(records=follow_up)
 
     raw.query.side_effect = query
 
@@ -191,7 +201,7 @@ def test_plain_move_points_list_and_parent_at_target() -> None:
     assert reminder.list_id == TARGET
     assert reminder.record_change_tag == "Reminder/R-new"
     assert reminder.modified is not None
-    assert _queried_lists(raw) == [SOURCE]
+    assert _queried_lists(raw) == [SOURCE, SOURCE]
 
 
 def test_move_merges_resolution_token_map() -> None:
@@ -366,10 +376,11 @@ def test_move_refuses_a_live_subtask_under_a_deleted_one() -> None:
     )
     reminder = _reminder()
 
+    target = _target()
     with pytest.raises(
         ValueError, match="Reminder/C is under the deleted subtask Reminder/B"
     ):
-        svc.move(reminder, _target())
+        svc.move(reminder, target)
 
     raw.modify.assert_not_called()
     assert reminder.list_id == SOURCE
@@ -432,7 +443,7 @@ def test_move_uses_the_persisted_list() -> None:
 
     svc.move(reminder, _target())
 
-    assert _queried_lists(raw) == ["List/ACTUAL"]
+    assert _queried_lists(raw) == ["List/ACTUAL", "List/ACTUAL"]
     ops = _ops(raw)
     assert list(ops) == ["Reminder/R", "List/ACTUAL"]
     assert json.loads(ops["List/ACTUAL"].record.fields["ReminderIDs"].value) == ["A"]
@@ -467,8 +478,9 @@ def test_move_rejects_another_zone(target: RemindersList) -> None:
     """CloudKit cannot move a record across zones or databases."""
     svc, raw = _service()
 
+    reminder = _reminder()
     with pytest.raises(ValueError, match="another zone"):
-        svc.move(_reminder(), target)
+        svc.move(reminder, target)
 
     raw.lookup.assert_not_called()
     assert not _queried_lists(raw)
@@ -481,8 +493,9 @@ def test_move_rejects_shared_reminder_to_private_list() -> None:
     svc._shared_raw = MagicMock()
     shared = _reminder(**SHARED_ROUTE)
 
+    target = _target()
     with pytest.raises(ValueError, match="another zone"):
-        svc.move(shared, _target())
+        svc.move(shared, target)
 
     svc._shared_raw.modify.assert_not_called()
 
@@ -491,8 +504,10 @@ def test_move_rejects_subtasks() -> None:
     """A subtask moves with its parent, not on its own."""
     svc, raw = _service()
 
+    reminder = _reminder(parent_reminder_id="PARENT")
+    target = _target()
     with pytest.raises(ValueError, match="Reminder/PARENT instead"):
-        svc.move(_reminder(parent_reminder_id="PARENT"), _target())
+        svc.move(reminder, target)
 
     raw.modify.assert_not_called()
 
@@ -505,8 +520,9 @@ def test_move_rejects_a_persisted_subtask() -> None:
     )
     reminder = _reminder()
 
+    target = _target()
     with pytest.raises(ValueError, match="Reminder/PARENT instead"):
-        svc.move(reminder, _target())
+        svc.move(reminder, target)
 
     assert not _queried_lists(raw)
     raw.modify.assert_not_called()
@@ -530,8 +546,10 @@ def test_move_rejects_unusable_reminder(
     """A reminder the server lacks, or has in no list, cannot be moved."""
     svc, raw = _service(*records, _list_record(TARGET, "title"))
 
+    reminder = _reminder()
+    target = _target()
     with pytest.raises(error, match=match):
-        svc.move(_reminder(), _target())
+        svc.move(reminder, target)
 
     raw.modify.assert_not_called()
 
@@ -566,8 +584,10 @@ def test_move_rejects_unusable_target(
         records.append(target_record)
     svc, raw = _service(*records)
 
+    reminder = _reminder()
+    target = _target()
     with pytest.raises(error, match=match):
-        svc.move(_reminder(), _target())
+        svc.move(reminder, target)
 
     assert not _queried_lists(raw)
     raw.modify.assert_not_called()
@@ -608,8 +628,9 @@ def test_move_reports_lookup_and_modify_errors() -> None:
         ]
     )
     reminder = _reminder()
+    target = _target()
     with pytest.raises(RemindersApiError, match="ACCESS_DENIED"):
-        svc.move(reminder, _target())
+        svc.move(reminder, target)
     raw.modify.assert_not_called()
 
     svc, raw = _service(_reminder_record("Reminder/R"), _list_record(TARGET, "title"))
@@ -621,8 +642,9 @@ def test_move_reports_lookup_and_modify_errors() -> None:
             )
         ]
     )
+    target = _target()
     with pytest.raises(RemindersApiError, match="CONFLICT"):
-        svc.move(reminder, _target())
+        svc.move(reminder, target)
     assert raw.modify.call_count == 1
     assert reminder.list_id == SOURCE
     assert reminder.record_change_tag == "Reminder/R-old"
@@ -638,8 +660,10 @@ def test_write_api_rejects_foreign_subtasks() -> None:
     early = _reminder("Reminder/G", parent_reminder_id="Reminder/C")
 
     for children in ([stranger], [orphan], [early, _reminder("Reminder/C")]):
+        reminder = _reminder()
+        target = _target()
         with pytest.raises(ValueError, match="not a subtask of a reminder moved"):
-            writes.move(_reminder(), _target(), SOURCE, children)
+            writes.move(reminder, target, SOURCE, children)
 
     raw.lookup.assert_not_called()
     raw.modify.assert_not_called()
@@ -653,8 +677,9 @@ def test_write_api_rechecks_the_reminder_before_writing() -> None:
         (_reminder_record("Reminder/R", parent="Reminder/P"), "Reminder/P instead"),
     ):
         svc, raw = _service(record, _list_record(TARGET, "title"))
+        target = _target()
         with pytest.raises(ValueError, match=match):
-            svc._writes.move(reminder, _target(), SOURCE)
+            svc._writes.move(reminder, target, SOURCE)
         raw.modify.assert_not_called()
 
     svc, raw = _service()
@@ -718,3 +743,128 @@ def test_unscoped_reminder_in_cached_shared_list_keeps_its_route() -> None:
     reads, writes = svc._apis_for(reminder)
     assert writes.route == ("shared", "Shared", "OWNER")
     assert reads is not svc._reads
+
+
+def test_move_reconciles_a_subtask_created_during_the_move() -> None:
+    """A child created after the source scan follows in a second atomic write."""
+    child = _reminder_record("Reminder/C", parent="Reminder/R")
+    late = _reminder_record("Reminder/LATE", parent="Reminder/C")
+    before = {
+        "Reminder/R": _reminder_record("Reminder/R", PRIOR_TOKENS),
+        "Reminder/C": child,
+        "Reminder/LATE": late,
+        SOURCE: _list_record(SOURCE, order=["R", "C", "LATE"]),
+        TARGET: _list_record(TARGET, order=[]),
+    }
+    after = dict(before)
+    after["Reminder/R"] = _reminder_record("Reminder/R", PRIOR_TOKENS, list_id=TARGET)
+    after["Reminder/C"] = _reminder_record(
+        "Reminder/C", PRIOR_TOKENS, list_id=TARGET, parent="Reminder/R"
+    )
+    after[SOURCE] = _list_record(SOURCE, order=["LATE"])
+    svc, raw = _service()
+    raw.lookup.side_effect = lambda *, record_names, zone_id: CKLookupResponse(
+        records=[
+            current[name]
+            for current in (after if raw.modify.call_count else before,)
+            for name in record_names
+            if name in current
+        ]
+    )
+    _list_queries(raw, [child], later=[late])
+    reminder = _reminder()
+
+    moved = svc.move(reminder, _target())
+
+    assert [item.id for item in moved] == ["Reminder/C", "Reminder/LATE"]
+    assert raw.modify.call_count == 2
+    assert set(_ops(raw, 0)) == {"Reminder/R", "Reminder/C", SOURCE, TARGET}
+    late_op = _ops(raw, 1)["Reminder/LATE"]
+    assert late_op.record.parent.recordName == TARGET
+    assert late_op.record.fields["List"].value.recordName == TARGET
+    assert json.loads(_ops(raw, 1)[SOURCE].record.fields["ReminderIDs"].value) == []
+    assert moved[1].list_id == TARGET
+    assert moved[1].record_change_tag == "Reminder/LATE-new"
+
+
+def test_move_reports_an_incomplete_reconciliation_and_recovers() -> None:
+    """A follow-up read failure exposes a resumable partial move."""
+    child = _reminder_record("Reminder/C", parent="Reminder/R")
+    late = _reminder_record("Reminder/LATE", parent="Reminder/R")
+    before = {
+        "Reminder/R": _reminder_record("Reminder/R", PRIOR_TOKENS),
+        "Reminder/C": child,
+        "Reminder/LATE": late,
+        SOURCE: _list_record(SOURCE, "title"),
+        TARGET: _list_record(TARGET, "title"),
+    }
+    after = dict(before)
+    after["Reminder/R"] = _reminder_record("Reminder/R", PRIOR_TOKENS, list_id=TARGET)
+    svc, raw = _service()
+    raw.lookup.side_effect = lambda *, record_names, zone_id: CKLookupResponse(
+        records=[
+            current[name]
+            for current in (after if raw.modify.call_count else before,)
+            for name in record_names
+            if name in current
+        ]
+    )
+    queries = 0
+
+    def query(**kwargs: Any) -> CKQueryResponse:
+        nonlocal queries
+        if kwargs["query"].recordType != "reminderList":
+            return CKQueryResponse(records=[])
+        queries += 1
+        if queries == 1:
+            return CKQueryResponse(records=[child])
+        if queries == 2:
+            raise RemindersApiError("READ_FAILED")
+        return CKQueryResponse(records=[late])
+
+    raw.query.side_effect = query
+    reminder = _reminder()
+    target = _target()
+
+    with pytest.raises(RemindersMoveIncompleteError) as raised:
+        svc.move(reminder, target)
+
+    err = raised.value
+    assert err.source_list_id == SOURCE
+    assert err.target_list_id == TARGET
+    assert [item.id for item in err.moved_subtasks] == ["Reminder/C"]
+    assert isinstance(err.__cause__, RemindersApiError)
+    assert reminder.list_id == TARGET
+
+    recovered = svc.reconcile_move(
+        reminder,
+        err.source_list_id,
+        err.target_list_id,
+        err.moved_subtasks,
+    )
+
+    assert [item.id for item in recovered] == ["Reminder/LATE"]
+    assert raw.modify.call_count == 2
+    assert _ops(raw)["Reminder/LATE"].record.fields["List"].value.recordName == TARGET
+    assert recovered[0].list_id == TARGET
+
+
+def test_reconcile_move_rejects_a_late_subtask_with_a_source_parent() -> None:
+    """A late child whose moved parent is still in source is not moved."""
+    late = _reminder_record("Reminder/LATE", parent="Reminder/C")
+    svc, raw = _service(
+        _reminder_record("Reminder/C", parent="Reminder/R"),
+        late,
+        _list_record(SOURCE, "title"),
+        _list_record(TARGET, "title"),
+    )
+    _list_queries(raw, [late])
+    reminder = _reminder()
+    reminder.list_id = TARGET
+    parent = _reminder("Reminder/C")
+    target = _target()
+
+    with pytest.raises(ValueError, match="its parent is in List/SOURCE"):
+        svc.reconcile_move(reminder, SOURCE, target, [parent])
+
+    raw.modify.assert_not_called()
