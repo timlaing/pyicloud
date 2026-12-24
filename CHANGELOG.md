@@ -20,6 +20,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   `INT64_LIST` values written since 2026.12.1 with `BAD_REQUEST`, so
   `create_recurrence_rule()` failed for every rule, including plain daily ones.
 
+### Documentation
+
+- Refresh the README service descriptions to summarize supported capabilities consistently.
+
 ## [2026.12.4] - 2026-12-18
 
 ### Fixed
