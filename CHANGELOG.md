@@ -15,6 +15,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - Keep the minimum `protobuf` pin at the declared 6.33.5 runtime lower bound so
   the minimum-runtime installation check passes again after Dependabot bumped
   only `requirements_min.txt` to 7.37.1 (#632).
+- Write Reminders recurrence selectors as JSON `BYTES` fields and omit unset
+  selectors when creating a rule. CloudKit rejected the `EMPTY_LIST` and
+  `INT64_LIST` values written since 2026.12.1 with `BAD_REQUEST`, so
+  `create_recurrence_rule()` failed for every rule, including plain daily ones.
 
 ## [2026.12.4] - 2026-12-18
 

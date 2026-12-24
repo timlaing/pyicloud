@@ -111,8 +111,10 @@ class TestEncodeSelectors:
         ]
 
     def test_days_of_week_field(self) -> None:
-        """The CloudKit field is EMPTY_LIST or base64 BYTES."""
-        assert encode_days_of_week_field([]) == {"type": "EMPTY_LIST", "value": []}
+        """The CloudKit field is base64 BYTES holding a JSON array."""
+        empty = encode_days_of_week_field([])
+        assert empty["type"] == "BYTES"
+        assert json.loads(base64.b64decode(empty["value"])) == []
         field = encode_days_of_week_field([RecurrenceDayOfWeek(day_of_the_week=1)])
         assert field["type"] == "BYTES"
         assert json.loads(base64.b64decode(field["value"])) == [
@@ -120,9 +122,13 @@ class TestEncodeSelectors:
         ]
 
     def test_int_selector_field(self) -> None:
-        """Numeric selectors are EMPTY_LIST or INT64_LIST."""
-        assert encode_int_selector_field([]) == {"type": "EMPTY_LIST", "value": []}
-        assert encode_int_selector_field([1, -1]) == {
-            "type": "INT64_LIST",
-            "value": [1, -1],
-        }
+        """Numeric selectors are base64 BYTES holding a JSON array."""
+        for values in ([], [1, -1]):
+            field = encode_int_selector_field(values)
+            assert field["type"] == "BYTES"
+            assert json.loads(base64.b64decode(field["value"])) == values
+
+    def test_int_selector_field_round_trips(self) -> None:
+        """Encoded numeric selectors decode back to the same values."""
+        field = encode_int_selector_field([1, 15, -1])
+        assert decode_int_selector(base64.b64decode(field["value"])) == [1, 15, -1]
