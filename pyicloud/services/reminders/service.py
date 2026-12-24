@@ -472,17 +472,10 @@ class RemindersService(BaseService):
         moved to ``target_list`` in one atomic request. Returns the subtasks
         moved by this call.
         """
-        source_context = self._list_context(source_list)
-        target_context = self._list_context(target_list)
-        routed = reminder.model_copy(
-            update={
-                "list_id": source_context.id,
-                "scope": source_context.scope,
-                "zone_name": source_context.zone_name,
-                "zone_owner": source_context.zone_owner,
-            }
-        )
-        reads, writes = self._apis_for(routed)
+        reads, writes = self._apis_for(reminder)
+        route = writes.route
+        source_context = self._move_list_context(source_list, route)
+        target_context = self._move_list_context(target_list, route)
         return self._reconcile_move(
             reads,
             writes,
@@ -491,6 +484,27 @@ class RemindersService(BaseService):
             source_context.id,
             moved_subtasks,
         )
+
+    @staticmethod
+    def _move_list_context(
+        value: str | RemindersList,
+        route: tuple[str, str, str | None],
+    ) -> RemindersList:
+        """Interpret a reconciliation list ID inside an already resolved route."""
+        context = (
+            value
+            if isinstance(value, RemindersList)
+            else RemindersList(
+                id=value,
+                title="",
+                scope=route[0],
+                zone_name=route[1],
+                zone_owner=route[2],
+            )
+        )
+        if (context.scope, context.zone_name, context.zone_owner) != route:
+            raise ValueError(f"Cannot reconcile a move to {context.id} in another zone")
+        return context
 
     def _reconcile_move(
         self,

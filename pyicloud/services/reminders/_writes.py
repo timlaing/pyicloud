@@ -1017,9 +1017,17 @@ class RemindersWriteAPI:
             for item in subtasks
         } - set(moved_names)
         records = self._lookup_records(
-            list(dict.fromkeys([*moved_names, *parent_names, source_list_id])),
+            list(
+                dict.fromkeys([
+                    *moved_names,
+                    *parent_names,
+                    source_list_id,
+                    target_list.id,
+                ])
+            ),
             "Look up records before moving late subtasks",
         )
+        self._move_target(records.get(target_list.id), target_list.id)
         for name in parent_names:
             parent = records.get(name)
             parent_list = _ref_name(parent.fields, "List") if parent else None
