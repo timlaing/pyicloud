@@ -12,6 +12,9 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 - Refresh expired iCloud Photos download URLs on HTTP 410 and retry once,
   without treating an unavailable asset URL as a withdrawn API endpoint (#630).
+- Keep the minimum `protobuf` pin at the declared 6.33.5 runtime lower bound so
+  the minimum-runtime installation check passes again after Dependabot bumped
+  only `requirements_min.txt` to 7.37.1 (#632).
 
 ## [2026.12.4] - 2026-12-18
 
