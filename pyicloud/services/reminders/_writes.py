@@ -1037,12 +1037,30 @@ class RemindersWriteAPI:
                     f"{parent_list or 'an unknown list'}"
                 )
 
+        # Guard external parents' revisions in the same atomic batch, so a
+        # parent moved to another list after the lookup aborts this write.
+        parent_guards = [
+            CKModifyOperation(
+                operationType="update",
+                record=self._write_record(
+                    record_name=name,
+                    record_type=parent.recordType,
+                    fields={},
+                    record_change_tag=parent.recordChangeTag,
+                ),
+            )
+            for name in sorted(parent_names)
+            if (parent := records.get(name)) is not None
+        ]
         now_ms = int(time.time() * 1000)
         operations = [
-            self._move_reminder_operation(
-                item, record_name, target_list.id, records.get(record_name), now_ms
-            )
-            for item, record_name in zip(subtasks, moved_names, strict=True)
+            *parent_guards,
+            *(
+                self._move_reminder_operation(
+                    item, record_name, target_list.id, records.get(record_name), now_ms
+                )
+                for item, record_name in zip(subtasks, moved_names, strict=True)
+            ),
         ]
         source_update = self._source_order_update(
             records.get(source_list_id), moved_names

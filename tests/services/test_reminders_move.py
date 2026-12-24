@@ -779,7 +779,8 @@ def test_move_reconciles_a_subtask_created_during_the_move() -> None:
     assert [item.id for item in moved] == ["Reminder/C", "Reminder/LATE"]
     assert raw.modify.call_count == 2
     assert set(_ops(raw, 0)) == {"Reminder/R", "Reminder/C", SOURCE, TARGET}
-    late_op = _ops(raw, 1)["Reminder/LATE"]
+    second_ops = _ops(raw, 1)
+    late_op = second_ops["Reminder/LATE"]
     assert late_op.record.parent.recordName == TARGET
     assert late_op.record.fields["List"].value.recordName == TARGET
     assert json.loads(_ops(raw, 1)[SOURCE].record.fields["ReminderIDs"].value) == []
@@ -845,7 +846,10 @@ def test_move_reports_an_incomplete_reconciliation_and_recovers() -> None:
 
     assert [item.id for item in recovered] == ["Reminder/LATE"]
     assert raw.modify.call_count == 2
-    assert _ops(raw)["Reminder/LATE"].record.fields["List"].value.recordName == TARGET
+    second_ops = _ops(raw)
+    assert second_ops["Reminder/R"].record.recordChangeTag == "Reminder/R-old"
+    assert not second_ops["Reminder/R"].record.fields
+    assert second_ops["Reminder/LATE"].record.fields["List"].value.recordName == TARGET
     assert recovered[0].list_id == TARGET
 
 
