@@ -10,6 +10,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Added
 
+- Upload large files to iCloud Drive in bounded memory with
+  `DriveNode.upload_stream(stream, name, size)`. The source needs only
+  `read(size)`, so it does not have to be seekable, and `on_progress` and
+  `timeout` are optional. A stream that does not match `size` raises
+  `PyiCloudUploadSizeException` and creates no file.
 - `BasePhotoAlbum.photos_between(start, end)` yields the photos captured in a
   date range, using a binary search over capture-date indexes, and
   `icloud photos list` gains `--since` and `--until` to filter by capture date.
