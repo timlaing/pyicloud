@@ -1011,16 +1011,22 @@ class RemindersWriteAPI:
         self._check_subtasks(
             subtasks, reminder.id, ancestors=[item.id for item in moved]
         )
+        reminder_name = self._reminder_record_name(reminder.id)
+        ancestor_names = {
+            reminder_name,
+            *(self._reminder_record_name(item.id) for item in moved),
+        }
         moved_names = [self._reminder_record_name(item.id) for item in subtasks]
         parent_names = {
             self._reminder_record_name(item.parent_reminder_id or "")
             for item in subtasks
         } - set(moved_names)
+        guarded_names = sorted(parent_names | {reminder_name})
         records = self._lookup_records(
             list(
                 dict.fromkeys([
                     *moved_names,
-                    *parent_names,
+                    *guarded_names,
                     source_list_id,
                     target_list.id,
                 ])
@@ -1028,30 +1034,9 @@ class RemindersWriteAPI:
             "Look up records before moving late subtasks",
         )
         self._move_target(records.get(target_list.id), target_list.id)
-        for name in parent_names:
-            parent = records.get(name)
-            parent_list = _ref_name(parent.fields, "List") if parent else None
-            if parent_list != target_list.id:
-                raise ValueError(
-                    f"Cannot move {name} to {target_list.id}: its parent is in "
-                    f"{parent_list or 'an unknown list'}"
-                )
-
-        # Guard external parents' revisions in the same atomic batch, so a
-        # parent moved to another list after the lookup aborts this write.
-        parent_guards = [
-            CKModifyOperation(
-                operationType="update",
-                record=self._write_record(
-                    record_name=name,
-                    record_type=parent.recordType,
-                    fields={},
-                    record_change_tag=parent.recordChangeTag,
-                ),
-            )
-            for name in sorted(parent_names)
-            if (parent := records.get(name)) is not None
-        ]
+        parent_guards = self._reconcile_parent_guards(
+            records, guarded_names, reminder_name, ancestor_names, target_list.id
+        )
         now_ms = int(time.time() * 1000)
         operations = [
             *parent_guards,
@@ -1076,6 +1061,53 @@ class RemindersWriteAPI:
         self._apply_move_result(
             modify_response, subtasks, moved_names, target_list.id, now_ms
         )
+        guarded_set = set(guarded_names)
+        for item in (reminder, *moved):
+            item_name = self._reminder_record_name(item.id)
+            if item_name in guarded_set:
+                _refresh_record_change_tag(modify_response, item, item_name)
+
+    def _reconcile_parent_guards(
+        self,
+        records: dict[str, CKRecord],
+        guarded_names: Sequence[str],
+        reminder_name: str,
+        ancestor_names: set[str],
+        target_list_id: str,
+    ) -> list[CKModifyOperation]:
+        """Validate external ancestors in ``target_list_id`` and guard them."""
+        guards: list[CKModifyOperation] = []
+        for name in guarded_names:
+            parent = records.get(name)
+            parent_list = _ref_name(parent.fields, "List") if parent else None
+            if parent is None or parent_list != target_list_id:
+                raise ValueError(
+                    f"Cannot move {name} to {target_list_id}: its parent is in "
+                    f"{parent_list or 'an unknown list'}"
+                )
+            if parent.fields.get_value("Deleted"):
+                raise ValueError(f"Cannot move subtasks under deleted reminder {name}")
+            server_parent = _ref_name(parent.fields, "ParentReminder")
+            if name == reminder_name:
+                if server_parent:
+                    raise self._subtask_move_error(server_parent)
+            elif server_parent not in ancestor_names:
+                raise ValueError(
+                    f"Cannot move subtasks under {name}: it was re-parented to "
+                    f"{server_parent or 'root'}"
+                )
+            guards.append(
+                CKModifyOperation(
+                    operationType="update",
+                    record=self._write_record(
+                        record_name=name,
+                        record_type=parent.recordType,
+                        fields={},
+                        record_change_tag=parent.recordChangeTag,
+                    ),
+                )
+            )
+        return guards
 
     def _apply_move_result(
         self,

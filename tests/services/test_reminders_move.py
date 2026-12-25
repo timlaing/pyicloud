@@ -924,3 +924,97 @@ def test_reconcile_move_uses_the_reminder_route_for_string_ids() -> None:
     bad_target = _target()
     with pytest.raises(ValueError, match="another zone"):
         svc.reconcile_move(reminder, SOURCE, bad_target)
+
+
+def test_reconcile_move_rejects_re_parented_moved_parent() -> None:
+    """A late grandchild is refused if its moved parent was re-parented elsewhere."""
+    late = _reminder_record("Reminder/LATE", parent="Reminder/C")
+    svc, raw = _service(
+        _reminder_record("Reminder/R", list_id=TARGET),
+        _reminder_record("Reminder/C", list_id=TARGET, parent="Reminder/OTHER"),
+        late,
+        _list_record(SOURCE, "title"),
+        _list_record(TARGET, "title"),
+    )
+    _list_queries(raw, [late])
+    reminder = _reminder()
+    reminder.list_id = TARGET
+    moved_child = _reminder("Reminder/C", parent_reminder_id="Reminder/R")
+    moved_child.list_id = TARGET
+
+    with pytest.raises(ValueError, match="re-parented to Reminder/OTHER"):
+        svc.reconcile_move(reminder, SOURCE, _target(), [moved_child])
+
+    raw.modify.assert_not_called()
+
+
+def test_reconcile_move_rejects_moved_or_re_parented_root() -> None:
+    """A late grandchild is refused if the root left target or became a subtask."""
+    late = _reminder_record("Reminder/LATE", parent="Reminder/C")
+    for root_record, match in (
+        (_reminder_record("Reminder/R", list_id="List/THIRD"), "is in List/THIRD"),
+        (
+            _reminder_record("Reminder/R", list_id=TARGET, parent="Reminder/OTHER"),
+            "Reminder/OTHER instead",
+        ),
+    ):
+        svc, raw = _service(
+            root_record,
+            _reminder_record("Reminder/C", list_id=TARGET, parent="Reminder/R"),
+            late,
+            _list_record(SOURCE, "title"),
+            _list_record(TARGET, "title"),
+        )
+        _list_queries(raw, [late])
+        reminder = _reminder()
+        reminder.list_id = TARGET
+        moved_child = _reminder("Reminder/C", parent_reminder_id="Reminder/R")
+        moved_child.list_id = TARGET
+
+        with pytest.raises(ValueError, match=match):
+            svc.reconcile_move(reminder, SOURCE, _target(), [moved_child])
+
+        raw.modify.assert_not_called()
+
+
+def test_reconcile_move_rejects_deleted_external_parent() -> None:
+    """A late subtask is refused if its parent in the target list was deleted."""
+    late = _reminder_record("Reminder/LATE", parent="Reminder/R")
+    svc, raw = _service(
+        _reminder_record(
+            "Reminder/R", list_id=TARGET, Deleted={"type": "INT64", "value": 1}
+        ),
+        late,
+        _list_record(SOURCE, "title"),
+        _list_record(TARGET, "title"),
+    )
+    _list_queries(raw, [late])
+    reminder = _reminder()
+    reminder.list_id = TARGET
+
+    with pytest.raises(ValueError, match="under deleted reminder Reminder/R"):
+        svc.reconcile_move(reminder, SOURCE, _target())
+
+    raw.modify.assert_not_called()
+
+
+def test_reconcile_move_refreshes_guarded_parent_change_tags() -> None:
+    """Guarded external parents take the new change tag returned by modify."""
+    late = _reminder_record("Reminder/LATE", parent="Reminder/C")
+    svc, raw = _service(
+        _reminder_record("Reminder/R", list_id=TARGET),
+        _reminder_record("Reminder/C", list_id=TARGET, parent="Reminder/R"),
+        late,
+        _list_record(SOURCE, "title"),
+        _list_record(TARGET, "title"),
+    )
+    _list_queries(raw, [late])
+    reminder = _reminder()
+    reminder.list_id = TARGET
+    moved_child = _reminder("Reminder/C", parent_reminder_id="Reminder/R")
+    moved_child.list_id = TARGET
+
+    svc.reconcile_move(reminder, SOURCE, _target(), [moved_child])
+
+    assert reminder.record_change_tag == "Reminder/R-new"
+    assert moved_child.record_change_tag == "Reminder/C-new"
