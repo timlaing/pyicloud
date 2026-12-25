@@ -39,6 +39,7 @@ from ._protocol import (
     _encode_urgent_presentation_alarms,
     _generate_resolution_token_map,
     _merge_resolution_token_map,
+    _ref_name,
 )
 from ._recurrence import (
     encode_days_of_week_field,
@@ -66,6 +67,7 @@ from .models import (
     RecurrenceFrequency,
     RecurrenceRule,
     Reminder,
+    RemindersList,
     UrgentPresentationAlarms,
     URLAttachment,
 )
@@ -240,6 +242,15 @@ class RemindersWriteAPI:
     def _reminder_record_name(reminder_id: str) -> str:
         """Normalize reminder IDs so writes accept shorthand and canonical forms."""
         return _as_record_name(reminder_id, "Reminder")
+
+    @property
+    def route(self) -> tuple[str, str, str | None]:
+        """Return this writer's ``(scope, zone_name, zone_owner)`` route."""
+        return (
+            self._route["scope"],
+            self._route["zone_name"],
+            self._route["zone_owner"],
+        )
 
     @staticmethod
     def _validated_location_trigger(
@@ -529,12 +540,7 @@ class RemindersWriteAPI:
             getattr(child, "zone_name", "Reminders"),
             getattr(child, "zone_owner", None),
         )
-        writer_route = (
-            self._route["scope"],
-            self._route["zone_name"],
-            self._route["zone_owner"],
-        )
-        if child_route != writer_route:
+        if child_route != self.route:
             raise ValueError(
                 f"{prefix} child {child_record_name} has a different zone route"
             )
@@ -606,13 +612,22 @@ class RemindersWriteAPI:
     def _build_list_order_update(
         self, record: CKRecord, reminder_uuid: str
     ) -> CKModifyOperation:
-        """Keep the existing order representation and advance its sync token."""
+        """Append ``reminder_uuid`` to a manual list's order."""
+        reminder_ids = self._mapper.reminder_ids_for_list_record(record)
+        reminder_ids.append(reminder_uuid)
+        return self._list_order_operation(record, reminder_ids)
+
+    def _list_order_operation(
+        self, record: CKRecord, reminder_ids: list[str]
+    ) -> CKModifyOperation:
+        """Write ``reminder_ids`` as a manual list's order.
+
+        Keeps the existing order representation and advances its sync token.
+        """
         if not record.recordChangeTag:
             raise RemindersApiError(
                 f"Manual reminder list {record.recordName} has no change tag"
             )
-        reminder_ids = self._mapper.reminder_ids_for_list_record(record)
-        reminder_ids.append(reminder_uuid)
         payload = json.dumps(reminder_ids, separators=(",", ":"))
         current_fields = record.fields
         field_name = "ReminderIDs"
@@ -785,8 +800,21 @@ class RemindersWriteAPI:
         lookup error is raised, so an update never replaces the server's CRDT
         state with a fresh document by mistake.
         """
+        record = self._lookup_records(
+            [record_name], "Lookup reminder before update"
+        ).get(record_name)
+        return record.fields if record is not None else None
+
+    def _lookup_records(
+        self, record_names: list[str], operation_name: str
+    ) -> dict[str, CKRecord]:
+        """Return the server's current records by name.
+
+        Records the server reports as ``NOT_FOUND`` are left out; any other
+        lookup error is raised.
+        """
         resp = self._get_raw().lookup(
-            record_names=[record_name],
+            record_names=record_names,
             zone_id=self._zone_id,
         )
         records = getattr(resp, "records", None) or []
@@ -796,12 +824,381 @@ class RemindersWriteAPI:
                 for rec in records
                 if isinstance(rec, CKErrorItem) and rec.serverErrorCode != "NOT_FOUND"
             ],
-            "Lookup reminder before update",
+            operation_name,
         )
-        for rec in records:
-            if isinstance(rec, CKRecord) and rec.recordName == record_name:
-                return rec.fields
-        return None
+        return {rec.recordName: rec for rec in records if isinstance(rec, CKRecord)}
+
+    def _validate_move(self, reminder: Reminder, target_list: RemindersList) -> None:
+        """Reject a move the local models already rule out.
+
+        Only top-level reminders move (their subtasks follow them), and only to
+        a list in this writer's scope and zone.
+        """
+        if reminder.parent_reminder_id:
+            raise self._subtask_move_error(reminder.parent_reminder_id)
+        self._check_move_zone(target_list)
+
+    def _subtask_move_error(self, parent_id: str) -> ValueError:
+        """Build the error for an attempt to move a subtask on its own."""
+        return ValueError(
+            "A subtask moves with its parent reminder; move "
+            f"{self._reminder_record_name(parent_id)} instead"
+        )
+
+    def _check_move_zone(self, target_list: RemindersList) -> None:
+        """Reject a target list outside this writer's scope and zone.
+
+        CloudKit cannot move a record between zones.
+        """
+        target_route = (
+            target_list.scope,
+            target_list.zone_name,
+            target_list.zone_owner,
+        )
+        if target_route != self.route:
+            raise ValueError(
+                f"Cannot move a reminder to {target_list.id} in another zone; "
+                "reminders only move between lists of the same scope and zone"
+            )
+
+    def _movable_list_id(self, record: CKRecord | None, record_name: str) -> str:
+        """Return the list the server has a top-level reminder in.
+
+        Reads the server's copy, as the local model can be out of date: a
+        reminder the server has as a subtask is refused.
+        """
+        if record is None:
+            raise LookupError(f"Reminder not found: {record_name}")
+        parent_id = _ref_name(record.fields, "ParentReminder")
+        if parent_id:
+            raise self._subtask_move_error(parent_id)
+        list_id = _ref_name(record.fields, "List")
+        if not list_id:
+            raise ValueError("The reminder's current list is unknown")
+        return list_id
+
+    @staticmethod
+    def _move_target(record: CKRecord | None, list_id: str) -> CKRecord:
+        """Return a target list's record, refusing list groups and deleted lists."""
+        if record is None or record.recordType != "List":
+            raise LookupError(f"Reminder list not found: {list_id}")
+        if record.fields.get_value("IsGroup"):
+            raise ValueError(f"Cannot move a reminder to {list_id}: it is a list group")
+        if record.fields.get_value("Deleted"):
+            raise ValueError(
+                f"Cannot move a reminder to {list_id}: it is a deleted list"
+            )
+        return record
+
+    def _check_subtasks(
+        self,
+        subtasks: Sequence[Reminder],
+        reminder_id: str,
+        ancestors: Sequence[str] = (),
+    ) -> None:
+        """Require each subtask's parent to be moved before it.
+
+        The parent must be ``reminder_id``, one of ``ancestors``, or an earlier
+        subtask in ``subtasks``.
+        """
+        known = {self._reminder_record_name(name) for name in (reminder_id, *ancestors)}
+        for child in subtasks:
+            parent_name = self._reminder_record_name(child.parent_reminder_id or "")
+            if parent_name not in known:
+                raise ValueError(
+                    f"{child.id} is not a subtask of a reminder moved before it"
+                )
+            known.add(self._reminder_record_name(child.id))
+
+    def move_source(self, reminder: Reminder, target_list: RemindersList) -> str:
+        """Check a move before anything is sent and return its source list.
+
+        The source is the list the server has ``reminder`` in, which can differ
+        from the local ``list_id``. Raises ``ValueError`` for a subtask (on the
+        server or locally), an unknown current list, a target list in another
+        scope or zone, a list group or a deleted list, and ``LookupError``
+        when the server has no such reminder or target list.
+        """
+        self._validate_move(reminder, target_list)
+        record_name = self._reminder_record_name(reminder.id)
+        records = self._lookup_records(
+            [record_name, target_list.id], "Look up records before moving reminder"
+        )
+        source_list_id = self._movable_list_id(records.get(record_name), record_name)
+        self._move_target(records.get(target_list.id), target_list.id)
+        return source_list_id
+
+    def move(
+        self,
+        reminder: Reminder,
+        target_list: RemindersList,
+        source_list_id: str,
+        subtasks: Sequence[Reminder] = (),
+    ) -> None:
+        """Move a top-level reminder and its subtasks to ``target_list``.
+
+        ``source_list_id`` is the list the server has the reminder in, from
+        ``move_source()``. ``subtasks`` are the reminder's live descendants,
+        each listed after its own parent. Every moved reminder gets a ``List``
+        reference and a CloudKit parent pointing at the target list, with its
+        ``list`` resolution token bumped on top of the server's current map.
+        A manually sorted source list drops the moved reminders from its
+        order and a manually sorted target list appends the top-level
+        reminder. Everything is written in one atomic request. Moving to the
+        source list does nothing. Moved models take the new list, change tag
+        and this writer's route, so later writes do not depend on a cached
+        list route.
+        """
+        self._validate_move(reminder, target_list)
+        if target_list.id == source_list_id:
+            return
+        self._check_subtasks(subtasks, reminder.id)
+        moved = [reminder, *subtasks]
+        moved_names = [self._reminder_record_name(item.id) for item in moved]
+        records = self._lookup_records(
+            list(dict.fromkeys([*moved_names, source_list_id, target_list.id])),
+            "Look up records before moving reminder",
+        )
+        target_record = self._move_target(records.get(target_list.id), target_list.id)
+        current_list_id = self._movable_list_id(
+            records.get(moved_names[0]), moved_names[0]
+        )
+        if current_list_id != source_list_id:
+            raise ValueError(
+                f"{moved_names[0]} is in {current_list_id}, not {source_list_id}"
+            )
+
+        now_ms = int(time.time() * 1000)
+        operations = [
+            self._move_reminder_operation(
+                item, record_name, target_list.id, records.get(record_name), now_ms
+            )
+            for item, record_name in zip(moved, moved_names, strict=True)
+        ]
+        operations.extend(
+            self._move_order_updates(
+                records.get(source_list_id), target_record, moved_names
+            )
+        )
+        modify_response = self._get_raw().modify(
+            operations=operations,
+            zone_id=self._zone_id,
+            atomic=len(operations) > 1,
+        )
+        _assert_modify_success(modify_response, "Move reminder")
+        self._apply_move_result(
+            modify_response, moved, moved_names, target_list.id, now_ms
+        )
+
+    def move_descendants(
+        self,
+        reminder: Reminder,
+        target_list: RemindersList,
+        source_list_id: str,
+        moved: Sequence[Reminder],
+        subtasks: Sequence[Reminder],
+    ) -> None:
+        """Move subtasks that appeared in ``source_list_id`` after the main move.
+
+        ``moved`` are the descendants already moved with ``reminder``;
+        ``subtasks`` are the newly discovered live descendants, parents before
+        children. Every parent must already be in ``target_list`` or earlier in
+        ``subtasks``; reject the batch otherwise rather than split a hierarchy.
+        Their removal from a manually sorted source list order and model fields
+        are updated just as in ``move()``.
+        """
+        self._validate_move(reminder, target_list)
+        self._check_subtasks(
+            subtasks, reminder.id, ancestors=[item.id for item in moved]
+        )
+        reminder_name = self._reminder_record_name(reminder.id)
+        ancestor_names = {
+            reminder_name,
+            *(self._reminder_record_name(item.id) for item in moved),
+        }
+        moved_names = [self._reminder_record_name(item.id) for item in subtasks]
+        parent_names = {
+            self._reminder_record_name(item.parent_reminder_id or "")
+            for item in subtasks
+        } - set(moved_names)
+        guarded_names = sorted(parent_names | {reminder_name})
+        records = self._lookup_records(
+            list(
+                dict.fromkeys([
+                    *moved_names,
+                    *guarded_names,
+                    source_list_id,
+                    target_list.id,
+                ])
+            ),
+            "Look up records before moving late subtasks",
+        )
+        self._move_target(records.get(target_list.id), target_list.id)
+        parent_guards = self._reconcile_parent_guards(
+            records, guarded_names, reminder_name, ancestor_names, target_list.id
+        )
+        now_ms = int(time.time() * 1000)
+        operations = [
+            *parent_guards,
+            *(
+                self._move_reminder_operation(
+                    item, record_name, target_list.id, records.get(record_name), now_ms
+                )
+                for item, record_name in zip(subtasks, moved_names, strict=True)
+            ),
+        ]
+        source_update = self._source_order_update(
+            records.get(source_list_id), moved_names
+        )
+        if source_update is not None:
+            operations.append(source_update)
+        modify_response = self._get_raw().modify(
+            operations=operations,
+            zone_id=self._zone_id,
+            atomic=len(operations) > 1,
+        )
+        _assert_modify_success(modify_response, "Move late subtasks")
+        self._apply_move_result(
+            modify_response, subtasks, moved_names, target_list.id, now_ms
+        )
+        guarded_set = set(guarded_names)
+        for item in (reminder, *moved):
+            item_name = self._reminder_record_name(item.id)
+            if item_name in guarded_set:
+                _refresh_record_change_tag(modify_response, item, item_name)
+
+    def _reconcile_parent_guards(
+        self,
+        records: dict[str, CKRecord],
+        guarded_names: Sequence[str],
+        reminder_name: str,
+        ancestor_names: set[str],
+        target_list_id: str,
+    ) -> list[CKModifyOperation]:
+        """Validate external ancestors in ``target_list_id`` and guard them."""
+        guards: list[CKModifyOperation] = []
+        for name in guarded_names:
+            parent = records.get(name)
+            parent_list = _ref_name(parent.fields, "List") if parent else None
+            if parent is None or parent_list != target_list_id:
+                raise ValueError(
+                    f"Cannot move {name} to {target_list_id}: its parent is in "
+                    f"{parent_list or 'an unknown list'}"
+                )
+            if parent.fields.get_value("Deleted"):
+                raise ValueError(f"Cannot move subtasks under deleted reminder {name}")
+            server_parent = _ref_name(parent.fields, "ParentReminder")
+            if name == reminder_name:
+                if server_parent:
+                    raise self._subtask_move_error(server_parent)
+            elif server_parent not in ancestor_names:
+                raise ValueError(
+                    f"Cannot move subtasks under {name}: it was re-parented to "
+                    f"{server_parent or 'root'}"
+                )
+            guards.append(
+                CKModifyOperation(
+                    operationType="update",
+                    record=self._write_record(
+                        record_name=name,
+                        record_type=parent.recordType,
+                        fields={},
+                        record_change_tag=parent.recordChangeTag,
+                    ),
+                )
+            )
+        return guards
+
+    def _apply_move_result(
+        self,
+        modify_response: CKModifyResponse,
+        moved: Sequence[Reminder],
+        moved_names: Sequence[str],
+        target_list_id: str,
+        now_ms: int,
+    ) -> None:
+        """Update moved models with their new list, route, timestamp and tag."""
+        modified = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
+        scope, zone_name, zone_owner = self.route
+        for item, record_name in zip(moved, moved_names, strict=True):
+            item.list_id = target_list_id
+            item.modified = modified
+            item.scope = scope
+            item.zone_name = zone_name
+            item.zone_owner = zone_owner
+            _refresh_record_change_tag(modify_response, item, record_name)
+
+    def _move_reminder_operation(
+        self,
+        reminder: Reminder,
+        record_name: str,
+        target_list_id: str,
+        current: CKRecord | None,
+        now_ms: int,
+    ) -> CKModifyOperation:
+        """Point one reminder's ``List`` reference and parent at a new list."""
+        token_map = _merge_resolution_token_map(
+            current.fields.get_value("ResolutionTokenMap")
+            if current is not None
+            else None,
+            ["list", "lastModifiedDate"],
+        )
+        return CKModifyOperation(
+            operationType="update",
+            record=self._write_record(
+                record_name=record_name,
+                record_type="Reminder",
+                record_change_tag=reminder.record_change_tag,
+                fields={
+                    "List": {
+                        "type": "REFERENCE",
+                        "value": {"recordName": target_list_id, "action": "VALIDATE"},
+                    },
+                    "ResolutionTokenMap": {"type": "STRING", "value": token_map},
+                    "LastModifiedDate": {"type": "TIMESTAMP", "value": now_ms},
+                },
+                parent_record_name=target_list_id,
+            ),
+        )
+
+    def _move_order_updates(
+        self,
+        source: CKRecord | None,
+        target: CKRecord,
+        moved_names: list[str],
+    ) -> list[CKModifyOperation]:
+        """Keep manual list orders consistent with a move.
+
+        The moved reminders leave the source list's order, and the top-level
+        reminder (the first moved one) is appended to the target list's
+        order. Lists sorted any other way are left alone, as is an order that
+        already has the wanted membership.
+        """
+        operations: list[CKModifyOperation] = []
+        source_update = self._source_order_update(source, moved_names)
+        if source_update is not None:
+            operations.append(source_update)
+        if target.fields.get_value("SortingStyle") == "manual":
+            moved_id = _as_raw_id(moved_names[0], "Reminder")
+            order = self._mapper.reminder_ids_for_list_record(target)
+            if moved_id not in order:
+                operations.append(
+                    self._list_order_operation(target, [*order, moved_id])
+                )
+        return operations
+
+    def _source_order_update(
+        self,
+        source: CKRecord | None,
+        moved_names: Sequence[str],
+    ) -> CKModifyOperation | None:
+        """Remove moved reminders from a manually sorted source list order."""
+        if source is None or source.fields.get_value("SortingStyle") != "manual":
+            return None
+        moved_ids = {_as_raw_id(name, "Reminder") for name in moved_names}
+        order = self._mapper.reminder_ids_for_list_record(source)
+        kept = [raw_id for raw_id in order if raw_id not in moved_ids]
+        return self._list_order_operation(source, kept) if kept != order else None
 
     @staticmethod
     def _text_document_for_update(

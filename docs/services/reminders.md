@@ -102,6 +102,64 @@ reminders.delete(fresh)
 `priority` uses Apple's numeric values. Common values are `0` (none), `1`
 (high), `5` (medium), and `9` (low).
 
+_Move a reminder to another list:_
+
+```python
+from pyicloud.services.reminders.exceptions import RemindersMoveIncompleteError
+
+reminders = api.reminders
+groceries = next(item for item in reminders.lists() if item.title == "Groceries")
+
+try:
+    moved_subtasks = reminders.move(reminder, groceries)
+except RemindersMoveIncompleteError as err:
+    moved_subtasks = list(err.moved_subtasks)
+    moved_subtasks.extend(
+        reminders.reconcile_move(
+            reminder,
+            err.source_list_id,
+            err.target_list_id,
+            err.moved_subtasks,
+        )
+    )
+print(reminder.list_id, [child.title for child in moved_subtasks])
+```
+
+`move(reminder, target_list)` points the reminder's `List` reference at
+`target_list` (a `RemindersList` or a list ID). It moves the reminder out of
+the list the server has it in, even if the local `list_id` was changed. Its
+subtasks, at any depth, move with it: `move()` reads that list, completed
+reminders included, to find them, and writes everything in one atomic
+request. The source list is re-read afterwards, and any late descendants
+added during the move follow in a second atomic request. It returns the
+subtasks it moved, read as `reminders()` reads them (Urgent state included);
+`list_id`, `record_change_tag` and the zone fields are updated on the
+reminder and on each of them.
+
+- Only top-level reminders can be moved. Passing a subtask raises
+  `ValueError`, also when only the server copy still has a parent; move its
+  parent instead.
+- A live subtask under a deleted subtask raises `ValueError` rather than
+  being left behind or split from its deleted parent.
+- Reminders move only between lists of the same scope and zone: private to
+  private, or within one shared list owner's zone. A move between a private
+  and a shared list, or between two shares, raises `ValueError` before
+  anything is sent. List groups and deleted lists are refused as targets.
+- When the source or target list is sorted manually, its order is kept
+  consistent: the moved reminders leave the source list's order and the
+  reminder is appended to the end of the target list's order. Lists sorted
+  any other way are not changed.
+- Moving a reminder to the list it is already in does nothing.
+- CloudKit cannot tie the write to the list's membership. `move()` re-reads
+  the source list after the first write and moves late descendants in a
+  second atomic request, but if that follow-up read or write fails, it raises
+  `RemindersMoveIncompleteError`. The error carries `source_list_id`,
+  `target_list_id` and `moved_subtasks`; call
+  `reminders.reconcile_move(reminder, err.source_list_id, err.target_list_id,
+err.moved_subtasks)` to move any subtasks still stranded in the source
+  list. Retrying `move()` itself is a no-op once the parent is already in
+  the target list, so use `reconcile_move()` to recover.
+
 _Work with a compound list snapshot:_
 
 ```python

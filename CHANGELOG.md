@@ -25,6 +25,15 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   `icloud reminders create` and `icloud reminders update` (#623).
   `RemindersService.update` moves date alarms with the due date, and deletes
   them when the due date is cleared or made all-day.
+- Add `RemindersService.move(reminder, target_list)` to move a reminder to
+  another list in the same scope and zone. Its subtasks, at any depth, move
+  with it, and manually sorted source and target lists keep a consistent
+  order, all in one atomic request. The source list is re-read afterwards to
+  move late subtasks added during the move; if that follow-up fails,
+  `RemindersMoveIncompleteError` carries the source, target and already-moved
+  subtasks so callers can recover with `RemindersService.reconcile_move()`.
+  Subtasks, moves across zones (such as private to shared), and a reminder
+  with a live subtask under a deleted one are rejected with `ValueError`.
 
 ### Fixed
 

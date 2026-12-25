@@ -11,6 +11,8 @@ Public API:
   - RemindersService.create(...)
   - RemindersService.update(reminder) -> None
   - RemindersService.delete(reminder) -> None
+  - RemindersService.move(reminder, target_list) -> list[Reminder]
+  - RemindersService.reconcile_move(reminder, source, target, ...) -> list[Reminder]
   - RemindersService.set_early_reminders(reminder, alerts) -> None
   - RemindersService.set_urgent(reminder, enabled, person_id=None) -> None
   - RemindersService.add_location_trigger(reminder, ...) ->
@@ -33,6 +35,7 @@ directly.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 import logging
@@ -44,6 +47,7 @@ from pyicloud.services.base import BaseService
 
 from ._mappers import RemindersRecordMapper
 from ._protocol import (
+    _as_record_name,
     _decode_crdt_document,
     _encode_crdt_document,
     _generate_resolution_token_map,
@@ -51,6 +55,7 @@ from ._protocol import (
 from ._reads import ListDiscoveryState, RemindersReadAPI
 from ._writes import RemindersWriteAPI, reminder_date_alarm_time
 from .client import CloudKitRemindersClient
+from .exceptions import RemindersMoveIncompleteError
 from .models import (
     Alarm,
     AlarmWithTrigger,
@@ -390,6 +395,191 @@ class RemindersService(BaseService):
         is updated accordingly.
         """
         self._apis_for(reminder)[1].delete(reminder)
+
+    def move(
+        self, reminder: Reminder, target_list: str | RemindersList
+    ) -> list[Reminder]:
+        """
+        Move a reminder, with its subtasks, to another list in the same zone.
+
+        The reminder's ``List`` reference is pointed at ``target_list``. The
+        list it is moved from is the one the server has it in, which can
+        differ from a stale local ``list_id``. Its subtasks, at any depth, are
+        found by reading that list (completed ones included) and are moved in
+        the same atomic request. The source list is re-read afterwards, and
+        any late descendants added during the move follow in a second atomic
+        request, so children created concurrently are not left stranded.
+        Manually sorted lists keep a consistent order: the moved reminders
+        leave the source list's order and the reminder is appended to the
+        target list's order.
+
+        Returns the subtasks that were moved along, read as ``reminders()``
+        reads them (Urgent state included). ``reminder`` and those subtasks
+        have their ``list_id``, ``record_change_tag`` and zone fields
+        updated.
+
+        Raises:
+            ValueError: ``reminder`` is a subtask, locally or on the server
+                (move its parent instead), a live subtask sits under a
+                deleted one, or ``target_list`` is in another scope or zone
+                (for example a shared list when the reminder is private), or
+                is a list group or a deleted list.
+            LookupError: ``reminder`` or ``target_list`` does not exist.
+            RemindersMoveIncompleteError: the main move committed, but reading
+                or moving late descendants failed. Call ``reconcile_move()``
+                with the error's ``source_list_id``, ``target_list_id`` and
+                ``moved_subtasks`` to repair any stranded children.
+        """
+        context = self._list_context(target_list)
+        reads, writes = self._apis_for(reminder)
+        source_list_id = writes.move_source(reminder, context)
+        if context.id == source_list_id:
+            return []
+        subtasks = self._source_descendants(
+            reads, writes.route, source_list_id, [reminder.id]
+        )
+        writes.move(reminder, context, source_list_id, subtasks)
+        try:
+            late = self._reconcile_move(
+                reads, writes, reminder, context, source_list_id, subtasks
+            )
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            raise RemindersMoveIncompleteError(
+                f"Moved {reminder.id} to {context.id}, but reconciling late "
+                f"subtasks from {source_list_id} failed; call reconcile_move() "
+                "with this error's source and target to repair the move",
+                reminder_id=reminder.id,
+                source_list_id=source_list_id,
+                target_list_id=context.id,
+                moved_subtasks=subtasks,
+            ) from err
+        return [*subtasks, *late]
+
+    def reconcile_move(
+        self,
+        reminder: Reminder,
+        source_list: str | RemindersList,
+        target_list: str | RemindersList,
+        moved_subtasks: Sequence[Reminder] = (),
+    ) -> list[Reminder]:
+        """
+        Move any descendants left in ``source_list`` after an incomplete move.
+
+        Use this after :class:`RemindersMoveIncompleteError` to repair a
+        partial move: pass the error's ``source_list_id``, ``target_list_id``
+        and ``moved_subtasks``. The source list is re-read and any live
+        descendants of ``reminder`` or of ``moved_subtasks`` still there are
+        moved to ``target_list`` in one atomic request. Returns the subtasks
+        moved by this call.
+        """
+        reads, writes = self._apis_for(reminder)
+        route = writes.route
+        source_context = self._move_list_context(source_list, route)
+        target_context = self._move_list_context(target_list, route)
+        return self._reconcile_move(
+            reads,
+            writes,
+            reminder,
+            target_context,
+            source_context.id,
+            moved_subtasks,
+        )
+
+    @staticmethod
+    def _move_list_context(
+        value: str | RemindersList,
+        route: tuple[str, str, str | None],
+    ) -> RemindersList:
+        """Interpret a reconciliation list ID inside an already resolved route."""
+        context = (
+            value
+            if isinstance(value, RemindersList)
+            else RemindersList(
+                id=value,
+                title="",
+                scope=route[0],
+                zone_name=route[1],
+                zone_owner=route[2],
+            )
+        )
+        if (context.scope, context.zone_name, context.zone_owner) != route:
+            raise ValueError(f"Cannot reconcile a move to {context.id} in another zone")
+        return context
+
+    def _reconcile_move(
+        self,
+        reads: RemindersReadAPI,
+        writes: RemindersWriteAPI,
+        reminder: Reminder,
+        target_list: RemindersList,
+        source_list_id: str,
+        moved_subtasks: Sequence[Reminder],
+    ) -> list[Reminder]:
+        """Re-read the source list and move descendants added during the move."""
+        roots = [reminder.id, *(item.id for item in moved_subtasks)]
+        late = self._source_descendants(reads, writes.route, source_list_id, roots)
+        if late:
+            writes.move_descendants(
+                reminder, target_list, source_list_id, moved_subtasks, late
+            )
+        return late
+
+    @staticmethod
+    def _child_map(result: ListRemindersResult) -> dict[str, list[Reminder]]:
+        """Group reminders in a list by their parent record name."""
+        children: dict[str, list[Reminder]] = {}
+        items: list[Reminder] = result.reminders
+        for item in items:
+            if item.parent_reminder_id:
+                parent = _as_record_name(item.parent_reminder_id, "Reminder")
+                children.setdefault(parent, []).append(item)
+        return children
+
+    @classmethod
+    def _source_descendants(
+        cls,
+        reads: RemindersReadAPI,
+        route: tuple[str, str, str | None],
+        list_id: str,
+        root_ids: Sequence[str],
+    ) -> list[Reminder]:
+        """Return the live descendants of ``root_ids`` in a list, parents first.
+
+        Deleted reminders are walked through but not returned. A live
+        reminder under a deleted one is refused with ``ValueError``: moving
+        it would split the hierarchy, and leaving it would hide it.
+        """
+        scope, zone_name, zone_owner = route
+        source = reads.list_reminders(
+            list_id=list_id,
+            include_completed=True,
+            scope=scope,
+            zone_name=zone_name,
+            zone_owner=zone_owner,
+        )
+        children = cls._child_map(source)
+        roots = [_as_record_name(name, "Reminder") for name in root_ids]
+        pending: deque[tuple[str, str | None]] = deque((name, None) for name in roots)
+        seen = set(roots)
+        found: list[Reminder] = []
+        while pending:
+            name, deleted_ancestor = pending.popleft()
+            for child in children.get(name, []):
+                child_name = _as_record_name(child.id, "Reminder")
+                if child_name in seen:
+                    continue
+                seen.add(child_name)
+                if child.deleted:
+                    pending.append((child_name, deleted_ancestor or child_name))
+                    continue
+                if deleted_ancestor:
+                    raise ValueError(
+                        f"A subtask {child_name} is under the deleted subtask "
+                        f"{deleted_ancestor}"
+                    )
+                pending.append((child_name, None))
+                found.append(child)
+        return found
 
     def set_early_reminders(
         self,
