@@ -289,8 +289,9 @@ def test_size_mismatch_never_completes_the_request(
     upload: Upload, actual: int, message: str
 ) -> None:
     """A wrong size leaves the body short of its Content-Length and uncommitted."""
+    stream = ReadOnlyStream(b"x" * actual)
     with pytest.raises(PyiCloudUploadSizeException, match=message):
-        upload.folder.upload_stream(ReadOnlyStream(b"x" * actual), NAME, 10)
+        upload.folder.upload_stream(stream, NAME, 10)
     adapter = upload.adapter
     assert adapter.request is not None
     sent = len(b"".join(adapter.chunks))
@@ -309,8 +310,9 @@ def test_oversized_read_is_rejected(upload: Upload) -> None:
 @pytest.mark.parametrize("value", ["text", None])
 def test_source_must_return_bytes(upload: Upload, value: Any) -> None:
     """Text and non-blocking sources fail instead of sending a wrong length."""
+    source = Mock(read=Mock(return_value=value))
     with pytest.raises(TypeError):
-        upload.folder.upload_stream(Mock(read=Mock(return_value=value)), NAME, 4)
+        upload.folder.upload_stream(source, NAME, 4)
     assert upload.urls == [REGISTER_URL]
 
 
@@ -319,8 +321,9 @@ def test_source_must_return_bytes(upload: Upload, value: Any) -> None:
 )
 def test_source_error_propagates_unchanged(upload: Upload, error: Exception) -> None:
     """A failing source is not reported as an iCloud connection problem."""
+    stream = FailingStream(b"xy", error)
     with pytest.raises(type(error)) as raised:
-        upload.folder.upload_stream(FailingStream(b"xy", error), NAME, 10)
+        upload.folder.upload_stream(stream, NAME, 10)
     assert raised.value is error
     assert upload.urls == [REGISTER_URL]
 
@@ -387,16 +390,18 @@ def test_http_errors_stop_the_upload(
 def test_connection_loss_is_a_connection_error(upload: Upload) -> None:
     """Network failures keep the session's public exception."""
     upload.adapter.error = RequestsConnectionError()
+    stream = ReadOnlyStream(b"x")
     with pytest.raises(PyiCloudConnectionException):
-        upload.folder.upload_stream(ReadOnlyStream(b"x"), NAME, 1)
+        upload.folder.upload_stream(stream, NAME, 1)
     assert upload.urls == [REGISTER_URL]
 
 
 def test_incomplete_receipt_is_not_committed(upload: Upload) -> None:
     """Content that iCloud reports as truncated must not become a file."""
     upload.adapter.reported_size = 9
+    stream = ReadOnlyStream(b"x" * 10)
     with pytest.raises(PyiCloudUploadSizeException, match="received 9 of 10"):
-        upload.folder.upload_stream(ReadOnlyStream(b"x" * 10), NAME, 10)
+        upload.folder.upload_stream(stream, NAME, 10)
     assert upload.urls == [REGISTER_URL]
 
 
@@ -405,6 +410,7 @@ def test_invalid_arguments_make_no_request(
     upload: Upload, name: str, size: int
 ) -> None:
     """Unusable names and sizes are rejected before iCloud is contacted."""
+    stream = ReadOnlyStream(b"x")
     with pytest.raises(ValueError, match="must"):
-        upload.folder.upload_stream(ReadOnlyStream(b"x"), name, size)
+        upload.folder.upload_stream(stream, name, size)
     assert not upload.documents
