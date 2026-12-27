@@ -942,8 +942,9 @@ def test_reconcile_move_rejects_re_parented_moved_parent() -> None:
     moved_child = _reminder("Reminder/C", parent_reminder_id="Reminder/R")
     moved_child.list_id = TARGET
 
+    target = _target()
     with pytest.raises(ValueError, match="re-parented to Reminder/OTHER"):
-        svc.reconcile_move(reminder, SOURCE, _target(), [moved_child])
+        svc.reconcile_move(reminder, SOURCE, target, [moved_child])
 
     raw.modify.assert_not_called()
 
@@ -971,8 +972,9 @@ def test_reconcile_move_rejects_moved_or_re_parented_root() -> None:
         moved_child = _reminder("Reminder/C", parent_reminder_id="Reminder/R")
         moved_child.list_id = TARGET
 
+        target = _target()
         with pytest.raises(ValueError, match=match):
-            svc.reconcile_move(reminder, SOURCE, _target(), [moved_child])
+            svc.reconcile_move(reminder, SOURCE, target, [moved_child])
 
         raw.modify.assert_not_called()
 
@@ -992,8 +994,9 @@ def test_reconcile_move_rejects_deleted_external_parent() -> None:
     reminder = _reminder()
     reminder.list_id = TARGET
 
+    target = _target()
     with pytest.raises(ValueError, match="under deleted reminder Reminder/R"):
-        svc.reconcile_move(reminder, SOURCE, _target())
+        svc.reconcile_move(reminder, SOURCE, target)
 
     raw.modify.assert_not_called()
 

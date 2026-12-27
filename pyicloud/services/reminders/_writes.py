@@ -1078,24 +1078,13 @@ class RemindersWriteAPI:
         """Validate external ancestors in ``target_list_id`` and guard them."""
         guards: list[CKModifyOperation] = []
         for name in guarded_names:
-            parent = records.get(name)
-            parent_list = _ref_name(parent.fields, "List") if parent else None
-            if parent is None or parent_list != target_list_id:
-                raise ValueError(
-                    f"Cannot move {name} to {target_list_id}: its parent is in "
-                    f"{parent_list or 'an unknown list'}"
-                )
-            if parent.fields.get_value("Deleted"):
-                raise ValueError(f"Cannot move subtasks under deleted reminder {name}")
-            server_parent = _ref_name(parent.fields, "ParentReminder")
-            if name == reminder_name:
-                if server_parent:
-                    raise self._subtask_move_error(server_parent)
-            elif server_parent not in ancestor_names:
-                raise ValueError(
-                    f"Cannot move subtasks under {name}: it was re-parented to "
-                    f"{server_parent or 'root'}"
-                )
+            parent = self._check_reconcile_ancestor(
+                records.get(name),
+                name,
+                reminder_name,
+                ancestor_names,
+                target_list_id,
+            )
             guards.append(
                 CKModifyOperation(
                     operationType="update",
@@ -1108,6 +1097,34 @@ class RemindersWriteAPI:
                 )
             )
         return guards
+
+    def _check_reconcile_ancestor(
+        self,
+        parent: CKRecord | None,
+        name: str,
+        reminder_name: str,
+        ancestor_names: set[str],
+        target_list_id: str,
+    ) -> CKRecord:
+        """Require an external ancestor to be live, in target and not re-parented."""
+        parent_list = _ref_name(parent.fields, "List") if parent else None
+        if parent is None or parent_list != target_list_id:
+            raise ValueError(
+                f"Cannot move {name} to {target_list_id}: its parent is in "
+                f"{parent_list or 'an unknown list'}"
+            )
+        if parent.fields.get_value("Deleted"):
+            raise ValueError(f"Cannot move subtasks under deleted reminder {name}")
+        server_parent = _ref_name(parent.fields, "ParentReminder")
+        if name == reminder_name:
+            if server_parent:
+                raise self._subtask_move_error(server_parent)
+        elif server_parent not in ancestor_names:
+            raise ValueError(
+                f"Cannot move subtasks under {name}: it was re-parented to "
+                f"{server_parent or 'root'}"
+            )
+        return parent
 
     def _apply_move_result(
         self,
