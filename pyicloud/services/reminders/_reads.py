@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 import logging
 from typing import Any, Literal, TypeVar, cast
@@ -66,6 +66,7 @@ class _ListRecords:
     attachments: dict[str, Attachment] = field(default_factory=dict)
     hashtags: dict[str, Hashtag] = field(default_factory=dict)
     recurrence_rules: dict[str, RecurrenceRule] = field(default_factory=dict)
+    raw_reminders: dict[str, CKRecord] = field(default_factory=dict)
 
 
 class RemindersReadAPI:
@@ -484,11 +485,13 @@ class RemindersReadAPI:
         attachments: dict[str, Attachment],
         hashtags: dict[str, Hashtag],
         recurrence_rules: dict[str, RecurrenceRule],
+        raw_reminders: dict[str, CKRecord],
         download_assets: bool = True,
     ) -> None:
         """Route one compound reminderList record into its typed collection."""
         record_type = rec.recordType
         if record_type == "Reminder":
+            raw_reminders[rec.recordName] = rec
             reminder = self._mapper.record_to_reminder(
                 rec, download_assets=download_assets
             )
@@ -533,6 +536,30 @@ class RemindersReadAPI:
         download_assets: bool = True,
     ) -> ListRemindersResult:
         """Fetch all records for a list using the compound ``reminderList`` query."""
+        result, _ = self.list_reminders_with_records(
+            list_id,
+            include_completed=include_completed,
+            results_limit=results_limit,
+            scope=scope,
+            zone_name=zone_name,
+            zone_owner=zone_owner,
+            max_reminders=max_reminders,
+            download_assets=download_assets,
+        )
+        return result
+
+    def list_reminders_with_records(
+        self,
+        list_id: str,
+        include_completed: bool = False,
+        results_limit: int = 200,
+        scope: str = "private",
+        zone_name: str = "Reminders",
+        zone_owner: str | None = None,
+        max_reminders: int | None = None,
+        download_assets: bool = True,
+    ) -> tuple[ListRemindersResult, dict[str, CKRecord]]:
+        """Fetch a list and keep its raw reminder records for selective hydration."""
         query = CKQueryObject(
             recordType="reminderList",
             filterBy=[
@@ -606,14 +633,28 @@ class RemindersReadAPI:
             allowed_ids=scoped_reminder_ids,
         )
 
-        return ListRemindersResult(
-            reminders=scoped_reminders,
-            alarms=scoped_alarms,
-            triggers=scoped_triggers,
-            attachments=scoped_attachments,
-            hashtags=scoped_hashtags,
-            recurrence_rules=scoped_recurrence_rules,
+        return (
+            ListRemindersResult(
+                reminders=scoped_reminders,
+                alarms=scoped_alarms,
+                triggers=scoped_triggers,
+                attachments=scoped_attachments,
+                hashtags=scoped_hashtags,
+                recurrence_rules=scoped_recurrence_rules,
+            ),
+            collected.raw_reminders,
         )
+
+    def hydrate_reminders(
+        self, reminders: Sequence[Reminder], records: dict[str, CKRecord]
+    ) -> list[Reminder]:
+        """Re-map selected reminders from raw records, downloading their assets."""
+        return [
+            self._mapper.record_to_reminder(records[item.id])
+            if item.id in records
+            else item
+            for item in reminders
+        ]
 
     def _collect_list_records(
         self,
@@ -659,6 +700,7 @@ class RemindersReadAPI:
                     attachments=collected.attachments,
                     hashtags=collected.hashtags,
                     recurrence_rules=collected.recurrence_rules,
+                    raw_reminders=collected.raw_reminders,
                     download_assets=download_assets,
                 )
 
