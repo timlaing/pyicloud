@@ -124,6 +124,13 @@ class PyiCloudEndpointGoneException(PyiCloudAPIResponseException):
         self.response = response
 
 
+class PyiCloudUploadSizeException(PyiCloudException):
+    """Raised when a streamed upload does not match its declared size.
+
+    The upload was abandoned before it was committed, so no file was created.
+    """
+
+
 # Login
 class PyiCloudFailedLoginException(PyiCloudException):
     """iCloud failed login exception."""

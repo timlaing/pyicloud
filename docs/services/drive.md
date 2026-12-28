@@ -145,6 +145,38 @@ with open("Vacation.jpeg", "rb") as file_in:
 It is strongly suggested to open file handles as binary rather than text
 to prevent decoding errors further down the line.
 
+`upload` loads the whole file into memory and needs a seekable file object. For
+large files, or content that is not a local file, use `upload_stream` with an
+explicit name and size. It only calls `read(size)` on the source and sends the
+content in small chunks:
+
+```python
+from pathlib import Path
+
+backup = Path("backup.tar")
+size = backup.stat().st_size
+
+with backup.open("rb") as stream:
+    api.drive["Backups"].upload_stream(
+        stream,
+        backup.name,
+        size,
+        on_progress=lambda sent: print(f"{sent} of {size} bytes"),
+        timeout=(30, 300),
+    )
+```
+
+- `size` must match the content exactly. If the stream is shorter or longer,
+  `PyiCloudUploadSizeException` is raised and no file is created.
+- Errors raised by the stream or by `on_progress` propagate unchanged and cancel
+  the upload.
+- `timeout` is passed to each of the three requests and is not a deadline for the
+  whole upload. The connect value also limits each write of the content, and the
+  read value limits the wait for iCloud's answer. There is no timeout by default.
+- Nothing is retried, because the stream cannot be read again. To retry, open a new
+  stream. If the connection was lost, list the folder first: the file may already
+  exist, and iCloud does not reject a second file with the same name.
+
 You can also interact with files in the `trash`:
 
 ```pycon

@@ -1,6 +1,6 @@
 """Drive service."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta
 import io
 import logging
@@ -15,7 +15,16 @@ import uuid
 from requests import Response
 
 from pyicloud.const import CONTENT_TYPE, CONTENT_TYPE_TEXT
-from pyicloud.exceptions import PyiCloudAPIResponseException, TokenException
+from pyicloud.exceptions import (
+    PyiCloudAPIResponseException,
+    PyiCloudUploadSizeException,
+    TokenException,
+)
+from pyicloud.services._upload_stream import (
+    UploadAborted,
+    UploadSource,
+    UploadStreamBody,
+)
 from pyicloud.services.base import BaseService
 from pyicloud.session import PyiCloudSession
 
@@ -136,15 +145,26 @@ class DriveService(BaseService):
     ) -> tuple[str, str]:
         """Get the contentWS endpoint URL to add a new file."""
 
-        content_type: str | None = mimetypes.guess_type(file_object.name)[0]
-        if content_type is None:
-            content_type = ""
-
         # Get filesize from file object
         orig_pos: int = file_object.tell()
         file_object.seek(0, os.SEEK_END)
         file_size: int = file_object.tell()
         file_object.seek(orig_pos, os.SEEK_SET)
+
+        return self._register_upload(file_object.name, file_size, zone, request_params)
+
+    def _register_upload(
+        self,
+        name: str,
+        size: int,
+        zone: str,
+        request_params: dict[str, Any] | None,
+        **request_options: Any,
+    ) -> tuple[str, str]:
+        """Reserve a document for an upload; return its ID and content URL."""
+        content_type: str | None = mimetypes.guess_type(name)[0]
+        if content_type is None:
+            content_type = ""
 
         file_params: dict[str, Any] = dict(
             self.params if request_params is None else request_params
@@ -157,11 +177,12 @@ class DriveService(BaseService):
             params=file_params,
             headers={CONTENT_TYPE: CONTENT_TYPE_TEXT},
             json={
-                "filename": file_object.name,
+                "filename": name,
                 "type": "FILE",
                 "content_type": content_type,
-                "size": file_size,
+                "size": size,
             },
+            **request_options,
         )
         self._raise_if_error(request)
         return request.json()[0]["document_id"], request.json()[0]["url"]
@@ -176,6 +197,31 @@ class DriveService(BaseService):
         request_params: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> Any:
+        return self._commit_upload(
+            folder_id,
+            file_info,
+            document_id,
+            os.path.basename(file_object.name),
+            zone,
+            request_params,
+            mtime=kwargs.get("mtime", time.time()),
+            ctime=kwargs.get("ctime", time.time()),
+        )
+
+    def _commit_upload(
+        self,
+        folder_id: str,
+        file_info: dict[str, Any],
+        document_id: str,
+        name: str,
+        zone: str,
+        request_params: dict[str, Any] | None,
+        *,
+        mtime: float,
+        ctime: float,
+        **request_options: Any,
+    ) -> Any:
+        """Add uploaded content to a folder as a new file."""
         data: dict[str, Any] = {
             "data": {
                 "signature": file_info["fileChecksum"],
@@ -188,7 +234,7 @@ class DriveService(BaseService):
             "document_id": document_id,
             "path": {
                 "starting_document_id": folder_id,
-                "path": os.path.basename(file_object.name),
+                "path": name,
             },
             "allow_conflict": True,
             "file_flags": {
@@ -196,8 +242,8 @@ class DriveService(BaseService):
                 "is_executable": False,
                 "is_hidden": False,
             },
-            "mtime": int(kwargs.get("mtime", time.time()) * 1000),
-            "btime": int(kwargs.get("ctime", time.time()) * 1000),
+            "mtime": int(mtime * 1000),
+            "btime": int(ctime * 1000),
         }
 
         # Add the receipt if we have one. Will be absent for 0-sized files
@@ -209,6 +255,7 @@ class DriveService(BaseService):
             params=self.params if request_params is None else request_params,
             headers={CONTENT_TYPE: CONTENT_TYPE_TEXT},
             json=data,
+            **request_options,
         )
         self._raise_if_error(request)
         return request.json()
@@ -246,6 +293,70 @@ class DriveService(BaseService):
             zone,
             upload_params,
             **kwargs,
+        )
+
+    def send_stream(
+        self,
+        folder_id: str,
+        stream: UploadSource,
+        name: str,
+        size: int,
+        zone: str = CLOUD_DOCS_ZONE,
+        *,
+        on_progress: Callable[[int], None] | None = None,
+        timeout: float | tuple[float, float] | None = None,
+        mtime: float | None = None,
+        ctime: float | None = None,
+    ) -> None:
+        """Send a stream of known size to iCloud Drive with bounded memory.
+
+        See :meth:`DriveNode.upload_stream` for the arguments and errors.
+        """
+        if not name or "/" in name:
+            raise ValueError("name must be a file name without a path")
+        if size < 0:
+            raise ValueError("size must not be negative")
+        # Omit an unset timeout, so requests look the same as in send_file().
+        options: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
+        # One snapshot for both document requests, as in send_file().
+        upload_params = {**self.params, **self._get_token_from_cookie()}
+        document_id, content_url = self._register_upload(
+            name, size, zone, upload_params, **options
+        )
+
+        body = UploadStreamBody(stream, name, size, on_progress)
+        source_error: Exception | None = None
+        try:
+            # The body cannot be replayed, so never follow a redirect with it.
+            response: Response = self.session.post(
+                content_url,
+                data=body,
+                headers={CONTENT_TYPE: body.content_type},
+                allow_redirects=False,
+                **options,
+            )
+        except UploadAborted as aborted:
+            source_error = aborted.error
+        if source_error is not None:
+            # Outside the handler, so the caller's exception keeps its own context.
+            raise source_error
+        self._raise_if_error(response)
+        file_info = response.json()["singleFile"]
+        if int(file_info["size"]) != size:
+            raise PyiCloudUploadSizeException(
+                f"iCloud received {file_info['size']} of {size} bytes"
+            )
+        now = time.time()
+        self._commit_upload(
+            folder_id,
+            file_info,
+            document_id,
+            name,
+            zone,
+            upload_params,
+            mtime=now if mtime is None else mtime,
+            ctime=now if ctime is None else ctime,
+            **options,
         )
 
     def create_folders(self, parent: str, name: str) -> Any:
@@ -614,6 +725,54 @@ class DriveNode:
         """Upload a new file."""
         return self.connection.send_file(
             self.data["docwsid"], file_object, zone=self.data["zone"], **kwargs
+        )
+
+    def upload_stream(
+        self,
+        stream: UploadSource,
+        name: str,
+        size: int,
+        *,
+        on_progress: Callable[[int], None] | None = None,
+        timeout: float | tuple[float, float] | None = None,
+        mtime: float | None = None,
+        ctime: float | None = None,
+    ) -> None:
+        """Upload a new file from a stream, without loading it into memory.
+
+        Args:
+            stream: Binary source. Only ``read(size)`` is used, so it does not
+                have to be seekable. It is read once and is not closed.
+            name: Name of the new file.
+            size: Exact number of bytes that ``stream`` will deliver.
+            on_progress: Called with the number of content bytes sent so far. An
+                exception raised by the callback cancels the upload.
+            timeout: Timeout in seconds, or a ``(connect, read)`` tuple, for each
+                of the three requests. The connect value also limits every write
+                of the content. By default there is no timeout.
+            mtime: Modification time as a Unix timestamp; defaults to now.
+            ctime: Creation time as a Unix timestamp; defaults to now.
+
+        Raises:
+            PyiCloudUploadSizeException: The content did not have ``size`` bytes.
+                No file was created.
+            PyiCloudAPIResponseException: iCloud rejected a request or could not
+                be reached. If the connection was lost during the last request,
+                the file may exist nevertheless; list the folder before retrying.
+
+        Errors raised by ``stream`` or ``on_progress`` propagate unchanged, and no
+        file is created. Nothing is retried, because the stream cannot be replayed.
+        """
+        self.connection.send_stream(
+            self.data["docwsid"],
+            stream,
+            name,
+            size,
+            zone=self.data["zone"],
+            on_progress=on_progress,
+            timeout=timeout,
+            mtime=mtime,
+            ctime=ctime,
         )
 
     def dir(self) -> list[str]:
