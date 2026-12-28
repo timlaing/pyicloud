@@ -1017,11 +1017,9 @@ class RemindersWriteAPI:
             *(self._reminder_record_name(item.id) for item in moved),
         }
         moved_names = [self._reminder_record_name(item.id) for item in subtasks]
-        parent_names = {
-            self._reminder_record_name(item.parent_reminder_id or "")
-            for item in subtasks
-        } - set(moved_names)
-        guarded_names = sorted(parent_names | {reminder_name})
+        guarded_names = sorted(
+            self._late_ancestor_names(moved, subtasks, reminder_name)
+        )
         records = self._lookup_records(
             list(
                 dict.fromkeys([
@@ -1066,6 +1064,37 @@ class RemindersWriteAPI:
             item_name = self._reminder_record_name(item.id)
             if item_name in guarded_set:
                 _refresh_record_change_tag(modify_response, item, item_name)
+
+    def _late_ancestor_names(
+        self,
+        moved: Sequence[Reminder],
+        subtasks: Sequence[Reminder],
+        reminder_name: str,
+    ) -> set[str]:
+        """Return every already-moved ancestor of ``subtasks`` and the root.
+
+        Walking the full chain, rather than only the immediate parents, ensures
+        a late descendant cannot be moved beneath a deleted intermediate
+        ancestor. Late subtasks themselves are excluded because they are part
+        of the same atomic write.
+        """
+        parents = {
+            self._reminder_record_name(item.id): self._reminder_record_name(
+                item.parent_reminder_id or ""
+            )
+            for item in (*moved, *subtasks)
+        }
+        pending = {
+            self._reminder_record_name(item.parent_reminder_id or "")
+            for item in subtasks
+        }
+        ancestors = pending | {reminder_name}
+        while pending:
+            parent = parents.get(pending.pop())
+            if parent and parent not in ancestors:
+                ancestors.add(parent)
+                pending.add(parent)
+        return ancestors - {self._reminder_record_name(item.id) for item in subtasks}
 
     def _reconcile_parent_guards(
         self,

@@ -1021,3 +1021,61 @@ def test_reconcile_move_refreshes_guarded_parent_change_tags() -> None:
 
     assert reminder.record_change_tag == "Reminder/R-new"
     assert moved_child.record_change_tag == "Reminder/C-new"
+
+
+def test_reconcile_move_guards_every_moved_ancestor() -> None:
+    """All moved ancestors are revision-guarded in the follow-up atomic write."""
+    late = _reminder_record("Reminder/LATE", parent="Reminder/B")
+    svc, raw = _service(
+        _reminder_record("Reminder/R", list_id=TARGET),
+        _reminder_record("Reminder/A", list_id=TARGET, parent="Reminder/R"),
+        _reminder_record("Reminder/B", list_id=TARGET, parent="Reminder/A"),
+        late,
+        _list_record(SOURCE, "title"),
+        _list_record(TARGET, "title"),
+    )
+    _list_queries(raw, [late])
+    reminder = _reminder()
+    reminder.list_id = TARGET
+    moved_a = _reminder("Reminder/A", parent_reminder_id="Reminder/R")
+    moved_b = _reminder("Reminder/B", parent_reminder_id="Reminder/A")
+    moved_a.list_id = TARGET
+    moved_b.list_id = TARGET
+
+    recovered = svc.reconcile_move(reminder, SOURCE, _target(), [moved_a, moved_b])
+
+    assert [item.id for item in recovered] == ["Reminder/LATE"]
+    ops = _ops(raw)
+    assert set(ops) == {"Reminder/R", "Reminder/A", "Reminder/B", "Reminder/LATE"}
+    for name in ("Reminder/R", "Reminder/A", "Reminder/B"):
+        assert not ops[name].record.fields
+
+
+def test_reconcile_move_rejects_a_deleted_intermediate_ancestor() -> None:
+    """A late descendant cannot be moved under a deleted moved ancestor."""
+    late = _reminder_record("Reminder/LATE", parent="Reminder/B")
+    svc, raw = _service(
+        _reminder_record("Reminder/R", list_id=TARGET),
+        _reminder_record(
+            "Reminder/A",
+            list_id=TARGET,
+            parent="Reminder/R",
+            Deleted={"type": "INT64", "value": 1},
+        ),
+        _reminder_record("Reminder/B", list_id=TARGET, parent="Reminder/A"),
+        late,
+        _list_record(SOURCE, "title"),
+        _list_record(TARGET, "title"),
+    )
+    _list_queries(raw, [late])
+    reminder = _reminder()
+    reminder.list_id = TARGET
+    moved_a = _reminder("Reminder/A", parent_reminder_id="Reminder/R")
+    moved_b = _reminder("Reminder/B", parent_reminder_id="Reminder/A")
+    moved_a.list_id = TARGET
+    moved_b.list_id = TARGET
+
+    with pytest.raises(ValueError, match="under deleted reminder Reminder/A"):
+        svc.reconcile_move(reminder, SOURCE, _target(), [moved_a, moved_b])
+
+    raw.modify.assert_not_called()
