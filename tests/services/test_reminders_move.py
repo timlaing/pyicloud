@@ -1079,3 +1079,71 @@ def test_reconcile_move_rejects_a_deleted_intermediate_ancestor() -> None:
         svc.reconcile_move(reminder, SOURCE, _target(), [moved_a, moved_b])
 
     raw.modify.assert_not_called()
+
+
+def test_reconcile_move_rejects_unguarded_server_ancestry() -> None:
+    """Server ancestry outside the guarded chain is not accepted as a parent."""
+    late = _reminder_record("Reminder/LATE", parent="Reminder/B")
+    svc, raw = _service(
+        _reminder_record("Reminder/R", list_id=TARGET),
+        _reminder_record(
+            "Reminder/A",
+            list_id=TARGET,
+            parent="Reminder/R",
+            Deleted={"type": "INT64", "value": 1},
+        ),
+        _reminder_record("Reminder/B", list_id=TARGET, parent="Reminder/A"),
+        late,
+        _list_record(SOURCE, "title"),
+        _list_record(TARGET, "title"),
+    )
+    _list_queries(raw, [late])
+    reminder = _reminder()
+    reminder.list_id = TARGET
+    # The saved models still treat A and B as siblings under R.
+    moved_a = _reminder("Reminder/A", parent_reminder_id="Reminder/R")
+    moved_b = _reminder("Reminder/B", parent_reminder_id="Reminder/R")
+    moved_a.list_id = TARGET
+    moved_b.list_id = TARGET
+
+    with pytest.raises(ValueError, match="re-parented to Reminder/A"):
+        svc.reconcile_move(reminder, SOURCE, _target(), [moved_a, moved_b])
+
+    raw.modify.assert_not_called()
+
+
+def test_source_scan_downloads_assets_only_for_selected_descendants() -> None:
+    """Unrelated Urgent assets are not downloaded while scanning the source."""
+
+    def urgent_record(name: str, parent: str | None) -> Any:
+        return _reminder_record(
+            name,
+            parent=parent,
+            UrgentPresentationAlarmsAsData={
+                "type": "ASSETID",
+                "value": {"downloadURL": f"https://example.com/{name}"},
+            },
+            UrgentPresentationAlarmsChecksum={"type": "STRING", "value": "abc"},
+        )
+
+    svc, raw = _service(
+        _reminder_record("Reminder/R"),
+        _list_record(SOURCE, "title"),
+        _list_record(TARGET, "title"),
+    )
+    _list_queries(
+        raw,
+        [
+            urgent_record("Reminder/C", "Reminder/R"),
+            urgent_record("Reminder/U", "Reminder/OTHER"),
+        ],
+    )
+    raw.download_asset_bytes.return_value = _encode_urgent_presentation_alarms(
+        enabled=True, person_id="PERSON", modified_on=1.0
+    )
+
+    (child,) = svc.move(_reminder(), _target())
+
+    raw.download_asset_bytes.assert_called_once_with("https://example.com/Reminder/C")
+    assert child.urgent is not None
+    assert child.urgent.enabled is True

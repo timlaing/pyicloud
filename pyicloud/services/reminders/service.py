@@ -550,12 +550,13 @@ class RemindersService(BaseService):
         it would split the hierarchy, and leaving it would hide it.
         """
         scope, zone_name, zone_owner = route
-        source = reads.list_reminders(
+        source, raw_reminders = reads.list_reminders_with_records(
             list_id=list_id,
             include_completed=True,
             scope=scope,
             zone_name=zone_name,
             zone_owner=zone_owner,
+            download_assets=False,
         )
         children = cls._child_map(source)
         roots = [_as_record_name(name, "Reminder") for name in root_ids]
@@ -579,7 +580,7 @@ class RemindersService(BaseService):
                     )
                 pending.append((child_name, None))
                 found.append(child)
-        return found
+        return reads.hydrate_reminders(found, raw_reminders)
 
     def set_early_reminders(
         self,

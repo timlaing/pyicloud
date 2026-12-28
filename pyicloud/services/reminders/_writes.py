@@ -1012,10 +1012,6 @@ class RemindersWriteAPI:
             subtasks, reminder.id, ancestors=[item.id for item in moved]
         )
         reminder_name = self._reminder_record_name(reminder.id)
-        ancestor_names = {
-            reminder_name,
-            *(self._reminder_record_name(item.id) for item in moved),
-        }
         moved_names = [self._reminder_record_name(item.id) for item in subtasks]
         guarded_names = sorted(
             self._late_ancestor_names(moved, subtasks, reminder_name)
@@ -1033,7 +1029,7 @@ class RemindersWriteAPI:
         )
         self._move_target(records.get(target_list.id), target_list.id)
         parent_guards = self._reconcile_parent_guards(
-            records, guarded_names, reminder_name, ancestor_names, target_list.id
+            records, guarded_names, reminder_name, target_list.id
         )
         now_ms = int(time.time() * 1000)
         operations = [
@@ -1101,17 +1097,17 @@ class RemindersWriteAPI:
         records: dict[str, CKRecord],
         guarded_names: Sequence[str],
         reminder_name: str,
-        ancestor_names: set[str],
         target_list_id: str,
     ) -> list[CKModifyOperation]:
         """Validate external ancestors in ``target_list_id`` and guard them."""
+        allowed_parents = set(guarded_names)
         guards: list[CKModifyOperation] = []
         for name in guarded_names:
             parent = self._check_reconcile_ancestor(
                 records.get(name),
                 name,
                 reminder_name,
-                ancestor_names,
+                allowed_parents,
                 target_list_id,
             )
             guards.append(
@@ -1132,7 +1128,7 @@ class RemindersWriteAPI:
         parent: CKRecord | None,
         name: str,
         reminder_name: str,
-        ancestor_names: set[str],
+        allowed_parents: set[str],
         target_list_id: str,
     ) -> CKRecord:
         """Require an external ancestor to be live, in target and not re-parented."""
@@ -1148,7 +1144,7 @@ class RemindersWriteAPI:
         if name == reminder_name:
             if server_parent:
                 raise self._subtask_move_error(server_parent)
-        elif server_parent not in ancestor_names:
+        elif server_parent not in allowed_parents:
             raise ValueError(
                 f"Cannot move subtasks under {name}: it was re-parented to "
                 f"{server_parent or 'root'}"
