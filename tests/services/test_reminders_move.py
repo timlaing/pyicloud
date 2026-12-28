@@ -1075,8 +1075,9 @@ def test_reconcile_move_rejects_a_deleted_intermediate_ancestor() -> None:
     moved_a.list_id = TARGET
     moved_b.list_id = TARGET
 
+    target = _target()
     with pytest.raises(ValueError, match="under deleted reminder Reminder/A"):
-        svc.reconcile_move(reminder, SOURCE, _target(), [moved_a, moved_b])
+        svc.reconcile_move(reminder, SOURCE, target, [moved_a, moved_b])
 
     raw.modify.assert_not_called()
 
@@ -1106,8 +1107,9 @@ def test_reconcile_move_rejects_unguarded_server_ancestry() -> None:
     moved_a.list_id = TARGET
     moved_b.list_id = TARGET
 
+    target = _target()
     with pytest.raises(ValueError, match="re-parented to Reminder/A"):
-        svc.reconcile_move(reminder, SOURCE, _target(), [moved_a, moved_b])
+        svc.reconcile_move(reminder, SOURCE, target, [moved_a, moved_b])
 
     raw.modify.assert_not_called()
 

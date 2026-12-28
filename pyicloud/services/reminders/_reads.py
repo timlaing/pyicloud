@@ -485,11 +485,13 @@ class RemindersReadAPI:
         attachments: dict[str, Attachment],
         hashtags: dict[str, Hashtag],
         recurrence_rules: dict[str, RecurrenceRule],
+        raw_reminders: dict[str, CKRecord],
         download_assets: bool = True,
     ) -> None:
         """Route one compound reminderList record into its typed collection."""
         record_type = rec.recordType
         if record_type == "Reminder":
+            raw_reminders[rec.recordName] = rec
             reminder = self._mapper.record_to_reminder(
                 rec, download_assets=download_assets
             )
@@ -690,8 +692,6 @@ class RemindersReadAPI:
             for rec in resp.records:
                 if not isinstance(rec, CKRecord):
                     continue
-                if rec.recordType == "Reminder":
-                    collected.raw_reminders[rec.recordName] = rec
                 self._ingest_compound_record(
                     rec,
                     reminders_map=collected.reminders,
@@ -700,6 +700,7 @@ class RemindersReadAPI:
                     attachments=collected.attachments,
                     hashtags=collected.hashtags,
                     recurrence_rules=collected.recurrence_rules,
+                    raw_reminders=collected.raw_reminders,
                     download_assets=download_assets,
                 )
 
