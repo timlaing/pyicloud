@@ -23,7 +23,7 @@ repos:
   # Isolated envs from the upstream hook repos. Keep these revs in step
   # with the ruff/yamllint pins in requirements_dev.txt.
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.5
+    rev: v0.17.8
     hooks:
       - id: ruff-check
         args:

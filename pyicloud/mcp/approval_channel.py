@@ -6,7 +6,7 @@ tools. This is not protection against privileged code running as the operator.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager, suppress
 import json
 import math
@@ -117,7 +117,7 @@ class ApprovalMailbox:
             self._write_locked(request_id, suffix, record)
 
     @contextmanager
-    def _coordinated(self) -> Iterator[None]:
+    def _coordinated(self) -> Generator[None, None, None]:
         """Coordinate all cooperating processes on the validated directory inode."""
         import fcntl  # pylint: disable=import-outside-toplevel
 

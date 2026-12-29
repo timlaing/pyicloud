@@ -3,7 +3,7 @@
 # pylint: disable=protected-access
 # cspell:ignore pathconf
 
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager, nullcontext
 import errno
 import json
@@ -161,7 +161,7 @@ def test_writer_close_failure_preserves_destination(directory: Path) -> None:
     destination.write_text("previous", encoding="utf-8")
 
     @contextmanager
-    def writer() -> Iterator[None]:
+    def writer() -> Generator[None, None, None]:
         yield
         raise OSError("close failed")
 
