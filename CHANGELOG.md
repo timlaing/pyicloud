@@ -8,6 +8,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [2026.12.6] - 2026-12-29
 
+### Changed
+
+- Preview Photos sync state through a non-mutating snapshot, without creating
+  SQLite journal files. Refuse previews of state with pending WAL changes.
+
 ### Fixed
 
 - Retry sign-in initialization once when Apple responds with HTTP 400 and
