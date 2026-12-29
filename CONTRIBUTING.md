@@ -182,7 +182,7 @@ the declared lower bounds (`scripts/check/minimum.py` enforces this, and
 the minimum-install CI job installs from it). The other exception is the
 ruff/yamllint hook-repo `rev`s in `.pre-commit-config.yaml`, which must be
 kept in step with the `ruff`/`yamllint` pins in `requirements_dev.txt` by
-design.
+design (the `hook-versions` hook enforces this).
 
 ## Generated protobuf
 
