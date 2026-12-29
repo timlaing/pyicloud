@@ -209,7 +209,9 @@ def build_photo_resource(
     height = record_field_value(master_record, f"{prefix}Height")
 
     resource_filename = filename
-    if resource_type and (
+    if is_live_photo and key.endswith("_video") and not resource_type:
+        resource_filename = f"{os.path.splitext(filename)[0]}.MOV"
+    elif resource_type and (
         (is_live_photo and item_type_lookup.get(resource_type) == "movie")
         or item_type_extensions.get(resource_type)
     ):

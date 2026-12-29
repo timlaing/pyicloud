@@ -2834,25 +2834,36 @@ class PhotoAsset:
         """Return when the asset was captured."""
         return self.asset_date
 
+    def _recorded_date(self, key: str) -> datetime | None:
+        value = record_field_value(self._asset_record, key)
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                return datetime.fromtimestamp(value / 1000.0, timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                return None
+        return None
+
+    @property
+    def recorded_asset_date(self) -> datetime | None:
+        """Return the capture timestamp when supplied by the server."""
+        return self._recorded_date("assetDate")
+
+    @property
+    def recorded_added_date(self) -> datetime | None:
+        """Return the addition timestamp when supplied by the server."""
+        return self._recorded_date("addedDate")
+
     @property
     def asset_date(self) -> datetime:
         """Return the asset's capture date."""
-        value = record_field_value(self._asset_record, "assetDate")
-        if isinstance(value, datetime):
-            return value
-        if isinstance(value, (int, float)):
-            return datetime.fromtimestamp(value / 1000.0, timezone.utc)
-        return datetime.fromtimestamp(0, timezone.utc)
+        return self.recorded_asset_date or datetime.fromtimestamp(0, timezone.utc)
 
     @property
     def added_date(self) -> datetime:
         """Return when the asset was added to the library."""
-        value = record_field_value(self._asset_record, "addedDate")
-        if isinstance(value, datetime):
-            return value
-        if isinstance(value, (int, float)):
-            return datetime.fromtimestamp(value / 1000.0, timezone.utc)
-        return datetime.fromtimestamp(0, timezone.utc)
+        return self.recorded_added_date or datetime.fromtimestamp(0, timezone.utc)
 
     @property
     def dimensions(self) -> tuple[int | None, int | None]:
@@ -2901,10 +2912,29 @@ class PhotoAsset:
     @property
     def is_live_photo(self) -> bool:
         """Return whether the asset is a Live Photo."""
-        return (
-            self.item_type == "image"
-            and record_field_value(self._master_record, "resOriginalVidComplFileType")
-            is not None
+        return self.item_type == "image" and self.has_live_photo_components
+
+    @property
+    def has_live_photo_components(self) -> bool:
+        """Detect companion metadata even if the primary media type is ambiguous."""
+        prefixes = (
+            ("resOriginalVidCompl", "resVidMed", "resVidSmall")
+            if self.item_type == "image"
+            else ("resOriginalVidCompl",)
+        )
+        return any(
+            record_field_value(self._master_record, prefix + field) is not None
+            for prefix in prefixes
+            for field in ("Res", "FileType", "Fingerprint", "Width", "Height")
+        )
+
+    @property
+    def has_unarchived_components(self) -> bool:
+        """Indicate an alternate original or adjustment sidecar in master metadata."""
+        return any(
+            record_field_value(self._master_record, prefix + field) is not None
+            for prefix in ("resOriginalAlt", "resSidecar")
+            for field in ("Res", "FileType", "Fingerprint", "Width", "Height")
         )
 
     @property

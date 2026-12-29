@@ -1331,3 +1331,34 @@ def test_upload_into_album_paths() -> None:
     album.id = "album-1"
     assert service._upload_into_album(album, "photo.jpg") is photo
     album.add_photo.assert_called_once_with(photo)
+
+
+@pytest.mark.parametrize("value", [None, "bad", float("inf"), True])
+def test_recorded_asset_date_invalid(value: Any) -> None:
+    """Missing and malformed date values retain their unknown provenance."""
+    asset = _asset_from_dict({"assetDate": {"value": value}})
+    assert asset.recorded_asset_date is None
+
+
+def test_alternate_resource_metadata_prevents_complete_archive() -> None:
+    """A metadata-only reference still indicates an unarchived component."""
+    assert not _asset().has_unarchived_components
+    assert _asset({
+        "resOriginalAltFileType": {"type": "STRING", "value": "public.jpeg"}
+    }).has_unarchived_components
+
+
+def test_live_companion_without_file_type() -> None:
+    """Companion resource metadata is enough to recognize a Live Photo."""
+    asset = _asset({
+        "itemType": {"type": "STRING", "value": "public.jpeg"},
+        "resOriginalVidComplRes": {
+            "type": "ASSETID",
+            "value": {
+                "downloadURL": "https://example.invalid/video",
+                "size": 5,
+            },
+        },
+    })
+    assert asset.is_live_photo
+    assert asset.resources["original_video"].filename.endswith(".MOV")
