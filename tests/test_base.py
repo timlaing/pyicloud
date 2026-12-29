@@ -5039,6 +5039,8 @@ def test_srp_init_retries_with_updated_headers(
         (429, _INIT_REFUSAL, {}, 1),
         (400, b"invalid", {}, 1),
         (400, b"[]", {}, 1),
+        (400, b'{"iteration":false,"serviceErrors":[{"code":"-900007"}]}', {}, 1),
+        (400, b'{"iteration":0.0,"serviceErrors":[{"code":"-900007"}]}', {}, 1),
         (400, b'{"iteration":0,"serviceErrors":[{"code":"-20101"}]}', {}, 1),
         (400, b'{"iteration":0,"serviceErrors":[{"code":"-900007"},{}]}', {}, 1),
     ],

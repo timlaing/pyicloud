@@ -53,8 +53,12 @@ def should_retry_signin_init(response: Response | None) -> bool:
     except ValueError:
         return False
     match body:
-        case {"iteration": 0, "serviceErrors": [{"code": "-900007" | -900007}]}:
-            return True
+        case {"iteration": iteration, "serviceErrors": [{"code": "-900007" | -900007}]}:
+            return (
+                isinstance(iteration, int)
+                and not isinstance(iteration, bool)
+                and iteration == 0
+            )
         case _:
             return False
 
