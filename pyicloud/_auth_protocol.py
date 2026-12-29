@@ -40,6 +40,29 @@ def build_auth_headers(
     return headers
 
 
+def should_retry_signin_init(response: Response | None) -> bool:
+    """Identify Apple's transient refusal before password verification."""
+    if (
+        response is None
+        or response.status_code != 400
+        or "Retry-After" in response.headers
+    ):
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    match body:
+        case {"iteration": iteration, "serviceErrors": [{"code": "-900007" | -900007}]}:
+            return (
+                isinstance(iteration, int)
+                and not isinstance(iteration, bool)
+                and iteration == 0
+            )
+        case _:
+            return False
+
+
 def accepted_security_code_conflict(response: Response | None) -> bool:
     """Return whether a 409 verification response reports the code as valid."""
     if response is None or response.status_code != AppleAuthError.TWO_FACTOR_REQUIRED:

@@ -4993,6 +4993,80 @@ def test_srp_completion_does_not_blame_credentials_for_an_outage(
             pyicloud_service._srp_authentication()
 
 
+def _init_response(status: int, body: bytes) -> Response:
+    """Build a sign-in response without contacting Apple."""
+    response = Response()
+    response.status_code = status
+    response._content = body
+    response.headers["Content-Type"] = "application/json"
+    return response
+
+
+_INIT_REFUSAL = b'{"iteration":0,"serviceErrors":[{"code":"-900007"}]}'
+
+
+def test_srp_init_retries_with_updated_headers(
+    pyicloud_service: PyiCloudService,
+) -> None:
+    """Keep the original authorization and use the continuation from the refusal."""
+    refused = _init_response(400, _INIT_REFUSAL)
+    refused.headers["scnt"] = "continuation"
+    accepted = _init_response(200, b"{}")
+    with (
+        patch.object(pyicloud_service.session, "_save_session_data"),
+        patch.object(
+            requests.Session,
+            "request",
+            side_effect=[_init_response(200, b""), refused, accepted],
+        ) as request,
+    ):
+        _, _, _, response = pyicloud_service._srp_begin(MagicMock())
+
+    assert response is accepted
+    authorize, first, second = request.call_args_list
+    assert authorize.kwargs["url"].endswith("/authorize/signin")
+    assert first.kwargs["url"].endswith("/signin/init")
+    assert second.kwargs["url"] == first.kwargs["url"]
+    assert second.kwargs["headers"]["scnt"] == "continuation"
+    assert first.kwargs["json"]["a"] != second.kwargs["json"]["a"]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "headers", "attempts"),
+    [
+        (400, _INIT_REFUSAL, {}, 2),
+        (400, _INIT_REFUSAL, {"Retry-After": "30"}, 1),
+        (429, _INIT_REFUSAL, {}, 1),
+        (400, b"invalid", {}, 1),
+        (400, b"[]", {}, 1),
+        (400, b'{"iteration":false,"serviceErrors":[{"code":"-900007"}]}', {}, 1),
+        (400, b'{"iteration":0.0,"serviceErrors":[{"code":"-900007"}]}', {}, 1),
+        (400, b'{"iteration":0,"serviceErrors":[{"code":"-20101"}]}', {}, 1),
+        (400, b'{"iteration":0,"serviceErrors":[{"code":"-900007"},{}]}', {}, 1),
+    ],
+)
+def test_srp_init_stops_on_refusal(
+    pyicloud_service: PyiCloudService,
+    status: int,
+    body: bytes,
+    headers: dict[str, str],
+    attempts: int,
+) -> None:
+    """Never retry another refusal or make a third request."""
+    response = _init_response(status, body)
+    response.headers.update(headers)
+    error = PyiCloudAPIResponseException("Refused", status, response)
+    with (
+        patch.object(pyicloud_service.session, "get") as authorize,
+        patch.object(pyicloud_service.session, "post", side_effect=error) as post,
+        pytest.raises(PyiCloudFailedLoginException) as exc,
+    ):
+        pyicloud_service._srp_begin(MagicMock())
+    assert exc.value.__cause__ is error
+    authorize.assert_called_once()
+    assert post.call_count == attempts
+
+
 @pytest.mark.parametrize("status_code", [500, 502, 503])
 @pytest.mark.parametrize("error_type", ["api_response", "http_error"])
 def test_srp_init_preserves_server_failures(
