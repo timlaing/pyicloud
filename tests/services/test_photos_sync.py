@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import struct
@@ -1261,3 +1262,57 @@ def test_run_photo_sync_keep_icloud_recent_days_skips_assets_without_asset_date(
             elif path.is_dir():
                 path.rmdir()
         temp_dir.rmdir()
+
+
+@contextmanager
+def _review_temp() -> Generator[Path, None, None]:
+    folder = Path(tempfile.mkdtemp(prefix="photos-review-", dir=TEST_BASE))
+    try:
+        yield folder
+    finally:
+        for path in sorted(folder.rglob("*"), reverse=True):
+            if path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                path.rmdir()
+        folder.rmdir()
+
+
+def _sync_case(
+    directory: Path, assets: list[Any], cursor: str = "cursor", **settings: Any
+) -> Any:
+    service = DummyService(DummyAlbum("All Photos", assets), cursor=cursor)
+    return run_photo_sync(service, PhotoSyncOptions(directory=directory, **settings))
+
+
+def test_existing_xmp_sidecar_is_preserved() -> None:
+    """A sidecar with user edits is not replaced on later syncs."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        first = _sync_case(destination, [asset], xmp_sidecar=True)
+        assert first.downloaded_count == 1
+        sidecar = destination / "a.jpg.xmp"
+        sidecar.write_bytes(b"user metadata")
+        _sync_case(destination, [asset], "2", xmp_sidecar=True)
+        assert sidecar.read_bytes() == b"user metadata"
+
+
+def test_sidecar_creation_race_preserves_other_writer() -> None:
+    """A concurrent sidecar creation must not clobber another writer."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(destination, [asset])
+        sidecar = destination / "a.jpg.xmp"
+
+        def create_racing_sidecar(_source: Any, path: Path) -> None:
+            assert path == sidecar.resolve()
+            path.write_bytes(b"user metadata")
+            raise FileExistsError
+
+        with patch(
+            "pyicloud.services.photos.materialize.os.link",
+            side_effect=create_racing_sidecar,
+        ):
+            _sync_case(destination, [asset], "2", xmp_sidecar=True)
+        assert sidecar.read_bytes() == b"user metadata"
+        assert not list(destination.glob(".pyicloud-xmp-*"))

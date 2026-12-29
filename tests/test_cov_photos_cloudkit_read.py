@@ -20,9 +20,10 @@ from unittest.mock import MagicMock, patch
 from xml.etree import ElementTree
 import zlib
 
+import pytest
+
 from pyicloud.common.cloudkit import CKRecord
 from pyicloud.common.cloudkit.models import CKAssetToken
-from pyicloud.services.photos import materialize as materialize_module
 from pyicloud.services.photos.constants import DirectionEnum, ListTypeEnum
 from pyicloud.services.photos.mappers import (
     _master_asset_groups,
@@ -40,7 +41,6 @@ from pyicloud.services.photos.mappers import (
 from pyicloud.services.photos.materialize import (
     PhotoXmpMetadata,
     _build_exif_tiff,
-    _can_overwrite_xmp_sidecar,
     _decode_field_bytes,
     _extract_create_date,
     _extract_exif_payload,
@@ -521,76 +521,14 @@ def test_set_exif_datetime_if_missing_paths() -> None:
     writable.write_bytes.assert_called_once()
 
 
-def _xmp_path(exists: bool) -> tuple[MagicMock, MagicMock]:
-    sidecar = MagicMock()
-    sidecar.exists.return_value = exists
-    path = MagicMock()
-    path.name = "photo.jpg"
-    path.with_name.return_value = sidecar
-    return path, sidecar
-
-
 def test_write_xmp_sidecar_paths() -> None:
-    # metadata None short-circuits before any path access.
-    """Write xmp sidecar paths."""
+    """Preview and missing metadata never write a sidecar."""
     write_xmp_sidecar(path=cast(Path, MagicMock()), asset_record=None, dry_run=False)
-
     record = _raw_record(captionEnc=_b64(b"Hello"))
-
-    path, sidecar = _xmp_path(exists=True)
-    with patch.object(
-        materialize_module, "_can_overwrite_xmp_sidecar", return_value=False
-    ):
-        write_xmp_sidecar(path=cast(Path, path), asset_record=record, dry_run=False)
-    sidecar.write_bytes.assert_not_called()
-
-    path, sidecar = _xmp_path(exists=False)
-    write_xmp_sidecar(path=cast(Path, path), asset_record=record, dry_run=True)
-    sidecar.write_bytes.assert_not_called()
-
-    path, sidecar = _xmp_path(exists=True)
-    with patch.object(
-        materialize_module, "_can_overwrite_xmp_sidecar", return_value=True
-    ):
-        write_xmp_sidecar(path=cast(Path, path), asset_record=record, dry_run=False)
-    sidecar.write_bytes.assert_called_once()
-
-    path, sidecar = _xmp_path(exists=False)
-    write_xmp_sidecar(path=cast(Path, path), asset_record=record, dry_run=False)
-    sidecar.write_bytes.assert_called_once()
-
-
-def test_can_overwrite_xmp_sidecar_paths() -> None:
-    """Can overwrite xmp sidecar paths."""
-    path = cast(Path, MagicMock())
-    parse_target = "pyicloud.services.photos.materialize.ElementTree.parse"
-
-    with patch(parse_target, side_effect=ElementTree.ParseError):
-        assert _can_overwrite_xmp_sidecar(path) is False
-
-    adobe = ElementTree.Element(
-        "rdf:RDF", {"{adobe:ns:meta/}xmptk": "pyicloud photos-cloudkit v1"}
-    )
-    with patch(parse_target) as parse:
-        parse.return_value.getroot.return_value = adobe
-        assert _can_overwrite_xmp_sidecar(path) is True
-
-    prefixed = ElementTree.Element(
-        "rdf:RDF", {"x:xmptk": "pyicloud photos-cloudkit v2"}
-    )
-    with patch(parse_target) as parse:
-        parse.return_value.getroot.return_value = prefixed
-        assert _can_overwrite_xmp_sidecar(path) is True
-
-    foreign = ElementTree.Element("rdf:RDF", {"x:xmptk": "OtherTool"})
-    with patch(parse_target) as parse:
-        parse.return_value.getroot.return_value = foreign
-        assert _can_overwrite_xmp_sidecar(path) is False
-
-
-# ---------------------------------------------------------------------------
-# materialize.py — XMP metadata extraction and rendering
-# ---------------------------------------------------------------------------
+    path = MagicMock()
+    with patch("pyicloud.services.photos.materialize.tempfile.mkstemp") as create:
+        write_xmp_sidecar(path=cast(Path, path), asset_record=record, dry_run=True)
+        create.assert_not_called()
 
 
 def _full_asset_record() -> dict[str, Any]:
@@ -910,7 +848,7 @@ def test_tiff_byte_order_paths() -> None:
     assert _tiff_byte_order(b"") is None
     assert _tiff_byte_order(b"IIrest") == b"<"
     assert _tiff_byte_order(b"MMrest") == b">"
-    assert _tiff_byte_order(b"XYrest") is None
+    assert _tiff_byte_order(b"invalid") is None
 
 
 def test_insert_exif_datetime_segment_paths() -> None:
@@ -990,3 +928,20 @@ def test_read_uint_paths() -> None:
     assert _read_uint16(b"\x01\x00", 0, b"<") == 1
     assert _read_uint32(b"", 0, b"<") is None
     assert _read_uint32(b"\x01\x00\x00\x00", 0, b"<") == 1
+
+
+def test_strict_exif_errors() -> None:
+    """Strict EXIF staging must propagate read, parse and write failures."""
+    path = MagicMock()
+    path.suffix = ".jpg"
+    path.read_bytes.side_effect = OSError("read failed")
+    with pytest.raises(OSError, match="read failed"):
+        set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT, strict=True)
+    path.read_bytes.side_effect = None
+    path.read_bytes.return_value = b"invalid"
+    with pytest.raises(OSError, match="Unable to insert"):
+        set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT, strict=True)
+    path.read_bytes.return_value = b"\xff\xd8\xff\xd9"
+    path.write_bytes.side_effect = OSError("write failed")
+    with pytest.raises(OSError, match="write failed"):
+        set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT, strict=True)

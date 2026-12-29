@@ -31,6 +31,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - Retry sign-in initialization once when Apple responds with HTTP 400 and
   `-900007` before checking the password. Keep the same session and leave
   password and verification code submissions unchanged.
+- Preserve existing XMP sidecars, including ones created concurrently, and
+  publish new sidecars without replacing occupied paths.
 
 ## [2026.12.5] - 2026-12-28
 

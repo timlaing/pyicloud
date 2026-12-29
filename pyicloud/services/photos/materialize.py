@@ -7,9 +7,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import plistlib
 import struct
+import tempfile
 from typing import Any, cast
 from xml.etree import ElementTree
 import zlib
@@ -94,7 +96,9 @@ def apply_align_raw_policy(resources: dict[str, Any], policy: str) -> dict[str, 
     return aligned
 
 
-def set_exif_datetime_if_missing(path: Path, taken_at: datetime) -> None:
+def set_exif_datetime_if_missing(
+    path: Path, taken_at: datetime, *, strict: bool = False
+) -> None:
     """Write EXIF created timestamps for JPEGs that do not have them yet."""
 
     if path.suffix.lower() not in {".jpg", ".jpeg"}:
@@ -102,6 +106,8 @@ def set_exif_datetime_if_missing(path: Path, taken_at: datetime) -> None:
     try:
         data = path.read_bytes()
     except OSError:
+        if strict:
+            raise
         LOGGER.debug("Failed to read %s for EXIF update", path)
         return
 
@@ -113,12 +119,16 @@ def set_exif_datetime_if_missing(path: Path, taken_at: datetime) -> None:
         timestamp=taken_at.strftime("%Y:%m:%d %H:%M:%S"),
     )
     if updated is None:
+        if strict:
+            raise OSError("Unable to insert EXIF timestamp")
         LOGGER.debug("Failed to update EXIF datetime on %s", path)
         return
 
     try:
         path.write_bytes(updated)  # noqa: S2083 - path validated by callers
     except OSError:
+        if strict:
+            raise
         LOGGER.debug("Failed to write %s after EXIF update", path)
 
 
@@ -128,25 +138,32 @@ def write_xmp_sidecar(
     asset_record: Any,
     dry_run: bool,
 ) -> None:
-    """Write or refresh a generated XMP sidecar for the given asset file."""
+    """Write a generated XMP sidecar only if the destination is unoccupied."""
 
     metadata = build_xmp_metadata(asset_record)
     if metadata is None:
         return
 
     sidecar_path = path.with_name(f"{path.name}.xmp")
-    if sidecar_path.exists() and not _can_overwrite_xmp_sidecar(sidecar_path):
-        return
-    if dry_run:
+    if dry_run or sidecar_path.exists() or sidecar_path.is_symlink():
         return
 
-    sidecar_path.write_bytes(
-        ElementTree.tostring(
-            _render_xmp_xml(metadata),
-            encoding="utf-8",
-            xml_declaration=True,
-        )
+    data = ElementTree.tostring(
+        _render_xmp_xml(metadata), encoding="utf-8", xml_declaration=True
     )
+    fd, temporary = tempfile.mkstemp(prefix=".pyicloud-xmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temporary, sidecar_path)
+        except FileExistsError:
+            # Another writer created a sidecar after the initial check.
+            return
+    finally:
+        os.unlink(temporary)
 
 
 def build_xmp_metadata(asset_record: Any) -> PhotoXmpMetadata | None:
@@ -278,15 +295,6 @@ def _maybe_float(value: Any) -> float | None:
     if isinstance(value, (int, float)):
         return float(value)
     return None
-
-
-def _can_overwrite_xmp_sidecar(path: Path) -> bool:
-    try:
-        root = ElementTree.parse(path).getroot()
-    except ElementTree.ParseError:
-        return False
-    toolkit = root.attrib.get("{adobe:ns:meta/}xmptk") or root.attrib.get("x:xmptk")
-    return isinstance(toolkit, str) and toolkit.startswith(PYICLOUD_XMP_TOOLKIT)
 
 
 def _render_xmp_xml(metadata: PhotoXmpMetadata) -> ElementTree.Element:  # noqa: S3776
