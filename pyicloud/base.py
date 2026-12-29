@@ -31,6 +31,7 @@ from pyicloud._auth_protocol import (
     accepted_security_code_conflict,
     accepted_security_code_repair,
     build_auth_headers,
+    should_retry_signin_init,
 )
 from pyicloud.common.cloudkit.base import CloudKitExtraMode
 from pyicloud.const import (
@@ -755,25 +756,13 @@ class PyiCloudService:
         srp.rfc5054_enable()
         srp.no_username_in_x()
         try:
-            usr = srp.User(
-                self.account_name,
-                srp_password,
-                hash_alg=srp.SHA256,
-                ng_type=srp.NG_2048,
-            )
-            uname, a_public = usr.start_authentication()
-            data: dict[str, Any] = {
-                "a": b64_encode(a_public),
-                ACCOUNT_NAME: uname,
-                "protocols": [protocol.value for protocol in SrpProtocolType],
-            }
-
-            response = self.session.post(
-                f"{self._auth_endpoint}/signin/init",
-                json=data,
-                headers=self._get_auth_headers(),
-            )
-            response.raise_for_status()
+            try:
+                return self._srp_init(srp_password)
+            except (PyiCloudAPIResponseException, HTTPError) as error:
+                if not should_retry_signin_init(error.response):
+                    raise
+                # Start once more with a fresh client and the updated session headers.
+                return self._srp_init(srp_password)
         except PyiCloudConnectionException:
             # Not a credentials problem; let it through as itself.
             raise
@@ -786,6 +775,29 @@ class PyiCloudService:
                 raise
             msg = "Failed to initiate srp authentication."
             raise PyiCloudFailedLoginException(msg, error) from error
+
+    def _srp_init(
+        self, srp_password: SrpPassword
+    ) -> tuple[Any, str, dict[str, Any], Response]:
+        """Send a single sign-in initialization request."""
+        usr = srp.User(
+            self.account_name,
+            srp_password,
+            hash_alg=srp.SHA256,
+            ng_type=srp.NG_2048,
+        )
+        uname, a_public = usr.start_authentication()
+        data: dict[str, Any] = {
+            "a": b64_encode(a_public),
+            ACCOUNT_NAME: uname,
+            "protocols": [protocol.value for protocol in SrpProtocolType],
+        }
+        response = self.session.post(
+            f"{self._auth_endpoint}/signin/init",
+            json=data,
+            headers=self._get_auth_headers(),
+        )
+        response.raise_for_status()
         return usr, uname, data, response
 
     def _srp_complete(self, data: dict[str, Any], pause_2fa: bool) -> bool:

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
+## [Unreleased]
+
+### Fixed
+
+- Retry sign-in initialization once when Apple responds with HTTP 400 and
+  `-900007` before checking the password. Keep the same session and leave
+  password and verification code submissions unchanged.
+
 ## [2026.12.5] - 2026-12-28
 
 ### Added
