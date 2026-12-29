@@ -41,7 +41,7 @@ PyiCloud: a Python library + CLI for interacting with Apple iCloud web services.
 ## Dependency declaration
 
 - Each dependency is hand-declared in exactly one place: runtime in `requirements.txt`, dev tools/tests in `requirements_dev.txt`, CLI extra in `requirements_cli.txt`, MCP extra in `requirements_mcp.txt`. `pyproject.toml` links them dynamically (`[tool.setuptools.dynamic]`), so the `dev` extra is those three files plus the runtime dependencies. `requirements_all.txt` aggregates all four for install scripts/CI, and `requirements_min.txt` pins the runtime lower bounds for the minimum-install checks.
-- The local Python prek hooks (mypy/pylint/pytest) carry only `uv` as an `additional_dependency` and run `uv run --active --with "{config_dir}[dev]" <tool> ...`, so prek's isolated envs resolve from the same files. There is no generated copy to sync. Keep the ruff/yamllint hook-repo `rev`s in step with the `ruff`/`yamllint` pins in `requirements_dev.txt`.
+- The local Python prek hooks (mypy/pylint/pytest) carry only `uv` as an `additional_dependency` and run `uv run --active --with "{config_dir}[dev]" <tool> ...`, so prek's isolated envs resolve from the same files. There is no generated copy to sync. Keep the ruff/yamllint hook-repo `rev`s in step with the `ruff`/`yamllint` pins in `requirements_dev.txt`; the `hook-versions` hook enforces this.
 
 ## Documentation
 

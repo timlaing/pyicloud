@@ -42,7 +42,7 @@ def timestamp(value: Any) -> str | None:
 @contextmanager
 def window(
     items: Iterable[Any], limit: int, *, live_only: bool = False
-) -> Iterator[Iterator[Any]]:
+) -> Generator[Iterator[Any], None, None]:
     """Stop and close lazy service generators before loading further pages."""
     iterator = iter(items)
     try:

@@ -2,7 +2,7 @@
 
 # cspell:words mcpserver
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -37,7 +37,7 @@ def build_server(
     content = ContentReads(additional)
 
     @asynccontextmanager
-    async def lifespan(_server: Any) -> AsyncIterator[None]:
+    async def lifespan(_server: Any) -> AsyncGenerator[None, None]:
         """Drain shared serialized work when the host closes its protocol session."""
         try:
             yield

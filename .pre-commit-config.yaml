@@ -21,9 +21,10 @@ repos:
         args:
           - --pytest-test-first
   # Isolated envs from the upstream hook repos. Keep these revs in step
-  # with the ruff/yamllint pins in requirements_dev.txt.
+  # with the ruff/yamllint pins in requirements_dev.txt (the hook-versions
+  # hook below checks this).
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.5
+    rev: v0.17.8
     hooks:
       - id: ruff-check
         args:
@@ -70,6 +71,12 @@ repos:
         files: ^(pyicloud|tests|scripts)/.+\.py$
   - repo: local
     hooks:
+      - id: hook-versions
+        name: hook revs match requirements_dev.txt
+        entry: python scripts/check/hook_versions.py
+        language: python
+        files: ^(\.pre-commit-config\.yaml|requirements_dev\.txt|scripts/check/hook_versions\.py)$
+        pass_filenames: false
       - id: prettier
         name: prettier
         entry: npx prettier --write --ignore-unknown
