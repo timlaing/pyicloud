@@ -956,7 +956,10 @@ def photos_sync(
     xmp_sidecar: bool = typer.Option(
         False,
         "--xmp-sidecar",
-        help="Export generated XMP sidecars next to synced primary photo files.",
+        help=(
+            "Export generated XMP sidecars next to synced primary photo files "
+            "without replacing existing sidecars."
+        ),
     ),
     set_exif_datetime: bool = typer.Option(
         False,
@@ -1126,7 +1129,10 @@ def photos_watch(  # noqa: S3776
     xmp_sidecar: bool = typer.Option(
         False,
         "--xmp-sidecar",
-        help="Export generated XMP sidecars next to synced primary photo files.",
+        help=(
+            "Export generated XMP sidecars next to synced primary photo files "
+            "without replacing existing sidecars."
+        ),
     ),
     set_exif_datetime: bool = typer.Option(
         False,

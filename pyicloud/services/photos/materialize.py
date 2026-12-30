@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import base64
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import errno
 import json
 import logging
+import os
 from pathlib import Path
 import plistlib
+import secrets
 import struct
 from typing import Any, cast
 from xml.etree import ElementTree
@@ -36,6 +40,7 @@ RDF_DESCRIPTION = "rdf:Description"
 RDF_ABOUT = "rdf:about"
 # Canonical IPTC XMP namespace URI (not a network endpoint).
 IPTC_EXT_NS = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"  # noqa: S5332
+ExifIfd = dict[int, tuple[int, int, int]]
 
 
 @dataclass(slots=True)
@@ -94,16 +99,33 @@ def apply_align_raw_policy(resources: dict[str, Any], policy: str) -> dict[str, 
     return aligned
 
 
-def set_exif_datetime_if_missing(path: Path, taken_at: datetime) -> None:
-    """Write EXIF created timestamps for JPEGs that do not have them yet."""
+def set_exif_datetime_if_missing(
+    path: Path, taken_at: datetime, *, strict: bool = False
+) -> None:
+    """Write EXIF created timestamps for JPEGs that do not have them yet.
+
+    With ``strict=True``, read, EXIF parse, insertion and write failures are
+    raised instead of being logged and ignored.
+    """
 
     if path.suffix.lower() not in {".jpg", ".jpeg"}:
         return
     try:
         data = path.read_bytes()
     except OSError:
+        if strict:
+            raise
         LOGGER.debug("Failed to read %s for EXIF update", path)
         return
+
+    exif_payload, segments_valid = _jpeg_exif_status(data)
+    exif_ifd_tables = (
+        _parse_exif_ifd_tables(exif_payload) if exif_payload is not None else None
+    )
+    if strict and (
+        not segments_valid or (exif_payload is not None and exif_ifd_tables is None)
+    ):
+        raise OSError("Unable to parse EXIF timestamp")
 
     if _jpeg_has_exif_datetime(data):
         return
@@ -119,6 +141,8 @@ def set_exif_datetime_if_missing(path: Path, taken_at: datetime) -> None:
     try:
         path.write_bytes(updated)  # noqa: S2083 - path validated by callers
     except OSError:
+        if strict:
+            raise
         LOGGER.debug("Failed to write %s after EXIF update", path)
 
 
@@ -128,25 +152,81 @@ def write_xmp_sidecar(
     asset_record: Any,
     dry_run: bool,
 ) -> None:
-    """Write or refresh a generated XMP sidecar for the given asset file."""
+    """Write a generated XMP sidecar only if the destination is unoccupied."""
 
     metadata = build_xmp_metadata(asset_record)
     if metadata is None:
         return
 
     sidecar_path = path.with_name(f"{path.name}.xmp")
-    if sidecar_path.exists() and not _can_overwrite_xmp_sidecar(sidecar_path):
-        return
-    if dry_run:
+    if dry_run or sidecar_path.exists() or sidecar_path.is_symlink():
         return
 
-    sidecar_path.write_bytes(
-        ElementTree.tostring(
-            _render_xmp_xml(metadata),
-            encoding="utf-8",
-            xml_declaration=True,
-        )
+    data = ElementTree.tostring(
+        _render_xmp_xml(metadata), encoding="utf-8", xml_declaration=True
     )
+    fd, temporary = _create_temporary_xmp(path.parent)
+    try:
+        _write_exclusive_fd(fd, data)
+        try:
+            os.link(temporary, sidecar_path)
+        except FileExistsError:
+            # Another writer created a sidecar after the initial check.
+            return
+        except OSError as exc:
+            if exc.errno not in {
+                errno.EPERM,
+                errno.EOPNOTSUPP,
+                errno.ENOTSUP,
+                errno.ENOSYS,
+                errno.EACCES,
+            }:
+                raise
+            # Filesystems without hard-link support (e.g. exFAT, some network
+            # mounts): exclusive creation still refuses occupied paths.
+            _write_exclusive_path(sidecar_path, data)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
+def _create_temporary_xmp(directory: Path) -> tuple[int, Path]:
+    """Create a staged temp file with normal umask-derived permissions."""
+
+    candidate = directory / f".pyicloud-xmp-{secrets.token_hex(16)}"
+    fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    return fd, candidate
+
+
+def _write_exclusive_fd(fd: int, data: bytes) -> None:
+    """Write and flush staged sidecar content through an open descriptor."""
+
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _write_exclusive_path(path: Path, data: bytes) -> None:
+    """Publish a sidecar only when the destination does not exist."""
+
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except FileExistsError:
+        # Another writer created a sidecar after the initial check.
+        return
+    identity = os.fstat(fd)
+    try:
+        _write_exclusive_fd(fd, data)
+    except BaseException:
+        with suppress(OSError):
+            current = os.stat(path, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) == (
+                identity.st_dev,
+                identity.st_ino,
+            ):
+                os.unlink(path)
+        raise
 
 
 def build_xmp_metadata(asset_record: Any) -> PhotoXmpMetadata | None:
@@ -280,15 +360,6 @@ def _maybe_float(value: Any) -> float | None:
     return None
 
 
-def _can_overwrite_xmp_sidecar(path: Path) -> bool:
-    try:
-        root = ElementTree.parse(path).getroot()
-    except ElementTree.ParseError:
-        return False
-    toolkit = root.attrib.get("{adobe:ns:meta/}xmptk") or root.attrib.get("x:xmptk")
-    return isinstance(toolkit, str) and toolkit.startswith(PYICLOUD_XMP_TOOLKIT)
-
-
 def _render_xmp_xml(metadata: PhotoXmpMetadata) -> ElementTree.Element:  # noqa: S3776
     xml_doc = ElementTree.Element(
         "x:xmpmeta",
@@ -419,55 +490,88 @@ def _jpeg_has_exif_datetime(jpeg_bytes: bytes) -> bool:
     exif_payload = _extract_exif_payload(jpeg_bytes)
     if exif_payload is None:
         return False
-
-    byte_order = _tiff_byte_order(exif_payload)
-    if byte_order is None:
-        return False
-    ifd0_offset = _read_uint32(exif_payload, 4, byte_order)
-    if ifd0_offset is None:
-        return False
-    parsed = _parse_tiff_ifd(exif_payload, ifd0_offset)
-    if parsed is None:
-        return False
-    _, ifd0 = parsed
-    for tag in (0x0132,):
-        value = _read_ascii_tag(exif_payload, ifd0, tag)
-        if value:
-            return True
-
-    exif_ifd_offset = _read_long_tag(exif_payload, ifd0, 0x8769)
-    if exif_ifd_offset is None:
-        return False
-    parsed = _parse_tiff_ifd(exif_payload, exif_ifd_offset)
-    if parsed is None:
-        return False
-    _, exif_ifd = parsed
-    return any(_read_ascii_tag(exif_payload, exif_ifd, tag) for tag in (0x9003, 0x9004))
+    exif_ifd_tables = _parse_exif_ifd_tables(exif_payload)
+    return exif_ifd_tables is not None and _has_exif_datetime(
+        exif_payload, exif_ifd_tables
+    )
 
 
-def _extract_exif_payload(jpeg_bytes: bytes) -> bytes | None:
+def _has_exif_datetime(
+    exif_payload: bytes,
+    exif_ifd_tables: tuple[ExifIfd, ExifIfd | None],
+) -> bool:
+    ifd0, exif_ifd = exif_ifd_tables
+    if any(_read_ascii_tag(exif_payload, ifd0, tag) for tag in (0x0132,)):
+        return True
+    return exif_ifd is not None and any(
+        _read_ascii_tag(exif_payload, exif_ifd, tag) for tag in (0x9003, 0x9004)
+    )
+
+
+def _jpeg_exif_status(jpeg_bytes: bytes) -> tuple[bytes | None, bool]:
+    """Return the first Exif payload and whether the JPEG markers are valid."""
+
     if len(jpeg_bytes) < 4 or jpeg_bytes[:2] != b"\xff\xd8":
-        return None
+        return None, False
 
     index = 2
-    while index + 4 <= len(jpeg_bytes):
+    while index + 2 <= len(jpeg_bytes):
         if jpeg_bytes[index] != 0xFF:
-            return None
+            return None, False
         marker = jpeg_bytes[index + 1]
-        if marker in {0xD9, 0xDA}:
-            return None
-        segment_length = struct.unpack(">H", jpeg_bytes[index + 2 : index + 4])[0]
-        if segment_length < 2 or index + 2 + segment_length > len(jpeg_bytes):
-            return None
-        payload_start = index + 4
-        payload_end = index + 2 + segment_length
+        if marker == 0xD9:
+            return None, True
+        segment = _jpeg_segment_bounds(jpeg_bytes, index)
+        if segment is None:
+            return None, False
+        payload_start, payload_end = segment
+        if marker == 0xDA:
+            return None, True
         if (
             marker == 0xE1
             and jpeg_bytes[payload_start : payload_start + 6] == b"Exif\x00\x00"
         ):
-            return jpeg_bytes[payload_start + 6 : payload_end]
+            return jpeg_bytes[payload_start + 6 : payload_end], True
         index = payload_end
-    return None
+    return None, False
+
+
+def _jpeg_segment_bounds(jpeg_bytes: bytes, index: int) -> tuple[int, int] | None:
+    if index + 4 > len(jpeg_bytes):
+        return None
+    segment_length = struct.unpack(">H", jpeg_bytes[index + 2 : index + 4])[0]
+    if segment_length < 2 or index + 2 + segment_length > len(jpeg_bytes):
+        return None
+    return index + 4, index + 2 + segment_length
+
+
+def _extract_exif_payload(jpeg_bytes: bytes) -> bytes | None:
+    exif_payload, _ = _jpeg_exif_status(jpeg_bytes)
+    return exif_payload
+
+
+def _parse_exif_ifd_tables(
+    exif_payload: bytes,
+) -> tuple[ExifIfd, ExifIfd | None] | None:
+    byte_order = _tiff_byte_order(exif_payload)
+    if byte_order is None:
+        return None
+    ifd0_offset = _read_uint32(exif_payload, 4, byte_order)
+    if ifd0_offset is None:
+        return None
+    parsed = _parse_tiff_ifd(exif_payload, ifd0_offset)
+    if parsed is None:
+        return None
+    _, ifd0 = parsed
+    if _read_ascii_tag(exif_payload, ifd0, 0x0132):
+        return ifd0, None
+    exif_ifd_offset = _read_long_tag(exif_payload, ifd0, 0x8769)
+    if exif_ifd_offset is None:
+        return ifd0, None
+    parsed_exif = _parse_tiff_ifd(exif_payload, exif_ifd_offset)
+    if parsed_exif is None:
+        return None
+    return ifd0, parsed_exif[1]
 
 
 def _tiff_byte_order(exif_payload: bytes) -> bytes | None:
