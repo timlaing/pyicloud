@@ -38,6 +38,7 @@ from .models import (
     RecurrenceRule,
     Reminder,
     ReminderChangeEvent,
+    ReminderChangesResult,
     RemindersList,
     VehicleTrigger,
 )
@@ -45,6 +46,22 @@ from .models import (
 TRelated = TypeVar("TRelated")  # pylint: disable=invalid-name
 
 _LIST_DISCOVERY_PAGE_SIZE = 200
+
+
+def _is_reminder_tombstone(rec: CKTombstoneRecord | CKRecord) -> bool:
+    # CloudKit usually leaves out recordType, even on a mixed-record feed.
+    record_type = (
+        rec.recordType
+        if isinstance(rec, CKRecord)
+        else (rec.model_extra or {}).get("recordType")
+    )
+    return not rec.recordName.startswith("Hashtag/") and (
+        not isinstance(record_type, str) or record_type == "Reminder"
+    )
+
+
+def _tombstone_change(record_name: str) -> ReminderChangeEvent:
+    return ReminderChangeEvent(type="deleted", reminder_id=record_name, reminder=None)
 
 
 @dataclass
@@ -367,7 +384,7 @@ class RemindersReadAPI:
 
         raise RemindersApiError("Unable to obtain sync token for Reminders zone")
 
-    def iter_changes(  # noqa: S3776
+    def iter_changes(
         self, *, since: str | None = None
     ) -> Iterable[ReminderChangeEvent]:
         """Iterate reminder changes since an optional sync token."""
@@ -377,41 +394,97 @@ class RemindersReadAPI:
             reverse=False,
         ):
             for rec in zone.records:
-                if isinstance(rec, CKRecord):
-                    if rec.recordType != "Reminder":
-                        continue
+                event = self._reminder_change(rec)
+                if event is not None:
+                    yield event
 
-                    reminder = self._mapper.record_to_reminder(rec)
-                    evt_type: Literal["updated", "deleted"] = (
-                        "deleted" if reminder.deleted else "updated"
-                    )
-                    yield ReminderChangeEvent(
-                        type=evt_type,
-                        reminder_id=reminder.id,
-                        reminder=reminder,
-                    )
-                    continue
+    def sync_changes(
+        self,
+        *,
+        since: str | None = None,
+        include_hashtags: bool = False,
+        max_changes: int | None = None,
+    ) -> ReminderChangesResult:
+        """Collect all pages or fail without returning a partial cursor."""
+        if max_changes is not None and (
+            isinstance(max_changes, bool) or max_changes < 1
+        ):
+            raise ValueError("max_changes must be a positive integer")
 
-                if isinstance(rec, CKTombstoneRecord):
-                    yield ReminderChangeEvent(
-                        type="deleted",
-                        reminder_id=rec.recordName,
-                        reminder=None,
-                    )
-                    continue
+        cursor = since
+        changes: list[ReminderChangeEvent] = []
+        hashtags: dict[str, Hashtag] = {}
+        for zone in self._iter_zone_change_pages(
+            desired_record_types=["Reminder", "Hashtag"]
+            if include_hashtags
+            else ["Reminder"],
+            sync_token=since,
+            reverse=False,
+        ):
+            for rec in zone.records:
+                change = self._batch_change(rec, include_hashtags=include_hashtags)
+                if isinstance(change, Hashtag):
+                    hashtags[change.id] = change
+                elif change is not None:
+                    if len(changes) == max_changes:
+                        raise ValueError(
+                            f"Reminder changes exceed max_changes={max_changes}"
+                        )
+                    changes.append(change)
+            cursor = zone.syncToken or cursor
+        return ReminderChangesResult(
+            cursor=cursor or self.sync_cursor(), changes=changes, hashtags=hashtags
+        )
 
-                if isinstance(rec, CKErrorItem):
-                    record_name = rec.recordName or "<unknown record>"
-                    reason = rec.reason or "no reason provided"
-                    raise RemindersApiError(
-                        "Iterating reminder changes failed for "
-                        f"{record_name}: {rec.serverErrorCode} ({reason})",
-                        payload={
-                            "recordName": rec.recordName,
-                            "serverErrorCode": rec.serverErrorCode,
-                            "reason": rec.reason,
-                        },
-                    )
+    def _batch_change(
+        self,
+        rec: CKRecord | CKTombstoneRecord | CKErrorItem,
+        *,
+        include_hashtags: bool,
+    ) -> ReminderChangeEvent | Hashtag | None:
+        # A tombstone carrying recordType can validate as CKRecord on the wire.
+        if isinstance(rec, CKTombstoneRecord) or (
+            isinstance(rec, CKRecord) and rec.deleted is True
+        ):
+            return (
+                _tombstone_change(rec.recordName)
+                if _is_reminder_tombstone(rec)
+                else None
+            )
+        if (
+            include_hashtags
+            and isinstance(rec, CKRecord)
+            and rec.recordType == "Hashtag"
+        ):
+            return self._mapper.record_to_hashtag(rec)
+        return self._reminder_change(rec)
+
+    def _reminder_change(
+        self, rec: CKRecord | CKTombstoneRecord | CKErrorItem
+    ) -> ReminderChangeEvent | None:
+        if isinstance(rec, CKErrorItem):
+            record_name = rec.recordName or "<unknown record>"
+            reason = rec.reason or "no reason provided"
+            raise RemindersApiError(
+                "Iterating reminder changes failed for "
+                f"{record_name}: {rec.serverErrorCode} ({reason})",
+                payload={
+                    "recordName": rec.recordName,
+                    "serverErrorCode": rec.serverErrorCode,
+                    "reason": rec.reason,
+                },
+            )
+        if isinstance(rec, CKTombstoneRecord):
+            return _tombstone_change(rec.recordName)
+        if rec.recordType != "Reminder":
+            return None
+        reminder = self._mapper.record_to_reminder(rec)
+        evt_type: Literal["updated", "deleted"] = (
+            "deleted" if reminder.deleted else "updated"
+        )
+        return ReminderChangeEvent(
+            type=evt_type, reminder_id=reminder.id, reminder=reminder
+        )
 
     def get(self, reminder_id: str) -> Reminder:
         """Fetch a single reminder by ID."""

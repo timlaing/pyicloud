@@ -8,6 +8,7 @@ Public API:
   - RemindersService.get(reminder_id) -> Reminder
   - RemindersService.sync_cursor() -> str
   - RemindersService.iter_changes(since=None) -> Iterable[ReminderChangeEvent]
+  - RemindersService.sync_changes(...) -> ReminderChangesResult
   - RemindersService.create(...)
   - RemindersService.update(reminder) -> None
   - RemindersService.delete(reminder) -> None
@@ -71,6 +72,7 @@ from .models import (
     RecurrenceRule,
     Reminder,
     ReminderChangeEvent,
+    ReminderChangesResult,
     RemindersList,
     URLAttachment,
     VehicleTrigger,
@@ -230,6 +232,23 @@ class RemindersService(BaseService):
         and only the ``reminder_id`` populated.
         """
         return self._reads.iter_changes(since=since)
+
+    def sync_changes(
+        self,
+        *,
+        since: str | None = None,
+        include_hashtags: bool = False,
+        max_changes: int | None = None,
+    ) -> ReminderChangesResult:
+        """Fetch a complete delta batch and its cursor from the private zone.
+
+        Opt in to receive changed hashtag records keyed by ID. If the batch
+        exceeds ``max_changes`` reminder events, raise ``ValueError`` without
+        returning a partial result or a cursor. The limit must be positive.
+        """
+        return self._reads.sync_changes(
+            since=since, include_hashtags=include_hashtags, max_changes=max_changes
+        )
 
     def _list_route(
         self, list_id: str, *, discover: bool = False
