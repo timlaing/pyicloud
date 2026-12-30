@@ -8,7 +8,10 @@ import base64
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import errno
+import os
 from pathlib import Path
+import stat
 import struct
 import tempfile
 from typing import Any
@@ -1316,3 +1319,107 @@ def test_sidecar_creation_race_preserves_other_writer() -> None:
             _sync_case(destination, [asset], "2", xmp_sidecar=True)
         assert sidecar.read_bytes() == b"user metadata"
         assert not list(destination.glob(".pyicloud-xmp-*"))
+
+
+def test_xmp_sidecar_respects_umask_permissions() -> None:
+    """New sidecars do not inherit mkstemp's restrictive 0600 mode."""
+
+    previous_umask = os.umask(0o022)
+    try:
+        with _review_temp() as destination:
+            asset = DummyAsset("a", "a.jpg")
+            _sync_case(destination, [asset], xmp_sidecar=True)
+            sidecar = destination / "a.jpg.xmp"
+            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o644
+    finally:
+        os.umask(previous_umask)
+
+
+def _reject_hard_link(_source: Any, _target: Any) -> None:
+    raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+
+def test_xmp_sidecar_fallback_without_hard_links() -> None:
+    """Unsupported hard-link filesystems still publish exclusive sidecars."""
+
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(destination, [asset])
+        sidecar = destination / "a.jpg.xmp"
+
+        with patch(
+            "pyicloud.services.photos.materialize.os.link",
+            side_effect=_reject_hard_link,
+        ):
+            _sync_case(destination, [asset], "2", xmp_sidecar=True)
+
+        assert "pyicloud photos-cloudkit" in sidecar.read_text()
+        assert not list(destination.glob(".pyicloud-xmp-*"))
+
+
+def test_xmp_sidecar_fallback_race_preserves_other_writer() -> None:
+    """An occupied path created during fallback is never replaced."""
+
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(destination, [asset])
+        sidecar = destination / "a.jpg.xmp"
+        real_open = os.open
+
+        def racing_open(path: Any, flags: int, mode: int = 0o777) -> int:
+            if Path(path).resolve() == sidecar.resolve():
+                sidecar.write_bytes(b"user metadata")
+                raise FileExistsError
+            return real_open(path, flags, mode)
+
+        with (
+            patch(
+                "pyicloud.services.photos.materialize.os.link",
+                side_effect=_reject_hard_link,
+            ),
+            patch(
+                "pyicloud.services.photos.materialize.os.open",
+                side_effect=racing_open,
+            ),
+        ):
+            _sync_case(destination, [asset], "2", xmp_sidecar=True)
+
+        assert sidecar.read_bytes() == b"user metadata"
+        assert not list(destination.glob(".pyicloud-xmp-*"))
+
+
+def test_xmp_sidecar_unrelated_link_error_propagates() -> None:
+    """Only hard-link-unsupported errors trigger the exclusive-write fallback."""
+
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(destination, [asset])
+
+        def fail_link(_source: Any, _target: Any) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with (
+            patch(
+                "pyicloud.services.photos.materialize.os.link", side_effect=fail_link
+            ),
+            pytest.raises(OSError, match="No space left"),
+        ):
+            _sync_case(destination, [asset], "2", xmp_sidecar=True)
+        assert not (destination / "a.jpg.xmp").exists()
+        assert not list(destination.glob(".pyicloud-xmp-*"))
+
+
+def test_xmp_sidecar_fallback_cleans_up_on_write_failure() -> None:
+    """A failed fallback write removes the partial sidecar."""
+
+    with _review_temp() as destination:
+        sidecar = destination / "a.jpg.xmp"
+        with (
+            patch(
+                "pyicloud.services.photos.materialize.os.fsync",
+                side_effect=OSError("disk full"),
+            ),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            materialize_module._write_exclusive_path(sidecar, b"data")
+        assert not sidecar.exists()

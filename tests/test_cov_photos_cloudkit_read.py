@@ -526,7 +526,7 @@ def test_write_xmp_sidecar_paths() -> None:
     write_xmp_sidecar(path=cast(Path, MagicMock()), asset_record=None, dry_run=False)
     record = _raw_record(captionEnc=_b64(b"Hello"))
     path = MagicMock()
-    with patch("pyicloud.services.photos.materialize.tempfile.mkstemp") as create:
+    with patch("pyicloud.services.photos.materialize._create_temporary_xmp") as create:
         write_xmp_sidecar(path=cast(Path, path), asset_record=record, dry_run=True)
         create.assert_not_called()
 
@@ -836,6 +836,8 @@ def test_extract_exif_payload_paths() -> None:
     assert _extract_exif_payload(b"\xff\xd8\xff\xda\x00\x00") is None
     assert _extract_exif_payload(b"\xff\xd8\xff\xe0\x00\x01") is None
     assert _extract_exif_payload(b"\xff\xd8\xff\xe0\xff\xff") is None
+    assert _extract_exif_payload(b"\xff\xd8\xff\xe0") is None
+    assert _extract_exif_payload(b"\xff\xd8\xff\xe0\x00\x04AB") is None
     assert _extract_exif_payload(b"\xff\xd8\xff\xe0\x00\x04AB\xff\xd9") is None
 
     embedded = _exif_segment(b"II*\x00")
@@ -938,9 +940,15 @@ def test_strict_exif_errors() -> None:
     with pytest.raises(OSError, match="read failed"):
         set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT, strict=True)
     path.read_bytes.side_effect = None
-    path.read_bytes.return_value = b"invalid"
-    with pytest.raises(OSError, match="Unable to insert"):
-        set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT, strict=True)
+    for malformed in (
+        b"invalid",
+        b"\xff\xd8\xff\xe0\x00\x01",
+        _jpeg_with_exif(b"XY\x00\x00\x00\x00\x00\x00"),
+        _jpeg_with_exif(b"II*\x00" + struct.pack("<I", 8)),
+    ):
+        path.read_bytes.return_value = malformed
+        with pytest.raises(OSError, match="Unable to parse"):
+            set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT, strict=True)
     path.read_bytes.return_value = b"\xff\xd8\xff\xd9"
     path.write_bytes.side_effect = OSError("write failed")
     with pytest.raises(OSError, match="write failed"):
