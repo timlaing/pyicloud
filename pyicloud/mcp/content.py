@@ -96,6 +96,13 @@ def _known_drive_size(resource: DriveNode) -> int | None:
     return None
 
 
+def _strong_etag(etag: Any) -> str | None:
+    """Accept only a syntactically valid strong HTTP entity tag."""
+    if isinstance(etag, str) and re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', etag):
+        return etag
+    return None
+
+
 def _response_total(response: Any, offset: int, data: bytes) -> int:
     """Reject contradictory framing before exposing any bytes to the caller."""
     if response.status_code != 206 and (response.status_code != 200 or offset != 0):
@@ -147,13 +154,11 @@ def download_chunk(
         # Range access can skip earlier bytes; completeness refers to EOF only.
         complete = offset + len(data) == total
         next_offset = None if complete else offset + len(data)
-        if not complete:
-            if (
-                not isinstance(etag, str)
-                or re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', etag) is None
-            ):
-                raise ToolFailure("download_requires_strong_etag")
-            state.etag = etag
+        strong_etag = _strong_etag(etag)
+        if not complete and strong_etag is None:
+            raise ToolFailure("download_requires_strong_etag")
+        if strong_etag is not None:
+            state.etag = strong_etag
         state.total_size = total
         state.active = not complete
         state.touched = time.monotonic()

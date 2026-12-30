@@ -194,7 +194,9 @@ different representations. Each successful record includes `total_size` (bytes),
 `offset`, `data_base64` and `next_offset`. For binary downloads, `complete: true`
 means that this chunk reaches the end of the representation, not that the
 client has received every preceding byte. Nonzero offsets may be repeated or
-skipped while the corresponding transfer token remains available. To assemble
+skipped while the token is bound to a strong HTTP entity tag. A valid strong
+entity tag is retained even from a complete response, but a transfer without
+one cannot serve nonzero offsets; restart from zero instead. To assemble
 a full file, start at zero, follow `next_offset`, decode the Base64 chunks and
 verify that their ranges cover exactly `total_size` bytes before publishing the
 file. Release the token when abandoning the transfer. A size mismatch with
@@ -204,9 +206,10 @@ HTTP size, which can differ from the Drive node size. Continuations request at m
 the remaining bytes of the pinned representation; offsets at or beyond its end
 are rejected rather than requesting an invalid range.
 
-Incomplete downloads still require a strong HTTP entity tag. Some Drive content
-servers return valid byte ranges but no such tag, so the first incomplete chunk
-fails with `download_requires_strong_etag`. If the complete resource fits in the
+Incomplete downloads and all nonzero-offset continuations still require a
+strong HTTP entity tag. Some Drive content servers return valid byte ranges but
+no such tag, so the first incomplete chunk fails with
+`download_requires_strong_etag`. If the complete resource fits in the
 128 KiB per-call limit, request it from offset zero with a sufficient `max_bytes`
 value instead. Larger resources without a strong tag cannot currently be resumed
 through these tools; a Drive metadata revision or a byte count alone does not

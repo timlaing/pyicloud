@@ -249,3 +249,37 @@ def test_nonzero_offset_rejects_ignored_range() -> None:
     reply.close.assert_called_once()
     assert state.active and state.total_size == 8
     assert state.touched == before
+
+
+@pytest.mark.parametrize("etag", ['"v1"', 'W/"v1"', None])
+@pytest.mark.asyncio
+async def test_complete_response_only_permits_random_access_with_strong_etag(
+    etag: str | None,
+) -> None:
+    """Retain a strong ETag from a complete response; require it for later ranges."""
+    client = MagicMock()
+    headers: dict[str, Any] = {"Content-Length": "8"}
+    if etag is not None:
+        headers["ETag"] = etag
+    replies = [response(200, b"data" + b"last", **headers), partial(4, b"last", 8)]
+    open_mock = MagicMock(side_effect=replies)
+    resource = SimpleNamespace(name="file", open=open_mock)
+    tools = content_for(client)
+    handle = tools.additional.remember("drive-file", resource)
+    first = await tools.file("drive", handle, 0, 8)
+    assert first.complete and first.error is None
+    assert first.records[0]["total_size"] == 8
+    token = first.records[0]["transfer_token"]
+    second = await tools.file("drive", handle, 4, 4, transfer_token=token)
+    if etag == '"v1"':
+        assert second.complete and second.error is None
+        assert second.records[0]["total_size"] == 8
+        assert base64.b64decode(second.records[0]["data_base64"]) == b"last"
+        assert open_mock.call_args.kwargs["headers"]["If-Match"] == '"v1"'
+        assert open_mock.call_args.kwargs["headers"]["Range"] == "bytes=4-7"
+        replies[1].close.assert_called_once()
+    else:
+        assert second.error == "download_requires_strong_etag"
+        assert not second.records
+        assert open_mock.call_count == 1
+    replies[0].close.assert_called_once()
