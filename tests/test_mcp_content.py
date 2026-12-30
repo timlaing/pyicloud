@@ -76,13 +76,20 @@ def test_drive_token_url_is_checked_before_credential_bearing_request(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", [0, "0"])
-async def test_real_zero_byte_drive_node_never_opens_transport(size: int | str) -> None:
-    """Raw zero size must work even when the public size property returns None."""
+@pytest.mark.parametrize("parent_id", [None, "P"])
+async def test_real_zero_byte_drive_node_never_opens_transport(
+    size: int | str, parent_id: str | None
+) -> None:
+    """Verifying a zero size never opens the content transport."""
     client = MagicMock()
     tools = content_for(client)
     data = {"drivewsid": "F", "name": "empty", "type": "FILE", "size": size}
+    if parent_id:
+        data["parentId"] = parent_id
     node = DriveNode(client.drive, data)
-    client.drive.get_node_data.return_value = dict(data)
+    client.drive.get_node_data.return_value = (
+        {"drivewsid": parent_id, "items": [dict(data)]} if parent_id else dict(data)
+    )
     handle = tools.additional.remember("drive-file", node)
     result = await tools.file("drive", handle, 0, 4)
     assert result.error is None
@@ -90,7 +97,7 @@ async def test_real_zero_byte_drive_node_never_opens_transport(size: int | str) 
     assert result.records[0]["total_size"] == 0
     assert result.complete
     client.drive.get_file.assert_not_called()
-    client.drive.get_node_data.assert_called_once_with("F", None)
+    client.drive.get_node_data.assert_called_once_with(parent_id or "F", None)
     assert (await tools.file("drive", handle, 1, 4)).error == "invalid_download_range"
 
 

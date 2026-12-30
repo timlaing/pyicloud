@@ -36,6 +36,7 @@ NODE_ROOT: str = "root"
 NODE_TRASH: str = "TRASH_ROOT"
 CLOUD_DOCS_ZONE_ID_ROOT: str = f"FOLDER::{CLOUD_DOCS_ZONE}::{NODE_ROOT}"
 CLOUD_DOCS_ZONE_ID_TRASH: str = f"FOLDER::{CLOUD_DOCS_ZONE}::{NODE_TRASH}"
+_INVALID_REFRESHED_FILE_METADATA = "Invalid refreshed Drive file metadata"
 
 
 _INVALID_DOWNLOAD_TOKEN = "Invalid Drive download token metadata"
@@ -762,6 +763,37 @@ class DriveNode:
             self.data["docwsid"], zone=self.data["zone"], **kwargs
         )
 
+    def _refresh_empty_file_metadata(self, identifier: str) -> dict[str, Any]:
+        """Resolve the same file from a fresh parent inventory when available."""
+        parent_id = self.data.get("parentId")
+        share_id = self.data.get("shareID")
+        if parent_id is None:
+            # Preserve the direct lookup for legacy nodes without a known parent.
+            return self.connection.get_node_data(identifier, share_id)
+        if not isinstance(parent_id, str) or not parent_id or parent_id == identifier:
+            raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
+
+        # retrieveItemDetailsInFolders accepts the parent folder's ID.
+        # Direct requests for file IDs can return HTTP 500 even for valid files.
+        parent = self.connection.get_node_data(parent_id, share_id)
+        if (
+            not isinstance(parent, dict)
+            or parent.get("drivewsid") != parent_id
+            or parent.get("status", "OK") != "OK"
+        ):
+            raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
+        items = parent.get("items")
+        if not isinstance(items, list):
+            raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
+        matches = [
+            item
+            for item in items
+            if isinstance(item, dict) and item.get("drivewsid") == identifier
+        ]
+        if len(matches) != 1 or matches[0].get("parentId") != parent_id:
+            raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
+        return matches[0]
+
     def _is_empty_file(self) -> bool:
         """Verify identified zero sizes; propagate refresh errors without fallback."""
         if self.size != 0:
@@ -769,17 +801,33 @@ class DriveNode:
         identifier = self.data.get("drivewsid")
         if identifier is None:
             return True
-        fresh = self.connection.get_node_data(identifier, self.data.get("shareID"))
+        if not isinstance(identifier, str) or not identifier:
+            raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
+        fresh = self._refresh_empty_file_metadata(identifier)
         if (
-            fresh.get("drivewsid") != identifier
+            not isinstance(fresh, dict)
+            or fresh.get("drivewsid") != identifier
             or fresh.get("type") != "FILE"
+            or fresh.get("status", "OK") != "OK"
             or fresh.get("size") is None
         ):
-            raise PyiCloudAPIResponseException("Invalid refreshed Drive file metadata")
-        size = _parse_file_size(
-            fresh["size"], error="Invalid refreshed Drive file metadata"
-        )
-        self.data = {**self.data, **fresh}
+            raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
+        size = _parse_file_size(fresh["size"], error=_INVALID_REFRESHED_FILE_METADATA)
+        # The file revision/size may change, but its download identity must not.
+        if any(
+            key in self.data and fresh.get(key) != self.data[key]
+            for key in ("docwsid", "zone")
+        ):
+            raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
+        if "shareID" in fresh and fresh["shareID"] != self.data.get("shareID"):
+            raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
+        merged = {**self.data, **fresh}
+        if (
+            DriveNode(self.connection, merged).owner_record_name
+            != self.owner_record_name
+        ):
+            raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
+        self.data = merged
         return size == 0
 
     def upload(self, file_object: IO[bytes], **kwargs: Any) -> None:

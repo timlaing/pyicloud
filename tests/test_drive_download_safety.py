@@ -386,8 +386,9 @@ def test_no_clobber_publication_requires_hard_link_support(download_dir: Path) -
 
 
 @pytest.mark.parametrize("size", [0, "0", 3, "3"])
+@pytest.mark.parametrize("parent_id", [None, "P"])
 def test_cli_uses_refreshed_size_from_real_drive_node(
-    download_dir: Path, size: int | str
+    download_dir: Path, size: int | str, parent_id: str | None
 ) -> None:
     """Cached zero sizes are revalidated before the verifier chooses a byte count."""
     api = FakeAPI()
@@ -401,7 +402,12 @@ def test_cli_uses_refreshed_size_from_real_drive_node(
         "extension": "txt",
         "size": 0,
     }
-    connection.get_node_data.return_value = {**data, "size": size}
+    if parent_id:
+        data["parentId"] = parent_id
+    fresh = {**data, "size": size}
+    connection.get_node_data.return_value = (
+        {"drivewsid": parent_id, "items": [fresh]} if parent_id else fresh
+    )
     response = Response()
     response.status_code = 200
     response.raw = io.BytesIO(b"abc")
@@ -411,6 +417,7 @@ def test_cli_uses_refreshed_size_from_real_drive_node(
     output = download_dir / "file.bin"
     result = _invoke(api, "drive", "download", "/report.txt", "--output", str(output))
     assert result.exit_code == 0
+    connection.get_node_data.assert_called_once_with(parent_id or "F", None)
     if int(size):
         assert output.read_bytes() == b"abc"
         connection.get_file.assert_called_once()

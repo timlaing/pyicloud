@@ -184,6 +184,187 @@ def test_open_revalidates_cached_empty_file(size: int | str) -> None:
         connection.get_file.assert_called_once_with("D", zone="Z", stream=True)
 
 
+@pytest.mark.parametrize("size", [0, "0", 4, "4"])
+@pytest.mark.parametrize("scope", ["personal", "shared", "trash"])
+def test_empty_file_refresh_uses_parent_inventory(size: int | str, scope: str) -> None:
+    """The folder endpoint must be addressed with a folder ID, not a file ID."""
+    connection = Mock()
+    parent_id = NODE_TRASH if scope == "trash" else "P"
+    data: dict[str, Any] = {
+        "drivewsid": "F",
+        "docwsid": "D",
+        "zone": "Z",
+        "parentId": parent_id,
+        "type": "FILE",
+        "size": 0,
+        "etag": "old",
+    }
+    if scope == "shared":
+        data.update(
+            drivewsid="FILE_IN_SHARED_FOLDER::Z::D",
+            shareID={"owner": "OWNER"},
+            owner={"ownerRecordName": "OWNER"},
+        )
+    fresh = {**data, "size": size, "etag": "new", "status": "OK"}
+    connection.get_node_data.return_value = {
+        "drivewsid": parent_id,
+        "status": "OK",
+        "items": [
+            {"drivewsid": "OTHER", "type": "FILE", "size": 0},
+            fresh,
+        ],
+    }
+    node = DriveNode(connection, data)
+    result = node.open(stream=True)
+    connection.get_node_data.assert_called_once_with(parent_id, data.get("shareID"))
+    assert node.size == int(size)
+    assert node.data["etag"] == "new"
+    if int(size):
+        kwargs = {"owner_record_name": "OWNER"} if scope == "shared" else {}
+        assert result is connection.get_file.return_value
+        connection.get_file.assert_called_once_with(
+            "D", zone="Z", stream=True, **kwargs
+        )
+    else:
+        assert result.status_code == 200 and result.content == b""
+        connection.get_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong_folder",
+        "folder_error_status",
+        "missing_items",
+        "invalid_items",
+        "invalid_parent_response",
+        "missing_file",
+        "duplicate_file",
+        "wrong_parent",
+        "missing_parent",
+        "wrong_docwsid",
+        "missing_docwsid",
+        "wrong_zone",
+        "missing_zone",
+        "wrong_type",
+        "file_error_status",
+        "missing_size",
+        "invalid_size",
+        "wrong_share",
+        "changed_owner",
+    ],
+)
+def test_empty_folder_refresh_rejects_invalid_or_retargeted_metadata(case: str) -> None:
+    """An incomplete or ambiguous parent inventory must fail closed."""
+    connection = Mock()
+    data: dict[str, Any] = {
+        "drivewsid": "FILE_IN_SHARED_FOLDER::Z::D",
+        "docwsid": "D",
+        "zone": "Z",
+        "parentId": "P",
+        "type": "FILE",
+        "size": 0,
+        "shareID": {"owner": "OWNER"},
+        "owner": {"ownerRecordName": "OWNER"},
+    }
+    fresh = dict(data)
+    parent: dict[str, Any] = {"drivewsid": "P", "items": [fresh]}
+    if case == "wrong_folder":
+        parent["drivewsid"] = "OTHER"
+    elif case == "folder_error_status":
+        parent["status"] = "ID_INVALID"
+    elif case == "missing_items":
+        del parent["items"]
+    elif case == "invalid_items":
+        parent["items"] = {}
+    elif case == "missing_file":
+        fresh["drivewsid"] = "OTHER"
+    elif case == "duplicate_file":
+        parent["items"].append(dict(fresh))
+    elif case == "wrong_parent":
+        fresh["parentId"] = "OTHER"
+    elif case == "missing_parent":
+        del fresh["parentId"]
+    elif case == "wrong_docwsid":
+        fresh["docwsid"] = "OTHER"
+    elif case == "missing_docwsid":
+        del fresh["docwsid"]
+    elif case == "wrong_zone":
+        fresh["zone"] = "OTHER"
+    elif case == "missing_zone":
+        del fresh["zone"]
+    elif case == "wrong_type":
+        fresh["type"] = "FOLDER"
+    elif case == "file_error_status":
+        fresh["status"] = "ID_INVALID"
+    elif case == "missing_size":
+        del fresh["size"]
+    elif case == "invalid_size":
+        fresh["size"] = False
+    elif case == "wrong_share":
+        fresh["shareID"] = {"owner": "OTHER"}
+    elif case == "changed_owner":
+        fresh["owner"] = {"ownerRecordName": "OTHER"}
+    connection.get_node_data.return_value = (
+        [] if case == "invalid_parent_response" else parent
+    )
+    node = DriveNode(connection, data)
+    before = dict(data)
+    with pytest.raises(PyiCloudAPIResponseException, match="Invalid refreshed"):
+        node.open()
+    assert node.data == before
+    connection.get_node_data.assert_called_once_with("P", data["shareID"])
+    connection.get_file.assert_not_called()
+
+
+@pytest.mark.parametrize("parent_id", ["", False, "F", {}])
+def test_empty_refresh_rejects_invalid_parent_id(parent_id: Any) -> None:
+    """Never use invalid parent metadata as a request target."""
+    connection = Mock()
+    data = {"drivewsid": "F", "parentId": parent_id, "type": "FILE", "size": 0}
+    node = DriveNode(connection, data)
+    with pytest.raises(PyiCloudAPIResponseException, match="Invalid refreshed"):
+        node.open()
+    connection.get_node_data.assert_not_called()
+    connection.get_file.assert_not_called()
+
+
+@pytest.mark.parametrize("identifier", ["", False, 42])
+def test_empty_refresh_rejects_invalid_file_id(identifier: Any) -> None:
+    """An invalid file identifier cannot be used to establish emptiness."""
+    connection = Mock()
+    node = DriveNode(connection, {"drivewsid": identifier, "type": "FILE", "size": 0})
+    with pytest.raises(PyiCloudAPIResponseException, match="Invalid refreshed"):
+        node.open()
+    connection.get_node_data.assert_not_called()
+    connection.get_file.assert_not_called()
+
+
+def test_empty_parent_refresh_failure_never_falls_back_to_cached_or_direct() -> None:
+    """Actual HTTP outages must not be interpreted as verified emptiness."""
+    connection = Mock()
+    data = {"drivewsid": "F", "parentId": "P", "type": "FILE", "size": 0}
+    error = PyiCloudAPIResponseException("HTTP failure", 500)
+    connection.get_node_data.side_effect = error
+    node = DriveNode(connection, data)
+    with pytest.raises(PyiCloudAPIResponseException) as raised:
+        node.open()
+    assert raised.value is error
+    assert node.data == data
+    connection.get_node_data.assert_called_once_with("P", None)
+    connection.get_file.assert_not_called()
+
+
+def test_empty_direct_refresh_rejects_non_dictionary_response() -> None:
+    """Legacy nodes also reject non-object refreshed metadata."""
+    connection = Mock()
+    connection.get_node_data.return_value = []
+    node = DriveNode(connection, {"drivewsid": "F", "type": "FILE", "size": 0})
+    with pytest.raises(PyiCloudAPIResponseException, match="Invalid refreshed"):
+        node.open()
+    connection.get_file.assert_not_called()
+
+
 @pytest.mark.parametrize("case", ["identity", "type", "size", "null_size", "empty"])
 def test_empty_refresh_rejects_incomplete_or_mismatched_metadata(case: str) -> None:
     """Invalid metadata cannot establish an empty file or retarget a download."""
