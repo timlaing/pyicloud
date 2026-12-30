@@ -476,7 +476,7 @@ class RemindersReadAPI:
             )
         if isinstance(rec, CKTombstoneRecord):
             return _tombstone_change(rec.recordName)
-        if rec.recordType != "Reminder":
+        if not isinstance(rec, CKRecord) or rec.recordType != "Reminder":
             return None
         reminder = self._mapper.record_to_reminder(rec)
         evt_type: Literal["updated", "deleted"] = (
