@@ -15,6 +15,9 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Detect Live Photo companions and unavailable alternate resources from their
+  metadata, and distinguish missing from recorded capture and addition dates.
+
 - Retry sign-in initialization once when Apple responds with HTTP 400 and
   `-900007` before checking the password. Keep the same session and leave
   password and verification code submissions unchanged.
