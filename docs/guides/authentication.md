@@ -91,12 +91,14 @@ unloaded:
 api.stop_monitoring()
 ```
 
-The monitor is stopped and joined. It never builds the Find My manager or
-makes a request, so it is safe during cleanup of a session Apple has rejected.
-It is also safe to call more than once and from a thread other than the
-monitor. The stop is preserved across later data calls and device actions:
-the monitor restarts only through an explicit start, `api.start_monitoring()`
-(or `api.devices.monitor.start()` if you already hold the manager).
+An external caller stops and joins the monitor. When called from a monitor
+callback, it requests a stop without waiting for the calling thread: the
+monitor exits after the callback returns. It never builds the Find My manager
+or makes a request, so it is safe during cleanup of a session Apple has
+rejected. It is also safe to call more than once. The stop is preserved across
+later data calls and device actions: the monitor restarts only through an
+explicit start, `api.start_monitoring()` (or `api.devices.monitor.start()` if
+you already hold the manager).
 
 When run through the `icloud` CLI, locating refreshes are always enabled.
 Only `devices list --refresh-interval` starts the monitor, turning the
