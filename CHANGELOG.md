@@ -8,6 +8,12 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [2026.12.7] - 2026-12-31
 
+### Added
+
+- `RemindersService.get_details()` uses batched lookups to return a
+  `ReminderDetails` result with one reminder and its linked alarms, triggers,
+  hashtags, attachments, and recurrence rules.
+
 ### Changed
 
 - `icloud drive download` preserves existing local files by default. Use
