@@ -167,6 +167,12 @@ class FakeDevices(list[FakeDevice]):
 class FakeDriveResponse:
     """Download response fixture."""
 
+    status_code = 200
+    headers = {"Content-Length": "5"}
+
+    def close(self) -> None:
+        """Close the fake response."""
+
     def iter_content(  # pylint: disable=unused-argument
         self,
         chunk_size: int = 8192,
@@ -1428,7 +1434,7 @@ class FakeAPI:
         drive_file = FakeDriveNode(
             "report.txt",
             node_type="file",
-            size=42,
+            size=5,
             modified=datetime(2026, 3, 1, tzinfo=timezone.utc),
         )
         self.drive = SimpleNamespace(

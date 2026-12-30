@@ -628,15 +628,16 @@ def test_write_to_file_streams_raw_read() -> None:
 
 
 def test_write_to_file_without_stream_returns() -> None:
-    """_write_to_file should no-op quietly for non-streamable responses."""
+    """_write_to_file should refuse non-streamable responses."""
     out = io.BytesIO()
-    context_module._write_to_file(object(), out)
+    with pytest.raises(context_module.CLIAbort, match="could not be streamed"):
+        context_module._write_to_file(object(), out)
     assert out.getvalue() == b""
 
 
 def test_write_response_to_path_rejects_unstreamable() -> None:
     """write_response_to_path should abort on unstreamable responses."""
-    response = object()
+    response = _ns(status_code=200, headers={"Content-Length": "0"}, close=lambda: None)
     target = _tmp_dir("download") / "out.bin"
     with pytest.raises(context_module.CLIAbort):
         context_module.write_response_to_path(response, target)
@@ -645,7 +646,12 @@ def test_write_response_to_path_rejects_unstreamable() -> None:
 def test_write_response_to_path_streams_to_disk() -> None:
     """write_response_to_path should stream a response into a nested path."""
     target = _tmp_dir("download-stream") / "nested" / "out.bin"
-    response = _ns(iter_content=lambda *, chunk_size: iter([b"data"]))
+    response = _ns(
+        status_code=200,
+        headers={"Content-Length": "4"},
+        close=lambda: None,
+        iter_content=lambda *, chunk_size: iter([b"data"]),
+    )
     context_module.write_response_to_path(response, target)
     assert target.read_bytes() == b"data"
 

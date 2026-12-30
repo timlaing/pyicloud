@@ -11,6 +11,8 @@ for issue #394.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import tempfile
 from unittest.mock import patch
 
 from tests.test_cmdline import (
@@ -362,13 +364,13 @@ class TestDrive:
         assert text_result.exit_code == 0
         output = _plain_output(text_result)
         assert "report.txt" in output
-        assert "42" in output
+        assert "5" in output
 
         json_result = _invoke(fake_api, "drive", "list", output_format="json")
         payload = json.loads(json_result.stdout)
         assert payload[0]["name"] == "report.txt"
         assert payload[0]["type"] == "file"
-        assert payload[0]["size"] == 42
+        assert payload[0]["size"] == 5
 
     def test_drive_list_file_text_and_json(self) -> None:
         """Listing a file should show a single-item payload in both formats."""
@@ -396,15 +398,18 @@ class TestDrive:
     def test_drive_download_file_text_and_json(self) -> None:
         """Downloading a file should stream it to disk in both formats."""
         fake_api = FakeAPI()
-        text_path = TEST_ROOT / "cov-small-drive-text.bin"
+        directory = Path(tempfile.mkdtemp(prefix="drive-cli-", dir=TEST_ROOT))
+        text_path = directory / "cov-small-drive-text.bin"
         text_result = _invoke(
             fake_api, "drive", "download", "/report.txt", "--output", str(text_path)
         )
         assert text_result.exit_code == 0
         assert text_path.read_bytes() == b"hello"
-        assert "cov-small-drive-text.bin" in _plain_output(text_result)
+        assert "cov-small-drive-text.bin" in _plain_output(text_result).replace(
+            "\n", ""
+        )
 
-        json_path = TEST_ROOT / "cov-small-drive-json.bin"
+        json_path = directory / "cov-small-drive-json.bin"
         json_result = _invoke(
             fake_api,
             "drive",

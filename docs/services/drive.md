@@ -5,12 +5,18 @@
 ## Read-only integration routing metadata
 
 `DriveNode.open()` refreshes cached zero-size metadata when `drivewsid` is
-available. Only a successful refresh confirming the same file and zero size
-returns an empty response without downloading. Network and HTTP refresh errors
-propagate to the caller; empty or invalid refreshed metadata raises
+available. When the parent ID is known, it refreshes the parent folder's
+inventory and requires exactly one matching file with the same download identity.
+Apple can reject direct file ID lookups with HTTP 500; nodes without a known
+parent retain the direct metadata lookup. Only a successful refresh confirming
+the same file and zero size returns an empty response without downloading.
+Network and HTTP refresh errors propagate to the caller; empty or invalid
+refreshed metadata raises
 `PyiCloudAPIResponseException`. Neither case falls back to cached emptiness or
 starts a content download. Legacy zero-size nodes without `drivewsid` retain
-their cached empty response.
+their cached empty response. `DriveNode.size` returns the integer `0` for an
+empty file and `None` if no size is available. Invalid size metadata raises
+`PyiCloudAPIResponseException` rather than being interpreted as an empty file.
 
 `DriveService.document_root` exposes the observed document-service endpoint without
 making a request or accepting a caller-selected URL. It is read-only and grants no
@@ -114,15 +120,13 @@ datetime.datetime(2013, 3, 21, 12, 28, 12) # NB this is UTC
 'file'
 ```
 
-The `open` method will return a response object from which you can read
-the file\'s contents:
+The `open` method returns a low-level response object which supports streaming
+and request options. Applications saving a response to disk are responsible for
+validating the response and publishing a complete file safely. To download to a
+local file using the CLI:
 
-```python
-from shutil import copyfileobj
-
-with drive_file.open(stream=True) as response:
-    with open(drive_file.name, "wb") as file_out:
-        copyfileobj(response.raw, file_out)
+```bash
+icloud drive download "/Holiday Photos/2013/Sicily/DSC08116.JPG" --output DSC08116.JPG
 ```
 
 Drive download token discovery uses the standard iCloud service response handling.
@@ -135,6 +139,23 @@ A supplied `timeout` applies to both download-token discovery and the content
 request. The separate zero-size metadata refresh does not yet inherit this
 timeout. Malformed download token metadata raises `PyiCloudAPIResponseException`;
 if neither a data nor package URL is available, the existing `KeyError` is raised.
+
+The CLI verifies the full response and byte count before making the file
+available at the destination. It uses Drive metadata and, when available, the
+HTTP content length; package downloads require their own HTTP content length
+because the serialized package size may differ from the logical file size.
+Incomplete, oversized, partial, or unverifiable responses fail without
+publishing a partial file. Responses with non-identity content encoding are
+rejected because the decoded byte count may differ from the HTTP content
+length. Conflicting HTTP framing and unsupported transfer encodings are also
+rejected. This is a length check, not a cryptographic integrity check.
+
+Existing destinations are preserved by default. To replace a regular file
+after a successful download, pass `--overwrite`. Symbolic links and directories
+are not accepted as destination files. A temporary file in the same directory
+is used for atomic publication; the destination filesystem must support hard
+links for the default no-overwrite operation. The published file uses the
+temporary file's private permissions, even when replacing an existing file.
 
 To interact with files and directions the `mkdir`, `rename` and `delete`
 functions are available for a file or folder:

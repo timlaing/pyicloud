@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 import logging
+import os
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
+import stat
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import IO, Any, cast
 
 from click import confirm
+from requests.exceptions import RequestException
 from rich.console import Console
 import typer
 
@@ -969,30 +972,162 @@ def resolve_drive_node(
     return node
 
 
-def _write_to_file(response: Any, file_out: IO[bytes]) -> None:
-    """Write a download response to a file, streaming if possible."""
+def _response_chunks(response: Any) -> Iterator[bytes]:
+    """Iterate response bytes without loading the complete body."""
     if hasattr(response, "iter_content"):
-        for chunk in response.iter_content(chunk_size=8192):
-            if chunk:
-                file_out.write(chunk)
-        return
-    if hasattr(response, "raw") and hasattr(response.raw, "read"):
-        while True:
-            chunk = response.raw.read(8192)
-            if not chunk:
-                break
-            file_out.write(chunk)
-
-
-def write_response_to_path(response: Any, output: Path) -> None:
-    """Stream a download response to disk."""
-
-    can_stream = hasattr(response, "iter_content") or (
-        hasattr(response, "raw") and hasattr(response.raw, "read")
-    )
-    if not can_stream:
+        yield from response.iter_content(chunk_size=8192)
+    elif hasattr(response, "raw") and hasattr(response.raw, "read"):
+        while chunk := response.raw.read(8192):
+            yield chunk
+    else:
         raise CLIAbort("The download response could not be streamed.")
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("wb") as file_out:
-        _write_to_file(response, file_out)
+
+def _write_to_file(
+    response: Any, file_out: IO[bytes], *, expected_size: int | None = None
+) -> int:
+    """Stream and count bytes, rejecting overruns and incomplete writes."""
+    written = 0
+    for chunk in _response_chunks(response):
+        if not chunk:
+            continue
+        if expected_size is not None and written + len(chunk) > expected_size:
+            raise CLIAbort("Drive download exceeded its expected size.")
+        if file_out.write(chunk) != len(chunk):
+            raise CLIAbort("Incomplete write to the Drive download staging file.")
+        written += len(chunk)
+    return written
+
+
+def _validate_download_framing(response: Any) -> str | None:
+    """Reject partial, encoded, or conflicting HTTP framing; return Content-Length."""
+    if response.status_code != 200 or "Content-Range" in response.headers:
+        raise CLIAbort("Drive download did not return a complete HTTP 200 response.")
+    encoding = response.headers.get("Content-Encoding", "identity")
+    if encoding.lower().strip() != "identity":
+        raise CLIAbort("Drive download returned an unsupported content encoding.")
+    length: str | None = response.headers.get("Content-Length")
+    transfer_encoding = response.headers.get("Transfer-Encoding")
+    if transfer_encoding is not None:
+        if length is not None:
+            raise CLIAbort("Drive download returned conflicting HTTP framing.")
+        if transfer_encoding.lower().strip() != "chunked":
+            raise CLIAbort("Drive download returned an unsupported transfer encoding.")
+    return length
+
+
+def _parse_content_length(length: str) -> int:
+    """Parse an ASCII decimal Content-Length without accepting overflow."""
+    if not length.isascii() or not length.isdecimal():
+        raise CLIAbort("Drive download returned an invalid Content-Length.")
+    try:
+        return int(length)
+    except ValueError as exc:
+        raise CLIAbort("Drive download returned an invalid Content-Length.") from exc
+
+
+def _download_size(response: Any, expected_size: int | None) -> int:
+    """Validate whole-file response framing and reconcile available byte counts."""
+    length = _validate_download_framing(response)
+    if length is not None:
+        content_size = _parse_content_length(length)
+        if expected_size is not None and expected_size != content_size:
+            raise CLIAbort("Drive download size disagrees with its metadata.")
+        return content_size
+    if expected_size is None:
+        raise CLIAbort("Drive download has no verifiable byte count.")
+    return expected_size
+
+
+def check_download_destination(output: Path, *, overwrite: bool) -> None:
+    """Reject existing destinations unless they are regular files and opted in."""
+    try:
+        mode = output.lstat().st_mode
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise CLIAbort("Unable to inspect the Drive download destination.") from exc
+    if not stat.S_ISREG(mode):
+        raise CLIAbort("Drive download destination is not a regular file.")
+    if not overwrite:
+        raise CLIAbort("Drive download destination already exists. Use --overwrite.")
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort flush of the directory entry after publication."""
+    logger = logging.getLogger(__name__)
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError as exc:
+        logger.warning(
+            "Could not open Drive download directory for sync: %s (%s)", directory, exc
+        )
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        logger.warning(
+            "Could not sync Drive download directory: %s (%s)", directory, exc
+        )
+    finally:
+        os.close(fd)
+
+
+def write_response_to_path(
+    response: Any,
+    output: Path,
+    *,
+    expected_size: int | None = None,
+    overwrite: bool = False,
+) -> None:
+    """Close and verify the download before atomically publishing a local file."""
+    temporary: Path | None = None
+    try:
+        with closing(response):
+            size = _download_size(response, expected_size)
+            check_download_destination(output, overwrite=overwrite)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(
+                mode="wb", prefix=".pyicloud-drive-", dir=output.parent, delete=False
+            ) as file_out:
+                temporary = Path(file_out.name)
+                written = _write_to_file(response, file_out, expected_size=size)
+                if written != size:
+                    raise CLIAbort(
+                        f"Incomplete Drive download: expected {size} bytes, "
+                        f"got {written}."
+                    )
+                file_out.flush()
+                os.fsync(file_out.fileno())
+        if overwrite:
+            check_download_destination(output, overwrite=True)
+            os.replace(temporary, output)
+        else:
+            # Linking publishes the complete file without a check-then-clobber race.
+            try:
+                os.link(temporary, output)
+            except FileExistsError:
+                raise
+            except OSError as exc:
+                raise CLIAbort(
+                    "Unable to publish the Drive download without overwriting: "
+                    f"{exc}. The destination filesystem may not "
+                    "support hard links; pass --overwrite to use atomic rename."
+                ) from exc
+        _fsync_directory(output.parent)
+    except FileExistsError as exc:
+        raise CLIAbort(
+            "Drive download destination already exists. Use --overwrite."
+        ) from exc
+    except RequestException as exc:
+        raise CLIAbort("Drive download was interrupted.") from exc
+    except OSError as exc:
+        raise CLIAbort(f"Unable to save the Drive download: {exc}") from exc
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).warning(
+                    "Could not remove Drive download staging file: %s", temporary
+                )
