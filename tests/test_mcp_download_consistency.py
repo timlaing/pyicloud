@@ -145,7 +145,8 @@ async def test_unknown_drive_metadata_is_not_coerced(metadata_size: Any) -> None
     client.drive.get_file.return_value = response(200, b"abcd")
     handle = tools.additional.remember("drive-file", node)
     result = await tools.file("drive", handle, 0, 4)
-    assert result.complete and result.error is None
+    assert result.complete
+    assert result.error is None
     assert result.records[0]["total_size"] == 4
 
 
@@ -174,7 +175,8 @@ async def test_package_serialized_size_is_independent_of_node_size(
     if token_kind == "data_token":
         assert result.error == "invalid_download_size"
     else:
-        assert result.complete and result.error is None
+        assert result.complete
+        assert result.error is None
         assert result.records[0]["total_size"] == 4
     reply.close.assert_called_once()
     assert client.session.get.call_count == 2
@@ -211,7 +213,8 @@ async def test_random_access_reports_eof_not_assembly(service: str) -> None:
     assert not initial.complete
     changed = await tools.file(service, handle, 4, 4, transfer_token=token)
     assert changed.error == "stale_download"
-    assert not changed.records and not changed.complete
+    assert not changed.records
+    assert not changed.complete
     for offset in (11, 12):
         beyond = await tools.file(service, handle, offset, 4, transfer_token=token)
         assert beyond.error == "invalid_download_range"
@@ -247,7 +250,8 @@ def test_nonzero_offset_rejects_ignored_range() -> None:
     with pytest.raises(ToolFailure, match="download_rejected"):
         download_chunk(state, reply, 4, 8, "file")
     reply.close.assert_called_once()
-    assert state.active and state.total_size == 8
+    assert state.active
+    assert state.total_size == 8
     assert state.touched == before
 
 
@@ -267,12 +271,14 @@ async def test_complete_response_only_permits_random_access_with_strong_etag(
     tools = content_for(client)
     handle = tools.additional.remember("drive-file", resource)
     first = await tools.file("drive", handle, 0, 8)
-    assert first.complete and first.error is None
+    assert first.complete
+    assert first.error is None
     assert first.records[0]["total_size"] == 8
     token = first.records[0]["transfer_token"]
     second = await tools.file("drive", handle, 4, 4, transfer_token=token)
     if etag == '"v1"':
-        assert second.complete and second.error is None
+        assert second.complete
+        assert second.error is None
         assert second.records[0]["total_size"] == 8
         assert base64.b64decode(second.records[0]["data_base64"]) == b"last"
         assert open_mock.call_args.kwargs["headers"]["If-Match"] == '"v1"'

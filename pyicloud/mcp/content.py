@@ -71,7 +71,7 @@ def _partial_range(response: Any, offset: int, data: bytes) -> int:
     header = response.headers.get("Content-Range")
     if not isinstance(header, str):
         raise ToolFailure("invalid_download_range")
-    matched = re.fullmatch(r"bytes ([0-9]{1,19})-([0-9]{1,19})/([0-9]{1,19})", header)
+    matched = re.fullmatch(r"bytes (\d{1,19})-(\d{1,19})/(\d{1,19})", header, re.ASCII)
     if matched is None:
         raise ToolFailure("invalid_download_range")
     first, last, total = map(int, matched.groups())
@@ -89,7 +89,7 @@ def _partial_range(response: Any, offset: int, data: bytes) -> int:
 def _known_drive_size(resource: DriveNode) -> int | None:
     """Use only a valid ordinary-file byte count, not coerced or absent metadata."""
     value = resource.data.get("size")
-    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,19}", value):
+    if isinstance(value, str) and re.fullmatch(r"\d{1,19}", value, re.ASCII):
         value = int(value)
     if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**63:
         return value
@@ -110,7 +110,7 @@ def _response_total(response: Any, offset: int, data: bytes) -> int:
     length = response.headers.get("Content-Length")
     if length is not None and (
         not isinstance(length, str)
-        or re.fullmatch(r"[0-9]{1,19}", length) is None
+        or re.fullmatch(r"\d{1,19}", length, re.ASCII) is None
         or int(length) != len(data)
     ):
         raise ToolFailure("invalid_download_size")
@@ -303,19 +303,7 @@ class ContentReads:
             token, state = self._transfer_state(
                 binding, resource, offset, transfer_token
             )
-            if offset and state.etag is None:
-                raise ToolFailure("download_requires_strong_etag")
-            # Some content servers ignore a range extending past EOF. Once the
-            # representation length is pinned, never request more than remains.
-            end = offset + maximum - 1
-            if state.total_size is not None:
-                end = min(end, state.total_size - 1)
-            if end < offset:
-                raise ToolFailure("invalid_download_range")
-            chunk_limit = end - offset + 1
-            headers = {"Range": f"bytes={offset}-{end}"}
-            if state.etag:
-                headers["If-Match"] = state.etag
+            chunk_limit, headers = self._download_range(state, offset, maximum)
             filename, response, expected_size = self._open_download(
                 client, service, resource, version, headers, chunk_limit, previous
             )
@@ -349,6 +337,25 @@ class ContentReads:
             ],
             1,
         )
+
+    @staticmethod
+    def _download_range(
+        state: DownloadState, offset: int, maximum: int
+    ) -> tuple[int, dict[str, str]]:
+        """Bound a continuation to the pinned representation and strong ETag."""
+        if offset and state.etag is None:
+            raise ToolFailure("download_requires_strong_etag")
+        # Some content servers ignore a range extending past EOF. Once the
+        # representation length is pinned, never request more than remains.
+        end = offset + maximum - 1
+        if state.total_size is not None:
+            end = min(end, state.total_size - 1)
+        if end < offset:
+            raise ToolFailure("invalid_download_range")
+        headers = {"Range": f"bytes={offset}-{end}"}
+        if state.etag:
+            headers["If-Match"] = state.etag
+        return end - offset + 1, headers
 
     def _transfer_state(
         self, binding: str, resource: Any, offset: int, token: str
