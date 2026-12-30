@@ -117,9 +117,13 @@ class DriveService(BaseService):
         raise TokenException("Token cookie not found")
 
     def get_node_data(
-        self, drivewsid: str, share_id: dict[str, Any] | None = None
+        self,
+        drivewsid: str,
+        share_id: dict[str, Any] | None = None,
+        *,
+        timeout: float | tuple[float, float] | None = None,
     ) -> dict[str, Any]:
-        """Returns the node data."""
+        """Return node metadata with an optional connect/read request timeout."""
         payload = [
             {
                 "drivewsid": drivewsid,
@@ -128,11 +132,13 @@ class DriveService(BaseService):
         ]
         if share_id:
             payload[0]["shareID"] = share_id
+        options: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
         request: Response = self.session.post(
             self.service_root + "/retrieveItemDetailsInFolders",
             params=self.params,
             json=payload,
             allow_redirects=False,
+            **options,
         )
         self._raise_if_error(request)
         return cast(dict[str, Any], request.json()[0])
@@ -749,9 +755,9 @@ class DriveNode:
         return name if isinstance(name, str) and name else None
 
     def open(self, **kwargs: Any) -> Response:
-        """Get the raw download response; forward options to `get_file`."""
+        """Get the raw download response; apply timeout to metadata refresh too."""
         # iCloud returns 400 Bad Request for 0-byte files
-        if self._is_empty_file():
+        if self._is_empty_file(timeout=kwargs.get("timeout")):
             response = Response()
             response.status_code = 200
             response.raw = io.BytesIO()
@@ -764,29 +770,36 @@ class DriveNode:
         )
 
     def _get_refreshed_node_data(
-        self, drivewsid: str, share_id: dict[str, Any] | None
+        self,
+        drivewsid: str,
+        share_id: dict[str, Any] | None,
+        *,
+        timeout: float | tuple[float, float] | None,
     ) -> dict[str, Any]:
         """Fetch refreshed node data, turning malformed API data into a clean error."""
         try:
-            return self.connection.get_node_data(drivewsid, share_id)
+            options = {} if timeout is None else {"timeout": timeout}
+            return self.connection.get_node_data(drivewsid, share_id, **options)
         except (IndexError, KeyError, TypeError) as exc:
             raise PyiCloudAPIResponseException(
                 _INVALID_REFRESHED_FILE_METADATA
             ) from exc
 
-    def _refresh_empty_file_metadata(self, identifier: str) -> dict[str, Any]:
+    def _refresh_empty_file_metadata(
+        self, identifier: str, *, timeout: float | tuple[float, float] | None
+    ) -> dict[str, Any]:
         """Resolve the same file from a fresh parent inventory when available."""
         parent_id = self.data.get("parentId")
         share_id = self.data.get("shareID")
         if parent_id is None:
             # Preserve the direct lookup for legacy nodes without a known parent.
-            return self._get_refreshed_node_data(identifier, share_id)
+            return self._get_refreshed_node_data(identifier, share_id, timeout=timeout)
         if not isinstance(parent_id, str) or not parent_id or parent_id == identifier:
             raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
 
         # retrieveItemDetailsInFolders accepts the parent folder's ID.
         # Direct requests for file IDs can return HTTP 500 even for valid files.
-        parent = self._get_refreshed_node_data(parent_id, share_id)
+        parent = self._get_refreshed_node_data(parent_id, share_id, timeout=timeout)
         if (
             not isinstance(parent, dict)
             or parent.get("drivewsid") != parent_id
@@ -805,7 +818,9 @@ class DriveNode:
             raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
         return matches[0]
 
-    def _is_empty_file(self) -> bool:
+    def _is_empty_file(
+        self, *, timeout: float | tuple[float, float] | None = None
+    ) -> bool:
         """Verify identified zero sizes; propagate refresh errors without fallback."""
         raw_size = self.data.get("size")
         if raw_size != "0" and not (
@@ -819,7 +834,7 @@ class DriveNode:
             return True
         if not isinstance(identifier, str) or not identifier:
             raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
-        fresh = self._refresh_empty_file_metadata(identifier)
+        fresh = self._refresh_empty_file_metadata(identifier, timeout=timeout)
         if (
             not isinstance(fresh, dict)
             or fresh.get("drivewsid") != identifier

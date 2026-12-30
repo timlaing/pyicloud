@@ -135,10 +135,12 @@ as JSON or contain keys such as `error` or `reason`. With `stream=True`, the
 ordinary Drive SDK does not read the file body in advance to interpret it as
 service metadata. Actual HTTP errors retain the normal session error handling.
 
-A supplied `timeout` applies to both download-token discovery and the content
-request. The separate zero-size metadata refresh does not yet inherit this
-timeout. Malformed download token metadata raises `PyiCloudAPIResponseException`;
-if neither a data nor package URL is available, the existing `KeyError` is raised.
+A supplied `timeout` (in seconds or as a `(connect, read)` tuple) applies to each
+request: the cached zero-size metadata refresh when required, download-token
+discovery, and the content request. It is not a deadline for the entire download.
+Omitting the timeout preserves the existing default. Malformed download token
+metadata raises `PyiCloudAPIResponseException`; if neither a data nor package URL
+is available, the existing `KeyError` is raised.
 
 The CLI verifies the full response and byte count before making the file
 available at the destination. It uses Drive metadata and, when available, the
