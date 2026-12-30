@@ -218,11 +218,17 @@ def _write_exclusive_path(path: Path, data: bytes) -> None:
     except FileExistsError:
         # Another writer created a sidecar after the initial check.
         return
+    identity = os.fstat(fd)
     try:
         _write_exclusive_fd(fd, data)
     except BaseException:
         with suppress(OSError):
-            os.unlink(path)
+            current = os.stat(path, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) == (
+                identity.st_dev,
+                identity.st_ino,
+            ):
+                os.unlink(path)
         raise
 
 
@@ -516,15 +522,14 @@ def _jpeg_exif_status(jpeg_bytes: bytes) -> tuple[bytes | None, bool]:
         if jpeg_bytes[index] != 0xFF:
             return None, False
         marker = jpeg_bytes[index + 1]
-        if marker in {0xD9, 0xDA}:
+        if marker == 0xD9:
             return None, True
-        if index + 4 > len(jpeg_bytes):
+        segment = _jpeg_segment_bounds(jpeg_bytes, index)
+        if segment is None:
             return None, False
-        segment_length = struct.unpack(">H", jpeg_bytes[index + 2 : index + 4])[0]
-        if segment_length < 2 or index + 2 + segment_length > len(jpeg_bytes):
-            return None, False
-        payload_start = index + 4
-        payload_end = index + 2 + segment_length
+        payload_start, payload_end = segment
+        if marker == 0xDA:
+            return None, True
         if (
             marker == 0xE1
             and jpeg_bytes[payload_start : payload_start + 6] == b"Exif\x00\x00"
@@ -532,6 +537,15 @@ def _jpeg_exif_status(jpeg_bytes: bytes) -> tuple[bytes | None, bool]:
             return jpeg_bytes[payload_start + 6 : payload_end], True
         index = payload_end
     return None, False
+
+
+def _jpeg_segment_bounds(jpeg_bytes: bytes, index: int) -> tuple[int, int] | None:
+    if index + 4 > len(jpeg_bytes):
+        return None
+    segment_length = struct.unpack(">H", jpeg_bytes[index + 2 : index + 4])[0]
+    if segment_length < 2 or index + 2 + segment_length > len(jpeg_bytes):
+        return None
+    return index + 4, index + 2 + segment_length
 
 
 def _extract_exif_payload(jpeg_bytes: bytes) -> bytes | None:
@@ -552,6 +566,8 @@ def _parse_exif_ifd_tables(
     if parsed is None:
         return None
     _, ifd0 = parsed
+    if _read_ascii_tag(exif_payload, ifd0, 0x0132):
+        return ifd0, None
     exif_ifd_offset = _read_long_tag(exif_payload, ifd0, 0x8769)
     if exif_ifd_offset is None:
         return ifd0, None

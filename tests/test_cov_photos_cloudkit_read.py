@@ -943,6 +943,8 @@ def test_strict_exif_errors() -> None:
     for malformed in (
         b"invalid",
         b"\xff\xd8\xff\xe0\x00\x01",
+        b"\xff\xd8\xff\xda",
+        b"\xff\xd8\xff\xda\x00\x01",
         _jpeg_with_exif(b"XY\x00\x00\x00\x00\x00\x00"),
         _jpeg_with_exif(b"II*\x00" + struct.pack("<I", 8)),
     ):
@@ -953,3 +955,25 @@ def test_strict_exif_errors() -> None:
     path.write_bytes.side_effect = OSError("write failed")
     with pytest.raises(OSError, match="write failed"):
         set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT, strict=True)
+
+
+def test_ifd0_datetime_with_unparseable_exif_ifd_is_preserved() -> None:
+    """A valid IFD0 DateTime is not ignored because the Exif IFD pointer is bad."""
+
+    data_offset = 8 + 2 + 2 * 12 + 4
+    ifd0 = (
+        struct.pack("<H", 2)
+        + _le_entry(0x0132, 2, len(EXIF_TIMESTAMP_BYTES), data_offset)
+        + _le_entry(0x8769, 4, 1, 9999)
+        + struct.pack("<I", 0)
+        + EXIF_TIMESTAMP_BYTES
+    )
+    jpeg_bytes = _jpeg_with_exif(b"II*\x00" + struct.pack("<I", 8) + ifd0)
+    assert _jpeg_has_exif_datetime(jpeg_bytes) is True
+
+    path = MagicMock()
+    path.suffix = ".jpg"
+    path.read_bytes.return_value = jpeg_bytes
+    set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT)
+    set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT, strict=True)
+    path.write_bytes.assert_not_called()

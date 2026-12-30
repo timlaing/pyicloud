@@ -1423,3 +1423,25 @@ def test_xmp_sidecar_fallback_cleans_up_on_write_failure() -> None:
         ):
             materialize_module._write_exclusive_path(sidecar, b"data")
         assert not sidecar.exists()
+
+
+def test_xmp_sidecar_fallback_cleanup_keeps_replacement() -> None:
+    """Cleanup must not unlink a sidecar replaced by another writer."""
+
+    with _review_temp() as destination:
+        sidecar = destination / "a.jpg.xmp"
+
+        def replace_then_fail(_fd: int) -> None:
+            sidecar.unlink()
+            sidecar.write_bytes(b"user metadata")
+            raise OSError("disk full")
+
+        with (
+            patch(
+                "pyicloud.services.photos.materialize.os.fsync",
+                side_effect=replace_then_fail,
+            ),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            materialize_module._write_exclusive_path(sidecar, b"data")
+        assert sidecar.read_bytes() == b"user metadata"
