@@ -766,10 +766,10 @@ class DriveNode:
     def _get_refreshed_node_data(
         self, drivewsid: str, share_id: dict[str, Any] | None
     ) -> dict[str, Any]:
-        """Fetch refreshed node data, turning an empty API list into a clean error."""
+        """Fetch refreshed node data, turning malformed API data into a clean error."""
         try:
             return self.connection.get_node_data(drivewsid, share_id)
-        except IndexError as exc:
+        except (IndexError, KeyError, TypeError) as exc:
             raise PyiCloudAPIResponseException(
                 _INVALID_REFRESHED_FILE_METADATA
             ) from exc

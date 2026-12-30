@@ -174,6 +174,10 @@ def drive_download(
         if is_server_error(exc):
             raise
         raise CLIAbort(str(exc)) from exc
+    except KeyError as exc:
+        raise CLIAbort(
+            "No downloadable representation is available for this Drive file."
+        ) from exc
     write_response_to_path(
         response, output, expected_size=expected_size, overwrite=overwrite
     )

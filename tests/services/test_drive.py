@@ -318,13 +318,23 @@ def test_empty_folder_refresh_rejects_invalid_or_retargeted_metadata(case: str) 
 
 
 @pytest.mark.parametrize("parent_id", [None, "P"])
-def test_empty_refresh_converts_empty_api_response(parent_id: str | None) -> None:
-    """An empty inventory response raises the documented API exception."""
+@pytest.mark.parametrize(
+    "error",
+    [
+        IndexError("list index out of range"),
+        KeyError(0),
+        TypeError("'NoneType' object is not subscriptable"),
+    ],
+)
+def test_empty_refresh_converts_malformed_api_response(
+    parent_id: str | None, error: Exception
+) -> None:
+    """Malformed inventory responses raise the documented API exception."""
     connection = Mock()
     data: dict[str, Any] = {"drivewsid": "F", "type": "FILE", "size": 0}
     if parent_id is not None:
         data["parentId"] = parent_id
-    connection.get_node_data.side_effect = IndexError("list index out of range")
+    connection.get_node_data.side_effect = error
     node = DriveNode(connection, data)
     with pytest.raises(PyiCloudAPIResponseException, match="Invalid refreshed"):
         node.open()

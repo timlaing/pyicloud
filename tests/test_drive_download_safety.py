@@ -386,6 +386,20 @@ def test_cli_open_api_errors_report_cleanly(
     assert not output.exists()
 
 
+def test_cli_missing_download_representation_aborts(download_dir: Path) -> None:
+    """A token response without a usable URL reports a clean CLI error."""
+    api = FakeAPI()
+    output = download_dir / "file.bin"
+    error = KeyError("'data_token' nor 'package_token'")
+    with patch.object(api.drive.root["report.txt"], "open", side_effect=error):
+        result = _invoke(
+            api, "drive", "download", "/report.txt", "--output", str(output)
+        )
+    assert isinstance(result.exception, CLIAbort)
+    assert "No downloadable representation" in str(result.exception)
+    assert not output.exists()
+
+
 def test_cli_invalid_size_closes_response_and_aborts(download_dir: Path) -> None:
     """Invalid size metadata closes the open response and raises CLIAbort."""
     api = FakeAPI()
