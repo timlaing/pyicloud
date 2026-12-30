@@ -117,6 +117,18 @@ class RemindersList(ZonedRemindersRecord):
     record_change_tag: str | None = None
 
 
+class ListSection(ZonedRemindersRecord):
+    """A named section of a list."""
+
+    id: str
+    list_id: str
+    name: str
+    # Stable identifier Apple clients use for built-in sections; for a custom
+    # section it equals the name it was created with.
+    canonical_name: str | None = None
+    record_change_tag: str | None = None
+
+
 # --- Alarm records ---
 
 

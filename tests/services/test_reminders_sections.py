@@ -1,0 +1,400 @@
+"""List section reads and writes against a mocked CloudKit transport."""
+
+# pylint: disable=protected-access
+
+from collections.abc import Callable
+import hashlib
+import json
+import logging
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from pyicloud.common.cloudkit import (
+    CKLookupResponse,
+    CKModifyResponse,
+    CKRecord,
+    CKZoneChangesResponse,
+    CKZoneChangesZone,
+    CKZoneID,
+)
+from pyicloud.common.cloudkit.models import CKAssetToken
+from pyicloud.services.reminders import RemindersService
+from pyicloud.services.reminders._writes import RemindersWriteAPI
+from pyicloud.services.reminders.exceptions import RemindersApiError
+from pyicloud.services.reminders.models import RemindersList
+
+LOGGER = logging.getLogger(__name__)
+LIST = RemindersList(id="List/L1", title="Synthetic")
+
+
+def section_record(name: str, list_id: str = "List/L1", **extra: int) -> CKRecord:
+    """Build a synthetic ``ListSection`` record."""
+    fields: dict[str, Any] = {
+        "DisplayName": {"type": "STRING", "value": name},
+        "CanonicalName": {"type": "STRING", "value": name},
+        "List": {
+            "type": "REFERENCE",
+            "value": {"recordName": list_id, "action": "VALIDATE"},
+        },
+        "CreationDate": {"type": "TIMESTAMP", "value": extra.get("created", 1000)},
+        "Deleted": {"type": "INT64", "value": extra.get("deleted", 0)},
+    }
+    return CKRecord.model_validate({
+        "recordType": "ListSection",
+        "recordName": f"ListSection/{name}",
+        "fields": fields,
+    })
+
+
+def page(records: list[CKRecord], more: bool = False) -> CKZoneChangesResponse:
+    """Build one change-feed page."""
+    return CKZoneChangesResponse(
+        zones=[
+            CKZoneChangesZone(
+                zoneID=CKZoneID(zoneName="Reminders", zoneType="REGULAR_CUSTOM_ZONE"),
+                records=list(records),
+                syncToken="token",
+                moreComing=more,
+            )
+        ]
+    )
+
+
+def list_response(asset: bool = True, tag: str | None = "t1") -> CKLookupResponse:
+    """Build a list lookup, optionally carrying a membership asset."""
+    fields: dict[str, Any] = {}
+    if asset:
+        fields["MembershipsOfRemindersInSectionsAsData"] = {
+            "type": "ASSETID",
+            "value": {"downloadURL": "https://example.invalid/asset"},
+        }
+    return CKLookupResponse(
+        records=[
+            CKRecord.model_validate({
+                "recordType": "List",
+                "recordName": "List/L1",
+                "recordChangeTag": tag,
+                "fields": fields,
+            })
+        ]
+    )
+
+
+def member_record(name: str, list_id: str = "List/L1", deleted: int = 0) -> CKRecord:
+    """Build the part of a reminder or section that places it in a list."""
+    return CKRecord.model_validate({
+        "recordType": name.split("/")[0],
+        "recordName": name,
+        "fields": {
+            "List": {
+                "type": "REFERENCE",
+                "value": {"recordName": list_id, "action": "VALIDATE"},
+            },
+            "Deleted": {"type": "INT64", "value": deleted},
+        },
+    })
+
+
+def answer(
+    listing: CKLookupResponse, **others: CKRecord | None
+) -> Callable[..., CKLookupResponse]:
+    """Answer lookups by record name.
+
+    Any reminder or section is in ``List/L1`` unless ``others`` (keyed by the
+    name without its prefix) replaces it, or removes it with ``None``.
+    """
+
+    def lookup(names: list[str], **_: object) -> CKLookupResponse:
+        if names == ["List/L1"]:
+            return listing
+        found = [others.get(name.split("/")[1], member_record(name)) for name in names]
+        return CKLookupResponse(records=[r for r in found if r is not None])
+
+    return lookup
+
+
+def document(**members: str) -> bytes:
+    """Encode a membership asset."""
+    return json.dumps({
+        "minimumSupportedVersion": 20230430,
+        "memberships": [
+            {"memberID": key, "groupID": value, "modifiedOn": 1.0}
+            for key, value in members.items()
+        ],
+    }).encode()
+
+
+@pytest.fixture(name="raw")
+def raw_fixture() -> MagicMock:
+    """An entirely mocked CloudKit transport."""
+    raw = MagicMock()
+    raw.lookup.side_effect = answer(list_response())
+    raw.download_asset_bytes.return_value = document(R1="S1")
+    raw.upload_asset.return_value = CKAssetToken(size=1)
+    raw.modify.return_value = CKModifyResponse(records=[])
+    return raw
+
+
+@pytest.fixture(name="service")
+def service_fixture(raw: MagicMock) -> RemindersService:
+    """A service bound to the mocked transport."""
+    service = RemindersService("https://example.invalid", MagicMock(), {})
+    service._raw = raw
+    writes = RemindersWriteAPI(lambda: raw, MagicMock(), LOGGER)
+    service._writes = writes
+    return service
+
+
+def uploaded(raw: MagicMock) -> dict[str, str]:
+    """Return the memberships of the last uploaded asset."""
+    data = raw.upload_asset.call_args.kwargs["data"]
+    return {e["memberID"]: e["groupID"] for e in json.loads(data)["memberships"]}
+
+
+def test_sections_are_filtered_paged_and_ordered(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """Only live sections of the list are returned, across pages."""
+    raw.changes.side_effect = [
+        page(
+            [
+                section_record("b", created=2000),
+                section_record("other", "List/L2"),
+                section_record("gone", deleted=1),
+            ],
+            more=True,
+        ),
+        page([section_record("a")]),
+    ]
+    assert [s.name for s in service.sections(LIST)] == ["a", "b"]
+
+
+def test_sections_by_id(service: RemindersService, raw: MagicMock) -> None:
+    """Known sections are looked up directly; missing ones are left out."""
+    raw.lookup.side_effect = None
+    raw.lookup.return_value = CKLookupResponse.model_validate({
+        "records": [
+            section_record("a").model_dump(mode="json"),
+            {"recordName": "ListSection/zz", "serverErrorCode": "NOT_FOUND"},
+        ]
+    })
+    found = service.sections(LIST, ids=["ListSection/a", "zz"])
+    assert [s.name for s in found] == ["a"]
+    raw.changes.assert_not_called()
+    assert not service.sections(LIST, ids=[])
+
+
+def test_memberships_are_keyed_by_record_name(service: RemindersService) -> None:
+    """Membership IDs come back with their record prefixes."""
+    assert service.section_memberships(LIST) == {"Reminder/R1": "ListSection/S1"}
+
+
+def test_list_without_asset_has_no_memberships(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """A list that never used sections reads as empty."""
+    raw.lookup.side_effect = answer(list_response(asset=False))
+    assert not service.section_memberships(LIST)
+
+
+def test_assign_merges_and_checksums(service: RemindersService, raw: MagicMock) -> None:
+    """Other memberships survive and the checksum covers the uploaded bytes."""
+    service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
+    assert uploaded(raw) == {"R1": "S1", "R2": "S2"}
+    data = raw.upload_asset.call_args.kwargs["data"]
+    record = raw.modify.call_args.kwargs["operations"][0].record
+    checksum = record.fields.get_value("MembershipsOfRemindersInSectionsChecksum")
+    assert record.recordChangeTag == "t1"
+    assert checksum == hashlib.sha512(data).hexdigest()
+
+
+def test_assign_none_removes(service: RemindersService, raw: MagicMock) -> None:
+    """``None`` takes a reminder out of its section."""
+    service.assign_sections(LIST, {"Reminder/R1": None})
+    assert not uploaded(raw)
+
+
+def test_assign_nothing_writes_nothing(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """An empty request does not touch the list."""
+    service.assign_sections(LIST, {})
+    raw.modify.assert_not_called()
+
+
+def conflict(code: str = "CONFLICT") -> RemindersApiError:
+    """Build the error CloudKit raises for a rejected record."""
+    return RemindersApiError(
+        "rejected", payload={"records": [{"serverErrorCode": code}]}
+    )
+
+
+def test_conflict_merges_latest_asset(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """A concurrent edit is kept when the write is retried."""
+    raw.download_asset_bytes.side_effect = [
+        document(R1="S1"),
+        document(R1="S1", phone="S9"),
+    ]
+    raw.modify.side_effect = [conflict(), CKModifyResponse(records=[])]
+    service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
+    assert uploaded(raw) == {"R1": "S1", "phone": "S9", "R2": "S2"}
+
+
+@pytest.mark.parametrize(
+    ("code", "calls"),
+    [("CONFLICT", 4), ("SERVER_RECORD_CHANGED", 4), ("BAD_REQUEST", 1)],
+)
+def test_persistent_errors_are_raised(
+    service: RemindersService, code: str, calls: int, raw: MagicMock
+) -> None:
+    """Retries are bounded and limited to conflicts."""
+    raw.modify.side_effect = conflict(code)
+    with pytest.raises(RemindersApiError):
+        service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
+    assert raw.modify.call_count == calls
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"nope",
+        b"{}",
+        b'{"memberships":{}}',
+        b'{"memberships":""}',
+        b'{"memberships":[{"memberID":1}]}',
+        b'{"memberships":[{"memberID":"R1","groupID":2}]}',
+    ],
+)
+def test_unreadable_asset_is_never_overwritten(
+    service: RemindersService, data: bytes, raw: MagicMock
+) -> None:
+    """A bad asset stops the write."""
+    raw.download_asset_bytes.return_value = data
+    with pytest.raises(RemindersApiError):
+        service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
+    raw.upload_asset.assert_not_called()
+
+
+def test_asset_without_url_is_rejected(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """An asset that cannot be fetched is an error."""
+    response = list_response()
+    record = response.records[0]
+    assert isinstance(record, CKRecord)
+    record.fields.get_value("MembershipsOfRemindersInSectionsAsData").downloadURL = None
+    raw.lookup.side_effect = answer(response)
+    with pytest.raises(RemindersApiError):
+        service.section_memberships(LIST)
+
+
+def test_missing_list_and_change_tag(service: RemindersService, raw: MagicMock) -> None:
+    """Writes need an existing list with a change tag."""
+    raw.lookup.side_effect = answer(list_response(tag=None))
+    with pytest.raises(RemindersApiError):
+        service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
+    raw.lookup.side_effect = None
+    raw.lookup.return_value = CKLookupResponse(records=[])
+    with pytest.raises(LookupError):
+        service.section_memberships(LIST)
+
+
+def test_create_section(service: RemindersService, raw: MagicMock) -> None:
+    """A section is a child of its list and keeps its canonical name."""
+    created = service.create_section(LIST, "Fruit", canonical_name="Produce")
+    record = raw.modify.call_args.kwargs["operations"][0].record
+    assert record.parent.recordName == "List/L1"
+    assert (created.name, created.canonical_name) == ("Fruit", "Produce")
+    with pytest.raises(ValueError):
+        service.create_section(LIST, " ")
+
+
+def test_moved_and_deleted_reminders_are_left_out(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """The asset keeps stale entries, which are not reported."""
+    raw.download_asset_bytes.return_value = document(R1="S1", R2="S1", R3="S1", R4="S1")
+    raw.lookup.side_effect = answer(
+        list_response(),
+        R2=member_record("Reminder/R2", "List/L2"),
+        R3=member_record("Reminder/R3", deleted=1),
+        R4=None,
+    )
+    assert service.section_memberships(LIST) == {"Reminder/R1": "ListSection/S1"}
+
+
+@pytest.mark.parametrize(
+    "others",
+    [
+        {"R2": member_record("Reminder/R2", "List/L2")},
+        {"S2": member_record("ListSection/S2", "List/L2")},
+        {"S2": None},
+    ],
+)
+def test_assign_refuses_records_outside_the_list(
+    service: RemindersService,
+    raw: MagicMock,
+    others: dict[str, CKRecord | None],
+) -> None:
+    """A dangling membership is never written."""
+    raw.lookup.side_effect = answer(list_response(), **others)
+    with pytest.raises(LookupError):
+        service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
+    raw.upload_asset.assert_not_called()
+
+
+def test_removal_does_not_require_the_reminder(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """Stale entries can still be cleared."""
+    raw.lookup.side_effect = answer(list_response(), R1=None)
+    service.assign_sections(LIST, {"Reminder/R1": None})
+    assert not uploaded(raw)
+
+
+@pytest.mark.parametrize("has_counter", [True, False])
+def test_asset_counter_advances_only_when_present(
+    service: RemindersService, raw: MagicMock, has_counter: bool
+) -> None:
+    """An existing asset counter moves with the data; none is invented."""
+    name = "membershipsOfRemindersInSectionsAsData"
+    listing = list_response()
+    record = listing.records[0]
+    assert isinstance(record, CKRecord)
+    entry = {"counter": 3, "modificationTime": 1.0, "replicaID": "R"}
+    stored = CKRecord.model_validate({
+        **record.model_dump(mode="json"),
+        "fields": {
+            **record.model_dump(mode="json")["fields"],
+            "ResolutionTokenMap": {
+                "type": "STRING",
+                "value": json.dumps({"map": {name: entry} if has_counter else {}}),
+            },
+        },
+    })
+    raw.lookup.side_effect = answer(CKLookupResponse(records=[stored]))
+    service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
+    written = raw.modify.call_args.kwargs["operations"][0].record
+    tokens = json.loads(written.fields["ResolutionTokenMap"].value)["map"]
+    assert (name in tokens) is has_counter
+    if has_counter:
+        assert tokens[name]["counter"] == 4
+
+
+def test_sections_carry_the_list_route(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """Sections of a list report the zone they were read from or created in."""
+    api = service._sections_for(LIST)
+    api._scope, api._zone_name, api._zone_owner = "shared", "Zone", "owner"
+    raw.changes.return_value = page([section_record("a")])
+    for section in (api.sections("L1")[0], api.create_section("L1", "b")):
+        assert (section.scope, section.zone_name, section.zone_owner) == (
+            "shared",
+            "Zone",
+            "owner",
+        )

@@ -6,6 +6,10 @@ Public API:
   - RemindersService.reminders(list_id=None) -> Iterable[Reminder]
   - RemindersService.list_reminders(list_id, include_completed=False, results_limit=200)
   - RemindersService.get(reminder_id) -> Reminder
+  - RemindersService.sections(target_list) -> list[ListSection]
+  - RemindersService.section_memberships(target_list) -> dict[str, str]
+  - RemindersService.create_section(target_list, name, ...) -> ListSection
+  - RemindersService.assign_sections(target_list, assignments) -> None
   - RemindersService.sync_cursor() -> str
   - RemindersService.iter_changes(since=None) -> Iterable[ReminderChangeEvent]
   - RemindersService.create(...)
@@ -36,7 +40,7 @@ directly.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 import logging
 from typing import Any, Union
@@ -53,6 +57,7 @@ from ._protocol import (
     _generate_resolution_token_map,
 )
 from ._reads import ListDiscoveryState, RemindersReadAPI
+from ._sections import RemindersSectionsAPI
 from ._writes import RemindersWriteAPI, reminder_date_alarm_time
 from .client import CloudKitRemindersClient
 from .exceptions import RemindersMoveIncompleteError
@@ -64,6 +69,7 @@ from .models import (
     Hashtag,
     ImageAttachment,
     ListRemindersResult,
+    ListSection,
     LocationTrigger,
     Proximity,
     RecurrenceDayOfWeek,
@@ -849,6 +855,52 @@ class RemindersService(BaseService):
             zone_name=zone_name,
             zone_owner=zone_owner,
         )
+
+    def sections(
+        self, target_list: RemindersList, *, ids: Iterable[str] | None = None
+    ) -> list[ListSection]:
+        """Return the sections of ``target_list``, oldest first.
+
+        Listing every section walks the zone. Pass ``ids`` (for example the
+        values of ``section_memberships()``) to fetch just those.
+        """
+        api = self._sections_for(target_list)
+        if ids is None:
+            return api.sections(target_list.id)
+        return api.lookup(target_list.id, ids)
+
+    def section_memberships(self, target_list: RemindersList) -> dict[str, str]:
+        """Map each sectioned reminder ID in ``target_list`` to its section ID."""
+        return self._sections_for(target_list).memberships(target_list.id)
+
+    def create_section(
+        self,
+        target_list: RemindersList,
+        name: str,
+        *,
+        canonical_name: str | None = None,
+    ) -> ListSection:
+        """Create a section in ``target_list``.
+
+        Names are not checked for duplicates; read ``sections()`` first.
+        """
+        return self._sections_for(target_list).create_section(
+            target_list.id, name, canonical_name=canonical_name
+        )
+
+    def assign_sections(
+        self, target_list: RemindersList, assignments: Mapping[str, str | None]
+    ) -> None:
+        """Put reminders of ``target_list`` into sections.
+
+        ``assignments`` maps reminder IDs to section IDs; ``None`` removes the
+        reminder from its section.
+        """
+        self._sections_for(target_list).assign(target_list.id, assignments)
+
+    def _sections_for(self, target_list: RemindersList) -> RemindersSectionsAPI:
+        writes = self._apis_for(target_list)[1]
+        return RemindersSectionsAPI(writes.get_raw, writes.zone_id, writes.route)
 
     def alarms_for(self, reminder: Reminder) -> list[AlarmWithTrigger]:
         """Return alarm rows, including attached location or date triggers."""
