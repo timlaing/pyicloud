@@ -407,7 +407,9 @@ class RemindersReadAPI:
     ) -> ReminderChangesResult:
         """Collect all pages or fail without returning a partial cursor."""
         if max_changes is not None and (
-            isinstance(max_changes, bool) or max_changes < 1
+            isinstance(max_changes, bool)
+            or not isinstance(max_changes, int)
+            or max_changes < 1
         ):
             raise ValueError("max_changes must be a positive integer")
 
@@ -426,7 +428,7 @@ class RemindersReadAPI:
                 if isinstance(change, Hashtag):
                     hashtags[change.id] = change
                 elif change is not None:
-                    if len(changes) == max_changes:
+                    if max_changes is not None and len(changes) >= max_changes:
                         raise ValueError(
                             f"Reminder changes exceed max_changes={max_changes}"
                         )

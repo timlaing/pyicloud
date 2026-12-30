@@ -233,14 +233,14 @@ def test_sync_changes_fetches_a_cursor_when_none_is_available(
     raw.current_sync_token.assert_called_once()
 
 
-@pytest.mark.parametrize("limit", [-1, 0, True, False])
+@pytest.mark.parametrize("limit", [-1, 0, True, False, 1.5, 1.0, "1"])
 def test_sync_changes_rejects_invalid_limits_without_io(
-    sync_service: tuple[RemindersService, MagicMock], limit: int
+    sync_service: tuple[RemindersService, MagicMock], limit: int | float | str
 ) -> None:
     """An invalid limit never reads the feed or obtains a cursor."""
     service, raw = sync_service
     with pytest.raises(ValueError, match="max_changes must be a positive integer"):
-        service.sync_changes(max_changes=limit)
+        service.sync_changes(max_changes=limit)  # type: ignore[arg-type]
     raw.changes.assert_not_called()
     raw.current_sync_token.assert_not_called()
 
