@@ -87,9 +87,11 @@ def test_get_file_with_owner_record_name() -> None:
     assert get.call_args_list[0].args[0].endswith("/Owner%20Name")
 
 
-def test_get_file_package_token_and_missing_tokens() -> None:
+@pytest.mark.parametrize("notify", [True, False])
+def test_get_file_package_token_and_missing_tokens(notify: bool) -> None:
     """The package-token path is used, and its absence raises ``KeyError``."""
     drive = _drive_service()
+    callback = Mock() if notify else None
     with patch.object(
         drive.session,
         "get",
@@ -98,9 +100,12 @@ def test_get_file_package_token_and_missing_tokens() -> None:
             Mock(ok=True, content=b"pkg"),
         ],
     ) as get:
-        response = drive.get_file("fid")
+        response = drive.get_file("fid", on_package_download=callback)
     assert response.content == b"pkg"
     assert get.call_args_list[1].args[0] == "https://pkg"
+    assert "on_package_download" not in get.call_args_list[1].kwargs
+    if callback is not None:
+        callback.assert_called_once_with()
 
     with (
         patch.object(drive.session, "get", return_value=Mock(ok=True, json=lambda: {})),

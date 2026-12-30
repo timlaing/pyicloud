@@ -68,6 +68,22 @@ def _download_token_url(token: Any) -> str | None:
     return url
 
 
+def _parse_file_size(
+    value: Any, *, error: str = "Invalid Drive file size"
+) -> int | None:
+    """Parse byte counts without accepting booleans, fractions, or negatives."""
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        try:
+            return int(value)
+        except ValueError as exc:
+            raise PyiCloudAPIResponseException(error) from exc
+    raise PyiCloudAPIResponseException(error)
+
+
 class DriveService(BaseService):
     """The 'Drive' iCloud service."""
 
@@ -700,10 +716,7 @@ class DriveNode:
     @property
     def size(self) -> int | None:
         """Gets the node size."""
-        size: str | None = self.data.get("size")  # Folder does not have size
-        if not size:
-            return None
-        return int(size)
+        return _parse_file_size(self.data.get("size"))
 
     @property
     def date_changed(self) -> datetime | None:
@@ -735,7 +748,7 @@ class DriveNode:
         return name if isinstance(name, str) and name else None
 
     def open(self, **kwargs: Any) -> Response:
-        """Gets the node file."""
+        """Get the raw download response; forward options to `get_file`."""
         # iCloud returns 400 Bad Request for 0-byte files
         if self._is_empty_file():
             response = Response()
@@ -751,8 +764,7 @@ class DriveNode:
 
     def _is_empty_file(self) -> bool:
         """Verify identified zero sizes; propagate refresh errors without fallback."""
-        size = self.data.get("size")
-        if isinstance(size, bool) or size not in (0, "0"):
+        if self.size != 0:
             return False
         identifier = self.data.get("drivewsid")
         if identifier is None:
@@ -764,9 +776,11 @@ class DriveNode:
             or fresh.get("size") is None
         ):
             raise PyiCloudAPIResponseException("Invalid refreshed Drive file metadata")
+        size = _parse_file_size(
+            fresh["size"], error="Invalid refreshed Drive file metadata"
+        )
         self.data = {**self.data, **fresh}
-        size = self.data["size"]
-        return not isinstance(size, bool) and size in (0, "0")
+        return size == 0
 
     def upload(self, file_object: IO[bytes], **kwargs: Any) -> None:
         """Upload a new file."""

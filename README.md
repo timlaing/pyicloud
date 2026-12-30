@@ -92,7 +92,7 @@ It is also published, with a generated API reference, at
 - **[Devices & Find My](https://github.com/timlaing/pyicloud/blob/main/docs/services/devices.md)** — list and locate devices, check their status, play sounds, activate Lost Mode, and remotely erase them
 - **[Calendar](https://github.com/timlaing/pyicloud/blob/main/docs/services/calendar.md)** — list, create, and remove calendars and events, with support for alarms and invitees
 - **[Contacts](https://github.com/timlaing/pyicloud/blob/main/docs/services/contacts.md)** — retrieve iCloud contacts, contact details, and the account owner’s MeCard and profile photo
-- **[File Storage (Drive)](https://github.com/timlaing/pyicloud/blob/main/docs/services/drive.md)** — browse, download, upload, and manage files and folders in iCloud Drive, with legacy Ubiquity access
+- **[File Storage (Drive)](https://github.com/timlaing/pyicloud/blob/main/docs/services/drive.md)** — browse, download, upload, and manage files and folders in iCloud Drive, with legacy Ubiquity access; CLI downloads verify byte counts and require `--overwrite` to replace existing files
 - **[Photos](https://github.com/timlaing/pyicloud/blob/main/docs/services/photos.md)** — browse albums, download and upload media, synchronize private and shared libraries, and manage photos and albums
 - **[Hide My Email](https://github.com/timlaing/pyicloud/blob/main/docs/services/hidemyemail.md)** — generate, list, update, deactivate, reactivate, and delete private email aliases
 - **[Mail](https://github.com/timlaing/pyicloud/blob/main/docs/services/mail.md)** — experimental support for reading, searching, exporting, and organizing email, managing folders and attachments, composing drafts, and sending messages

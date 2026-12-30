@@ -8,6 +8,7 @@ import typer
 
 from pyicloud.cli.context import (
     CLIAbort,
+    check_download_destination,
     get_state,
     resolve_drive_node,
     service_call,
@@ -116,6 +117,9 @@ def drive_download(
     ctx: typer.Context,
     path: str = typer.Argument(..., help="Drive path to the file."),
     output: Path = typer.Option(..., "--output", help="Destination file path."),
+    overwrite: bool = typer.Option(
+        False, "--overwrite", help="Replace an existing regular file on success."
+    ),
     trash: bool = typer.Option(
         False, "--trash", help="Resolve the path from the trash root."
     ),
@@ -145,8 +149,28 @@ def drive_download(
     node = _resolve_drive_node_or_abort(drive, path, trash=trash)
     if node.type != "file":
         raise CLIAbort("Only files can be downloaded.")
-    response = node.open(stream=True)
-    write_response_to_path(response, output)
+    check_download_destination(output, overwrite=overwrite)
+    is_package = False
+
+    def mark_package() -> None:
+        nonlocal is_package
+        is_package = True
+
+    response = node.open(
+        stream=True,
+        headers={"Accept-Encoding": "identity"},
+        on_package_download=mark_package,
+    )
+    try:
+        # open() can refresh stale zero-byte metadata. Package serialization,
+        # unlike ordinary file content, can differ from the logical node size.
+        expected_size = None if is_package else node.size
+    except BaseException:
+        response.close()
+        raise
+    write_response_to_path(
+        response, output, expected_size=expected_size, overwrite=overwrite
+    )
     if state.json_output:
         state.write_json({"path": str(output), "name": node.name})
         return

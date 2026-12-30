@@ -37,6 +37,7 @@ def test_legacy_empty_node_without_drive_id_remains_readable(size: int | str) ->
     """Legacy cached empty metadata needs no ID, refresh, or content transport."""
     connection = Mock()
     node = DriveNode(connection, {"type": "FILE", "name": "empty", "size": size})
+    assert node.size == 0
     assert node.open().content == b""
     connection.get_node_data.assert_not_called()
     connection.get_file.assert_not_called()
@@ -164,7 +165,7 @@ def test_file_open(pyicloud_service_working: PyiCloudService) -> None:
         assert response.raw
 
 
-@pytest.mark.parametrize("size", [0, "0", 4])
+@pytest.mark.parametrize("size", [0, "0", 4, "4"])
 def test_open_revalidates_cached_empty_file(size: int | str) -> None:
     """A cached empty file can grow before open; its current size decides dispatch."""
     connection = Mock()
@@ -173,6 +174,7 @@ def test_open_revalidates_cached_empty_file(size: int | str) -> None:
     node = DriveNode(connection, data)
     result = node.open(stream=True)
     connection.get_node_data.assert_called_once_with("F", None)
+    assert node.size == int(size)
     if size in (0, "0"):
         assert result.status_code == 200
         assert result.content == b""
@@ -221,6 +223,33 @@ def test_identified_empty_file_refresh_errors_propagate_without_download(
     with pytest.raises(type(error)) as raised:
         node.open()
     assert raised.value is error
+    assert node.data == data
+    connection.get_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "size", [True, False, -1, 0.0, 1.5, "", "-1", "3.5", " 3", "²", "٣", "9" * 5000]
+)
+def test_invalid_drive_size_is_rejected(size: Any) -> None:
+    """Malformed sizes must not be interpreted as valid byte counts."""
+    connection = Mock()
+    node = DriveNode(connection, {"type": "FILE", "size": size})
+    with pytest.raises(PyiCloudAPIResponseException, match="Invalid Drive file size"):
+        _ = node.size
+    with pytest.raises(PyiCloudAPIResponseException, match="Invalid Drive file size"):
+        node.open()
+    connection.get_file.assert_not_called()
+
+
+@pytest.mark.parametrize("size", [False, 0.0, -1, "bad"])
+def test_empty_refresh_rejects_malformed_size(size: Any) -> None:
+    """Do not modify cached metadata when the refreshed size is invalid."""
+    connection = Mock()
+    data = {"drivewsid": "F", "type": "FILE", "size": 0}
+    connection.get_node_data.return_value = {**data, "size": size}
+    node = DriveNode(connection, data)
+    with pytest.raises(PyiCloudAPIResponseException, match="Invalid refreshed"):
+        node.open()
     assert node.data == data
     connection.get_file.assert_not_called()
 

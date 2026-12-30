@@ -27,12 +27,18 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 - Preview Photos sync state through a non-mutating snapshot, without creating
   SQLite journal files. Refuse previews of state with pending WAL changes.
+- `icloud drive download` preserves existing local files by default. Use
+  `--overwrite` to replace a regular file after successful verification.
 
 ### Fixed
 
 - Detect Live Photo companions and unavailable alternate resources from their
   metadata, and distinguish missing from recorded capture and addition dates.
-
+- Verify Drive CLI download status and byte counts before publishing files
+  atomically, preserving existing contents on failed transfers.
+- Report zero-byte Drive files as size `0`, reject invalid size metadata, and
+  revalidate cached empty files through their parent folder when known. Apple
+  can return HTTP 500 for direct file ID metadata requests.
 - Retry sign-in initialization once when Apple responds with HTTP 400 and
   `-900007` before checking the password. Keep the same session and leave
   password and verification code submissions unchanged.
