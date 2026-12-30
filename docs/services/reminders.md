@@ -72,6 +72,19 @@ print(reminder.desc)
 print(reminder.due_date)
 ```
 
+_Fetch one reminder and its linked records:_
+
+```python
+details = reminders.get_details("foo")
+print(details.reminder.title)
+print(details.alarms, details.hashtags, details.attachments, details.recurrence_rules)
+```
+
+`get_details()` batches linked record lookups and includes each alarm's optional
+trigger. The result lists follow the reminder's reference order. As with `get()`,
+a soft-deleted reminder is still returned with its `deleted` flag set. For a
+shared reminder, pass `list_context=shared_list`.
+
 _Create, update, and delete a reminder:_
 
 ```python

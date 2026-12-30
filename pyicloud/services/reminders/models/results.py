@@ -24,6 +24,16 @@ class AlarmWithTrigger(FrozenServiceModel):
     trigger: LocationTrigger | DateTrigger | VehicleTrigger | None = None
 
 
+class ReminderDetails(FrozenServiceModel):
+    """One reminder and its linked records, in the reminder's reference order."""
+
+    reminder: Reminder
+    alarms: list[AlarmWithTrigger]
+    hashtags: list[Hashtag]
+    attachments: list[URLAttachment | ImageAttachment]
+    recurrence_rules: list[RecurrenceRule]
+
+
 class ListRemindersResult(FrozenServiceModel):
     """Complete result of querying reminders including related alarms,
     attachments, and metadata."""

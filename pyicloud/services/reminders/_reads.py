@@ -38,6 +38,7 @@ from .models import (
     RecurrenceRule,
     Reminder,
     ReminderChangeEvent,
+    ReminderDetails,
     RemindersList,
     VehicleTrigger,
 )
@@ -45,6 +46,7 @@ from .models import (
 TRelated = TypeVar("TRelated")  # pylint: disable=invalid-name
 
 _LIST_DISCOVERY_PAGE_SIZE = 200
+_LOOKUP_BATCH = 200
 
 
 @dataclass
@@ -432,6 +434,111 @@ class RemindersReadAPI:
             raise LookupError(f"Reminder not found: {record_name}")
 
         return self._mapper.record_to_reminder(target)
+
+    def get_details(self, reminder_id: str) -> ReminderDetails:
+        """Fetch a reminder, then its children and their alarm triggers."""
+        reminder = self.get(reminder_id)
+        linked_ids = {
+            "Alarm": reminder.alarm_ids,
+            "Hashtag": reminder.hashtag_ids,
+            "Attachment": reminder.attachment_ids,
+            "RecurrenceRule": reminder.recurrence_rule_ids,
+        }
+        linked_records = self._lookup_details_records(
+            (
+                _as_record_name(raw_id, record_type)
+                for record_type, ids in linked_ids.items()
+                for raw_id in ids
+            ),
+            "Lookup reminder children",
+        )
+        alarms = self._map_linked_records(
+            linked_records, reminder.alarm_ids, "Alarm", self._mapper.record_to_alarm
+        )
+        trigger_names = dict.fromkeys(
+            _as_record_name(alarm.trigger_id, "AlarmTrigger")
+            for alarm in alarms
+            if alarm.trigger_id
+        )
+        trigger_records = self._lookup_details_records(
+            trigger_names, "Lookup alarm triggers"
+        )
+        triggers = self._map_linked_records(
+            trigger_records,
+            trigger_names,
+            "AlarmTrigger",
+            self._mapper.record_to_alarm_trigger,
+        )
+        trigger_by_id = {trigger.id: trigger for trigger in triggers}
+        return ReminderDetails(
+            reminder=reminder,
+            alarms=[
+                AlarmWithTrigger(
+                    alarm=alarm,
+                    trigger=(
+                        trigger_by_id.get(
+                            _as_record_name(alarm.trigger_id, "AlarmTrigger")
+                        )
+                        if alarm.trigger_id
+                        else None
+                    ),
+                )
+                for alarm in alarms
+            ],
+            hashtags=self._map_linked_records(
+                linked_records,
+                reminder.hashtag_ids,
+                "Hashtag",
+                self._mapper.record_to_hashtag,
+            ),
+            attachments=self._map_linked_records(
+                linked_records,
+                reminder.attachment_ids,
+                "Attachment",
+                self._mapper.record_to_attachment,
+            ),
+            recurrence_rules=self._map_linked_records(
+                linked_records,
+                reminder.recurrence_rule_ids,
+                "RecurrenceRule",
+                self._mapper.record_to_recurrence_rule,
+            ),
+        )
+
+    def _lookup_details_records(
+        self, record_names: Iterable[str], operation_name: str
+    ) -> dict[str, CKRecord]:
+        """Lookup each distinct record name, validating every CloudKit batch."""
+        names = list(dict.fromkeys(record_names))
+        records: dict[str, CKRecord] = {}
+        for start in range(0, len(names), _LOOKUP_BATCH):
+            response = self._get_raw().lookup(
+                record_names=names[start : start + _LOOKUP_BATCH], zone_id=self._zone_id
+            )
+            _assert_read_success(response.records, operation_name)
+            records.update(
+                (record.recordName, record)
+                for record in response.records
+                if isinstance(record, CKRecord)
+            )
+        return records
+
+    @staticmethod
+    def _map_linked_records(
+        records: dict[str, CKRecord],
+        raw_ids: Iterable[str],
+        record_type: str,
+        mapper: Callable[[CKRecord], TRelated | None],
+    ) -> list[TRelated]:
+        """Map found records in reference order, skipping unsupported rows."""
+        result: list[TRelated] = []
+        for raw_id in raw_ids:
+            record = records.get(_as_record_name(raw_id, record_type))
+            if record is not None and record.recordType == record_type:
+                mapped = mapper(record)
+                if mapped is not None:
+                    result.append(mapped)
+        return result
 
     def _lookup_related_records(
         self,
