@@ -192,8 +192,10 @@ def test_local_io_failure_preserves_existing_file(
 
 def test_short_write_is_rejected() -> None:
     """A local short write cannot be counted as a complete chunk."""
+    response = _response([b"abc"])
+    file_out = Mock(write=Mock(return_value=2))
     with pytest.raises(CLIAbort, match="Incomplete write"):
-        _write_to_file(_response([b"abc"]), Mock(write=Mock(return_value=2)))
+        _write_to_file(response, file_out)
 
 
 def test_close_failure_prevents_publication(download_dir: Path) -> None:
@@ -261,8 +263,9 @@ def test_concurrent_destination_creation_is_not_overwritten(download_dir: Path) 
         yield b"abc"
         output.write_bytes(b"concurrent")
 
+    response = _response(chunks())
     with pytest.raises(CLIAbort, match="already exists"):
-        write_response_to_path(_response(chunks()), output, expected_size=3)
+        write_response_to_path(response, output, expected_size=3)
     assert output.read_bytes() == b"concurrent"
     assert list(download_dir.iterdir()) == [output]
 
@@ -277,10 +280,9 @@ def test_concurrent_symlink_is_rejected_even_on_overwrite(download_dir: Path) ->
         yield b"abc"
         output.symlink_to(referent)
 
+    response = _response(chunks())
     with pytest.raises(CLIAbort, match="not a regular file"):
-        write_response_to_path(
-            _response(chunks()), output, expected_size=3, overwrite=True
-        )
+        write_response_to_path(response, output, expected_size=3, overwrite=True)
     assert output.is_symlink()
     assert referent.read_bytes() == b"keep"
 

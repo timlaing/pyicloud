@@ -226,7 +226,8 @@ def test_empty_file_refresh_uses_parent_inventory(size: int | str, scope: str) -
             "D", zone="Z", stream=True, **kwargs
         )
     else:
-        assert result.status_code == 200 and result.content == b""
+        assert result.status_code == 200
+        assert result.content == b""
         connection.get_file.assert_not_called()
 
 

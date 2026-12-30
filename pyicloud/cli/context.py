@@ -999,29 +999,38 @@ def _write_to_file(
     return written
 
 
-def _download_size(response: Any, expected_size: int | None) -> int:
-    """Validate whole-file response framing and reconcile available byte counts."""
+def _validate_download_framing(response: Any) -> str | None:
+    """Reject partial, encoded, or conflicting HTTP framing; return Content-Length."""
     if response.status_code != 200 or "Content-Range" in response.headers:
         raise CLIAbort("Drive download did not return a complete HTTP 200 response.")
     encoding = response.headers.get("Content-Encoding", "identity")
     if encoding.lower().strip() != "identity":
         raise CLIAbort("Drive download returned an unsupported content encoding.")
-    length = response.headers.get("Content-Length")
+    length: str | None = response.headers.get("Content-Length")
     transfer_encoding = response.headers.get("Transfer-Encoding")
     if transfer_encoding is not None:
         if length is not None:
             raise CLIAbort("Drive download returned conflicting HTTP framing.")
         if transfer_encoding.lower().strip() != "chunked":
             raise CLIAbort("Drive download returned an unsupported transfer encoding.")
+    return length
+
+
+def _parse_content_length(length: str) -> int:
+    """Parse an ASCII decimal Content-Length without accepting overflow."""
+    if not length.isascii() or not length.isdecimal():
+        raise CLIAbort("Drive download returned an invalid Content-Length.")
+    try:
+        return int(length)
+    except ValueError as exc:
+        raise CLIAbort("Drive download returned an invalid Content-Length.") from exc
+
+
+def _download_size(response: Any, expected_size: int | None) -> int:
+    """Validate whole-file response framing and reconcile available byte counts."""
+    length = _validate_download_framing(response)
     if length is not None:
-        if not length.isascii() or not length.isdecimal():
-            raise CLIAbort("Drive download returned an invalid Content-Length.")
-        try:
-            content_size = int(length)
-        except ValueError as exc:
-            raise CLIAbort(
-                "Drive download returned an invalid Content-Length."
-            ) from exc
+        content_size = _parse_content_length(length)
         if expected_size is not None and expected_size != content_size:
             raise CLIAbort("Drive download size disagrees with its metadata.")
         return content_size
