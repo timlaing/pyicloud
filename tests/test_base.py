@@ -335,6 +335,29 @@ def test_cached_session_server_error_is_not_a_cache_miss(
     assert excinfo.value.__cause__ is error
 
 
+def test_unreachable_icloud_does_not_discard_cached_session(
+    pyicloud_service: PyiCloudService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An outage during /validate must not start a new login.
+
+    No answer came back, so the cached session may still be good. Signing in
+    again could make Apple ask for a verification code.
+    """
+    pyicloud_service.session._data = {"session_token": "cached-token"}
+    error = PyiCloudConnectionException("Request failed to iCloud")
+    login = MagicMock()
+    monkeypatch.setattr(
+        pyicloud_service, "_validate_token", MagicMock(side_effect=error)
+    )
+    monkeypatch.setattr(pyicloud_service, "_authenticate", login)
+
+    with pytest.raises(PyiCloudConnectionException) as excinfo:
+        pyicloud_service.authenticate()
+    assert excinfo.value is error
+    login.assert_not_called()
+    assert pyicloud_service.session.data["session_token"] == "cached-token"
+
+
 @pytest.mark.parametrize("status", [500, 502, 503])
 def test_account_login_server_error_is_not_failed_token(
     pyicloud_service: PyiCloudService, status: int

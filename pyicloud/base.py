@@ -480,6 +480,9 @@ class PyiCloudService:
             return False
         try:
             self.data = self._validate_token()
+        except PyiCloudConnectionException:
+            # No answer says nothing about the cached token; let it through as itself.
+            raise
         except PyiCloudAPIResponseException as error:
             # A 5xx from /validate says nothing about the cached token. Reusing
             # it after an outage is preferable to a full reauthentication storm.
