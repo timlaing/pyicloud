@@ -405,7 +405,9 @@ class TestDrive:
         )
         assert text_result.exit_code == 0
         assert text_path.read_bytes() == b"hello"
-        assert "cov-small-drive-text.bin" in _plain_output(text_result)
+        assert "cov-small-drive-text.bin" in _plain_output(text_result).replace(
+            "\n", ""
+        )
 
         json_path = directory / "cov-small-drive-json.bin"
         json_result = _invoke(

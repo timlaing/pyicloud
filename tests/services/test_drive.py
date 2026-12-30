@@ -439,12 +439,14 @@ def test_identified_empty_file_refresh_errors_propagate_without_download(
 def test_invalid_drive_size_is_rejected(size: Any) -> None:
     """Malformed sizes must not be interpreted as valid byte counts."""
     connection = Mock()
-    node = DriveNode(connection, {"type": "FILE", "size": size})
+    node = DriveNode(
+        connection, {"type": "FILE", "docwsid": "D", "zone": "Z", "size": size}
+    )
     with pytest.raises(PyiCloudAPIResponseException, match="Invalid Drive file size"):
         _ = node.size
-    with pytest.raises(PyiCloudAPIResponseException, match="Invalid Drive file size"):
-        node.open()
-    connection.get_file.assert_not_called()
+    # Invalid cached sizes are not treated as empty; open() defers to the transport.
+    assert node.open() is connection.get_file.return_value
+    connection.get_file.assert_called_once_with("D", zone="Z")
 
 
 @pytest.mark.parametrize("size", [False, 0.0, -1, "bad"])

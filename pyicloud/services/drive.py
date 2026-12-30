@@ -807,7 +807,12 @@ class DriveNode:
 
     def _is_empty_file(self) -> bool:
         """Verify identified zero sizes; propagate refresh errors without fallback."""
-        if self.size != 0:
+        raw_size = self.data.get("size")
+        if raw_size != "0" and not (
+            isinstance(raw_size, int)
+            and not isinstance(raw_size, bool)
+            and raw_size == 0
+        ):
             return False
         identifier = self.data.get("drivewsid")
         if identifier is None:
