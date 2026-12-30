@@ -189,7 +189,28 @@ Drive and Photos downloads return an opaque `transfer_token` with their first
 chunk. Supply that token for every nonzero-offset continuation, using the same
 handle and selected version. Starting at offset zero creates a separate transfer;
 it cannot replace another transfer's pinned entity tag. A changed remote version
-is rejected instead of combining chunks from different versions.
+or inconsistent advertised total is rejected instead of combining chunks from
+different representations. Each successful record includes `total_size` (bytes),
+`offset`, `data_base64` and `next_offset`. For binary downloads, `complete: true`
+means that this chunk reaches the end of the representation, not that the
+client has received every preceding byte. Nonzero offsets may be repeated or
+skipped while the corresponding transfer token remains available. To assemble
+a full file, start at zero, follow `next_offset`, decode the Base64 chunks and
+verify that their ranges cover exactly `total_size` bytes before publishing the
+file. Release the token when abandoning the transfer. A size mismatch with
+known ordinary Drive file metadata requires rediscovering the file and starting
+a fresh transfer. Package downloads instead use the serialized representation's
+HTTP size, which can differ from the Drive node size. Continuations request at most
+the remaining bytes of the pinned representation; offsets at or beyond its end
+are rejected rather than requesting an invalid range.
+
+Incomplete downloads still require a strong HTTP entity tag. Some Drive content
+servers return valid byte ranges but no such tag, so the first incomplete chunk
+fails with `download_requires_strong_etag`. If the complete resource fits in the
+128 KiB per-call limit, request it from offset zero with a sufficient `max_bytes`
+value instead. Larger resources without a strong tag cannot currently be resumed
+through these tools; a Drive metadata revision or a byte count alone does not
+prove that separate HTTP responses contain the same version.
 
 This Mail slice adds explicitly configured SDK mailbox/message metadata and
 field-aware searches. Body/all search and untrusted MIME reads require an
