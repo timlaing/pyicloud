@@ -16,6 +16,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   to download-token discovery as well as file transfer. Reject malformed
   download token metadata without issuing a content request.
 
+- Pin the total byte length and strong entity tag (when present) of MCP Drive
+  and Photos downloads, reject contradictory ranges and known file lengths,
+  clamp resumed ranges to the remaining bytes, and return `total_size` so
+  clients can verify full-file assembly.
+
 ## [2026.12.6] - 2026-12-29
 
 ### Changed

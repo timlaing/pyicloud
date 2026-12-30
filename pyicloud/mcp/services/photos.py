@@ -76,7 +76,12 @@ def register(
             max_bytes: int = 65536,
             transfer_token: str = "",
         ) -> CallToolResult:
-            """Download a discovered Apple asset version, never an arbitrary URL."""
+            """Return bounded Base64 ranges with total_size and next_offset.
+
+            Start at zero; nonzero offsets require a strong-entity-tag-bound
+            token. Complete indicates EOF, not proof that earlier bytes were
+            received.
+            """
             return tool_result(
                 await content.file(
                     "photos", handle, offset, max_bytes, version, transfer_token

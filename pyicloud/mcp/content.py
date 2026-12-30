@@ -24,13 +24,14 @@ from .reads import ReadResult, bounded_result
 
 @dataclass
 class DownloadState:
-    """Bind resumed chunks to a strong ETag from the selected resource."""
+    """Bind resumed chunks to the selected representation and its total length."""
 
     resource: Any
     etag: str | None = None
     active: bool = False
     binding: str = ""
     touched: float = field(default_factory=time.monotonic)
+    total_size: int | None = None
 
 
 def clipped_text(value: str, maximum: int) -> tuple[str, bool]:
@@ -65,18 +66,59 @@ def resource_url(value: str | None) -> str:
     return value or ""
 
 
-def _partial_range(response: Any, offset: int, data: bytes) -> tuple[bool, int | None]:
-    """Validate exact resumed range geometry before accepting any download bytes."""
-    matched = re.fullmatch(
-        r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", "")
-    )
+def _partial_range(response: Any, offset: int, data: bytes) -> int:
+    """Validate range geometry and return the advertised representation length."""
+    header = response.headers.get("Content-Range")
+    if not isinstance(header, str):
+        raise ToolFailure("invalid_download_range")
+    matched = re.fullmatch(r"bytes (\d{1,19})-(\d{1,19})/(\d{1,19})", header, re.ASCII)
     if matched is None:
         raise ToolFailure("invalid_download_range")
     first, last, total = map(int, matched.groups())
-    if first != offset or last - first + 1 != len(data) or last >= total or not data:
+    if (
+        first != offset
+        or last - first + 1 != len(data)
+        or last >= total
+        or total > 2**63
+        or not data
+    ):
         raise ToolFailure("invalid_download_range")
-    complete = last + 1 == total
-    return complete, None if complete else last + 1
+    return total
+
+
+def _known_drive_size(resource: DriveNode) -> int | None:
+    """Use only a valid ordinary-file byte count, not coerced or absent metadata."""
+    value = resource.data.get("size")
+    if isinstance(value, str) and re.fullmatch(r"\d{1,19}", value, re.ASCII):
+        value = int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**63:
+        return value
+    return None
+
+
+def _strong_etag(etag: Any) -> str | None:
+    """Accept only a syntactically valid strong HTTP entity tag."""
+    if isinstance(etag, str) and re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', etag):
+        return etag
+    return None
+
+
+def _response_total(response: Any, offset: int, data: bytes) -> int:
+    """Reject contradictory framing before exposing any bytes to the caller."""
+    if response.status_code != 206 and (response.status_code != 200 or offset != 0):
+        raise ToolFailure("download_rejected")
+    length = response.headers.get("Content-Length")
+    if length is not None and (
+        not isinstance(length, str)
+        or re.fullmatch(r"\d{1,19}", length, re.ASCII) is None
+        or int(length) != len(data)
+    ):
+        raise ToolFailure("invalid_download_size")
+    if response.status_code == 200:
+        if "Content-Range" in response.headers:
+            raise ToolFailure("invalid_download_range")
+        return len(data)
+    return _partial_range(response, offset, data)
 
 
 def _download_bytes(response: Any, maximum: int) -> bytes:
@@ -90,27 +132,34 @@ def _download_bytes(response: Any, maximum: int) -> bytes:
 
 
 def download_chunk(
-    state: DownloadState, response: Any, offset: int, maximum: int, filename: str
+    state: DownloadState,
+    response: Any,
+    offset: int,
+    maximum: int,
+    filename: str,
+    *,
+    expected_size: int | None = None,
 ) -> ReadResult:
-    """Validate byte ranges and version identity before returning an assembly chunk."""
+    """Validate representation size and version before returning a bounded range."""
     try:
         data = _download_bytes(response, maximum)
-        if response.status_code == 200 and offset == 0:
-            complete, next_offset = True, None
-        elif response.status_code == 206:
-            complete, next_offset = _partial_range(response, offset, data)
-        else:
-            raise ToolFailure("download_rejected")
+        total = _response_total(response, offset, data)
         etag = response.headers.get("ETag")
         if state.etag is not None and etag != state.etag:
             raise ToolFailure("stale_download")
-        if not complete:
-            if (
-                not isinstance(etag, str)
-                or re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', etag) is None
-            ):
-                raise ToolFailure("download_requires_strong_etag")
-            state.etag = etag
+        if state.total_size is not None and total != state.total_size:
+            raise ToolFailure("stale_download")
+        if expected_size is not None and total != expected_size:
+            raise ToolFailure("invalid_download_size")
+        # Range access can skip earlier bytes; completeness refers to EOF only.
+        complete = offset + len(data) == total
+        next_offset = None if complete else offset + len(data)
+        strong_etag = _strong_etag(etag)
+        if not complete and strong_etag is None:
+            raise ToolFailure("download_requires_strong_etag")
+        if strong_etag is not None:
+            state.etag = strong_etag
+        state.total_size = total
         state.active = not complete
         state.touched = time.monotonic()
         return bounded_result(
@@ -120,6 +169,7 @@ def download_chunk(
                     "offset": offset,
                     "data_base64": base64.b64encode(data).decode("ascii"),
                     "next_offset": next_offset,
+                    "total_size": total,
                 }
             ],
             1,
@@ -243,24 +293,28 @@ class ContentReads:
                 and resource._is_empty_file()  # pylint: disable=protected-access
             ):
                 result = self._empty_download(resource, offset)
-                token, _state = self._transfer_state(
+                token, state = self._transfer_state(
                     f"{service}:{handle}:{version}", resource, offset, transfer_token
                 )
+                state.total_size = 0
                 result.records[0]["transfer_token"] = token
                 return result
             binding = f"{service}:{handle}:{version}"
             token, state = self._transfer_state(
                 binding, resource, offset, transfer_token
             )
-            if offset and state.etag is None:
-                raise ToolFailure("download_requires_strong_etag")
-            headers = {"Range": f"bytes={offset}-{offset + maximum - 1}"}
-            if state.etag:
-                headers["If-Match"] = state.etag
-            filename, response = self._open_download(
-                client, service, resource, version, headers, maximum, previous
+            chunk_limit, headers = self._download_range(state, offset, maximum)
+            filename, response, expected_size = self._open_download(
+                client, service, resource, version, headers, chunk_limit, previous
             )
-            result = download_chunk(state, response, offset, maximum, filename)
+            result = download_chunk(
+                state,
+                response,
+                offset,
+                chunk_limit,
+                filename,
+                expected_size=expected_size,
+            )
             result.records[0]["transfer_token"] = token
             return result
 
@@ -278,10 +332,30 @@ class ContentReads:
                     "offset": 0,
                     "data_base64": "",
                     "next_offset": None,
+                    "total_size": 0,
                 }
             ],
             1,
         )
+
+    @staticmethod
+    def _download_range(
+        state: DownloadState, offset: int, maximum: int
+    ) -> tuple[int, dict[str, str]]:
+        """Bound a continuation to the pinned representation and strong ETag."""
+        if offset and state.etag is None:
+            raise ToolFailure("download_requires_strong_etag")
+        # Some content servers ignore a range extending past EOF. Once the
+        # representation length is pinned, never request more than remains.
+        end = offset + maximum - 1
+        if state.total_size is not None:
+            end = min(end, state.total_size - 1)
+        if end < offset:
+            raise ToolFailure("invalid_download_range")
+        headers = {"Range": f"bytes={offset}-{end}"}
+        if state.etag:
+            headers["If-Match"] = state.etag
+        return end - offset + 1, headers
 
     def _transfer_state(
         self, binding: str, resource: Any, offset: int, token: str
@@ -432,7 +506,7 @@ class ContentReads:
         headers: dict[str, str],
         maximum: int,
         previous: dict[BoundedAdapter, float | None],
-    ) -> tuple[str, Any]:
+    ) -> tuple[str, Any, int | None]:
         """Use only discovered resources with the existing no-redirect range policy."""
         limits: dict[BoundedAdapter, int] = {}
 
@@ -462,19 +536,34 @@ class ContentReads:
         version: str,
         headers: dict[str, str],
         limit: Callable[[Any, str | None], str],
-    ) -> tuple[str, Any]:
+    ) -> tuple[str, Any, int | None]:
         """Apply the transport cap only to content, never token-discovery metadata."""
+        expected_size = None
         if service == "drive":
             filename = text(resource.name)
             session = (
                 resource.connection.session if isinstance(resource, DriveNode) else None
+            )
+            package = False
+
+            def mark_package() -> None:
+                nonlocal package
+                package = True
+
+            options = (
+                {"on_package_download": mark_package}
+                if isinstance(resource, DriveNode)
+                else {}
             )
             response = resource.open(
                 stream=True,
                 headers=headers,
                 allow_redirects=False,
                 download_url_validator=lambda value: limit(session, value),
+                **options,
             )
+            if isinstance(resource, DriveNode) and not package:
+                expected_size = _known_drive_size(resource)
         else:
             filename = text(resource.filename)
             if type(resource) in {PhotoAsset}:
@@ -488,4 +577,4 @@ class ContentReads:
             response = client.session.get(
                 url, stream=True, headers=headers, allow_redirects=False
             )
-        return filename, response
+        return filename, response, expected_size

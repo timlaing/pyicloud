@@ -126,9 +126,14 @@ class DriveService(BaseService):
         zone: str = CLOUD_DOCS_ZONE,
         *,
         owner_record_name: str | None = None,
+        on_package_download: Callable[[], None] | None = None,
         **kwargs: Any,
     ) -> Response:
-        """Returns iCloud Drive file."""
+        """Return the raw download response for a Drive file.
+
+        If supplied, `on_package_download` runs before downloading via a package
+        token, whose serialized byte length can differ from the node's size.
+        """
         file_params: dict[str, Any] = dict(self.params)
         file_params.update({"document_id": file_id})
         # Shared-folder documents live in the owner's zone. The caller's dsid
@@ -165,6 +170,8 @@ class DriveService(BaseService):
         package_url = _download_token_url(response_json.get("package_token"))
         if package_url is not None:
             url = validator(package_url) if validator else package_url
+            if on_package_download is not None:
+                on_package_download()
             return self.session.get(url, params=self.params, **kwargs)
         raise KeyError("'data_token' nor 'package_token'")
 

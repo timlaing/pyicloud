@@ -87,6 +87,8 @@ async def test_real_zero_byte_drive_node_never_opens_transport(size: int | str) 
     result = await tools.file("drive", handle, 0, 4)
     assert result.error is None
     assert result.records[0]["data_base64"] == ""
+    assert result.records[0]["total_size"] == 0
+    assert result.complete
     client.drive.get_file.assert_not_called()
     client.drive.get_node_data.assert_called_once_with("F", None)
     assert (await tools.file("drive", handle, 1, 4)).error == "invalid_download_range"
@@ -114,6 +116,8 @@ async def test_cached_empty_drive_file_can_grow_before_download(
     result = await tools.file("drive", handle, 0, 4)
     assert result.error is None
     assert result.records[0]["data_base64"] == "ZGF0YQ=="
+    assert result.records[0]["total_size"] == 4
+    assert result.complete
     client.drive.get_node_data.assert_called_once_with("F", None)
     client.drive.get_file.assert_called_once()
 
