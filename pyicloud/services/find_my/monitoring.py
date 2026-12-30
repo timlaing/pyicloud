@@ -114,6 +114,10 @@ class MonitoringThreadManager:
         """Start the monitor; the caller holds ``_thread_lock``."""
         if self._thread is not None and not self._thread.stopped():
             return
+        # A callback may stop its own monitor without an external join. Retain
+        # only threads that still need to finish before starting a replacement.
+        with self._stopping_lock:
+            self._stopping = {thread for thread in self._stopping if thread.is_alive()}
         self._thread = MonitoringThread(
             interval=interval,
             callback=self._callback,
@@ -140,31 +144,37 @@ class MonitoringThreadManager:
             self._start_locked(self._interval)
 
     def stop(self) -> None:
-        """Stop the monitor thread until an explicit :meth:`start`."""
+        """Stop until an explicit :meth:`start`, without joining a callback caller."""
         if self._interval is None:
             return
 
         with self._thread_lock:
             self._stopped_by_caller = True
-        self._stop_thread()
+        self._stop_thread(stop_current=True)
 
-    def _stop_thread(self) -> None:
-        """Detach, stop and join the monitor without holding the thread lock."""
+    def _stop_thread(self, *, stop_current: bool = False) -> None:
+        """Detach and stop monitors; join only from outside a monitor callback."""
         if self._interval is None:
             return
 
         current = threading.current_thread()
+        in_monitor = isinstance(current, MonitoringThread)
         with self._thread_lock:
             thread = self._thread
             if thread is not None:
-                if thread is current:
+                if thread is current and not stop_current:
+                    # A refresh originating in its own callback needs no pause.
                     return
                 self._thread = None
                 with self._stopping_lock:
                     self._stopping.add(thread)
         with self._stopping_lock:
-            stopping = [item for item in self._stopping if item is not current]
-        if isinstance(current, MonitoringThread):
+            stopping = [
+                item
+                for item in self._stopping
+                if item is not current or (stop_current and in_monitor)
+            ]
+        if in_monitor:
             # A monitor callback must never join another monitor: two callbacks
             # could otherwise wait on each other.
             for item in stopping:

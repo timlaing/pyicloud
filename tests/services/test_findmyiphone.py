@@ -20,7 +20,10 @@ from pyicloud.exceptions import (
     PyiCloudServiceUnavailable,
 )
 from pyicloud.services.find_my import AppleDevice, FindMyiPhoneServiceManager
-from pyicloud.services.find_my.monitoring import MonitoringThread
+from pyicloud.services.find_my.monitoring import (
+    MonitoringThread,
+    MonitoringThreadManager,
+)
 from tests.const.const_findmyiphone import FMI_FAMILY_WORKING
 
 
@@ -29,6 +32,14 @@ class _RealThread(threading.Thread):
 
     def __init__(self, action: Callable[[], None]) -> None:
         super().__init__(target=action, daemon=True)
+
+
+class _RealMonitoringThread(MonitoringThread):
+    """Use the real thread lifecycle for targeted concurrency regressions."""
+
+    start = threading.Thread.start
+    join = threading.Thread.join
+    is_alive = threading.Thread.is_alive
 
 
 def test_devices(pyicloud_service_working: PyiCloudService) -> None:
@@ -1772,6 +1783,7 @@ def test_monitor_callback_requests_stop_without_joining() -> None:
 
     other.request_stop.assert_called_once_with()
     other.stop.assert_not_called()
+    assert callback_thread._stop_event.is_set()
 
 
 def test_external_stop_joins_monitors_detached_during_the_join() -> None:
@@ -1882,15 +1894,123 @@ def test_stop_monitor_without_a_thread_then_start_restarts() -> None:
     mock_start.assert_called_once_with()
 
 
-def test_stop_monitor_from_the_monitor_thread_returns_without_joining() -> None:
-    """The monitor thread cannot stop or join itself."""
-    with patch.object(FindMyiPhoneServiceManager, "_refresh_client_with_reauth"):
-        manager = _make_manager(refresh_interval=30)
-    manager.monitor._thread = threading.current_thread()  # type: ignore[assignment]
+def test_monitor_callback_stops_its_own_thread() -> None:
+    """An explicit stop from the callback ends the actual monitoring loop."""
+    callback_returned = threading.Event()
+    calls: list[bool] = []
 
-    manager.monitor.stop()
+    def callback(locate: bool) -> None:
+        calls.append(locate)
+        manager.stop()
+        callback_returned.set()
 
-    assert manager.monitor._thread is threading.current_thread()
+    manager = MonitoringThreadManager(interval=30, callback=callback)
+    monitor = _RealMonitoringThread(interval=0.01, callback=callback)
+    manager._thread = monitor
+    monitor.start()
+    try:
+        assert callback_returned.wait(0.5)
+        monitor.join(0.5)
+        assert not monitor.is_alive()
+        assert calls == [False]
+        assert manager.stopped()
+        manager.resume()
+        assert manager._thread is None
+        manager.start()
+        assert manager.is_running()
+        assert manager._thread is not monitor
+        assert monitor not in manager._stopping
+    finally:
+        monitor.request_stop()
+        monitor.join(0.5)
+        manager.stop()
+
+
+def test_monitor_callback_pause_and_resume_preserve_its_thread() -> None:
+    """Internal refresh from a running callback is not an explicit stop."""
+    manager = MonitoringThreadManager(interval=30, callback=lambda locate: None)
+    manager.start()
+    monitor = manager._thread
+    assert monitor is not None
+    try:
+        with patch.object(threading, "current_thread", return_value=monitor):
+            manager.pause()
+            manager.resume()
+        assert manager._thread is monitor
+        assert not monitor._stop_event.is_set()
+        assert manager.is_running()
+    finally:
+        manager.stop()
+
+
+def test_restart_tracks_a_self_stopping_monitor_until_it_exits() -> None:
+    """An explicit start may replace a stopping thread without losing its join."""
+    manager = MonitoringThreadManager(interval=30, callback=lambda locate: None)
+    manager.start()
+    monitor = manager._thread
+    assert monitor is not None
+    try:
+        with patch.object(threading, "current_thread", return_value=monitor):
+            manager.stop()
+        assert monitor._stop_event.is_set()
+        assert monitor.is_alive()
+        assert manager._thread is None
+        assert monitor in manager._stopping
+        manager.start()
+        assert manager._thread is not monitor
+        assert monitor in manager._stopping
+        manager.stop()
+        assert not monitor.is_alive()
+        assert not manager._stopping
+    finally:
+        manager.stop()
+
+
+def test_external_stop_joins_a_self_stopping_callback() -> None:
+    """An external stop must wait while a self-stopping callback still runs."""
+    callback_stopped = threading.Event()
+    release = threading.Event()
+    joining = threading.Event()
+    returned = threading.Event()
+
+    def callback(_locate: bool) -> None:
+        manager.stop()
+        callback_stopped.set()
+        release.wait(1)
+
+    def external_stop() -> None:
+        manager.stop()
+        returned.set()
+
+    manager = MonitoringThreadManager(interval=30, callback=callback)
+    monitor = _RealMonitoringThread(interval=0.01, callback=callback)
+    manager._thread = monitor
+    join = monitor.join
+
+    def observe_join(timeout: float | None = None) -> None:
+        joining.set()
+        join(timeout)
+
+    stopper = _RealThread(external_stop)
+    monitor.start()
+    try:
+        assert callback_stopped.wait(0.5)
+        with patch.object(monitor, "join", side_effect=observe_join):
+            stopper.start()
+            assert joining.wait(0.5)
+            assert not returned.is_set()
+            release.set()
+            stopper.join(0.5)
+        assert returned.is_set()
+        assert not monitor.is_alive()
+        assert not manager._stopping
+    finally:
+        release.set()
+        monitor.request_stop()
+        monitor.join(0.5)
+        if stopper.ident is not None:
+            stopper.join(0.5)
+        manager.stop()
 
 
 def test_refresh_without_interval_does_not_create_a_thread() -> None:
