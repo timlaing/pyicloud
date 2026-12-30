@@ -105,8 +105,11 @@ for photo in favorites.photos_between(date(2025, 6, 1), date(2025, 9, 1)):
 `--auto-delete`, and `--keep-icloud-recent-days`.
 
 Live Photo companion resources can be recognized even when their file type
-is missing. The Python asset properties `recorded_asset_date` and
-`recorded_added_date` return `None` when their timestamps are unavailable.
+is missing. The Python asset properties `has_live_photo_components` and
+`has_unarchived_components` report companion video metadata and alternate
+originals or adjustment sidecars indicated by the master record. The
+`recorded_asset_date` and `recorded_added_date` properties return `None` when
+their timestamps are unavailable.
 
 ## Migrating from `icloud_photos_downloader`
 
