@@ -763,19 +763,30 @@ class DriveNode:
             self.data["docwsid"], zone=self.data["zone"], **kwargs
         )
 
+    def _get_refreshed_node_data(
+        self, drivewsid: str, share_id: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Fetch refreshed node data, turning an empty API list into a clean error."""
+        try:
+            return self.connection.get_node_data(drivewsid, share_id)
+        except IndexError as exc:
+            raise PyiCloudAPIResponseException(
+                _INVALID_REFRESHED_FILE_METADATA
+            ) from exc
+
     def _refresh_empty_file_metadata(self, identifier: str) -> dict[str, Any]:
         """Resolve the same file from a fresh parent inventory when available."""
         parent_id = self.data.get("parentId")
         share_id = self.data.get("shareID")
         if parent_id is None:
             # Preserve the direct lookup for legacy nodes without a known parent.
-            return self.connection.get_node_data(identifier, share_id)
+            return self._get_refreshed_node_data(identifier, share_id)
         if not isinstance(parent_id, str) or not parent_id or parent_id == identifier:
             raise PyiCloudAPIResponseException(_INVALID_REFRESHED_FILE_METADATA)
 
         # retrieveItemDetailsInFolders accepts the parent folder's ID.
         # Direct requests for file IDs can return HTTP 500 even for valid files.
-        parent = self.connection.get_node_data(parent_id, share_id)
+        parent = self._get_refreshed_node_data(parent_id, share_id)
         if (
             not isinstance(parent, dict)
             or parent.get("drivewsid") != parent_id

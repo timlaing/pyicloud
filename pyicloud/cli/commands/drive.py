@@ -28,6 +28,7 @@ from pyicloud.cli.options import (
     store_command_options,
 )
 from pyicloud.cli.output import console_table
+from pyicloud.exceptions import PyiCloudAPIResponseException, is_server_error
 from pyicloud.services.drive import DriveNode, DriveService
 
 app = typer.Typer(help="Browse and download iCloud Drive files.")
@@ -156,18 +157,23 @@ def drive_download(
         nonlocal is_package
         is_package = True
 
-    response = node.open(
-        stream=True,
-        headers={"Accept-Encoding": "identity"},
-        on_package_download=mark_package,
-    )
     try:
-        # open() can refresh stale zero-byte metadata. Package serialization,
-        # unlike ordinary file content, can differ from the logical node size.
-        expected_size = None if is_package else node.size
-    except BaseException:
-        response.close()
-        raise
+        response = node.open(
+            stream=True,
+            headers={"Accept-Encoding": "identity"},
+            on_package_download=mark_package,
+        )
+        try:
+            # open() can refresh stale zero-byte metadata. Package serialization,
+            # unlike ordinary file content, can differ from the logical node size.
+            expected_size = None if is_package else node.size
+        except BaseException:
+            response.close()
+            raise
+    except PyiCloudAPIResponseException as exc:
+        if is_server_error(exc):
+            raise
+        raise CLIAbort(str(exc)) from exc
     write_response_to_path(
         response, output, expected_size=expected_size, overwrite=overwrite
     )

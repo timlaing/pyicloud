@@ -317,6 +317,21 @@ def test_empty_folder_refresh_rejects_invalid_or_retargeted_metadata(case: str) 
     connection.get_file.assert_not_called()
 
 
+@pytest.mark.parametrize("parent_id", [None, "P"])
+def test_empty_refresh_converts_empty_api_response(parent_id: str | None) -> None:
+    """An empty inventory response raises the documented API exception."""
+    connection = Mock()
+    data: dict[str, Any] = {"drivewsid": "F", "type": "FILE", "size": 0}
+    if parent_id is not None:
+        data["parentId"] = parent_id
+    connection.get_node_data.side_effect = IndexError("list index out of range")
+    node = DriveNode(connection, data)
+    with pytest.raises(PyiCloudAPIResponseException, match="Invalid refreshed"):
+        node.open()
+    connection.get_node_data.assert_called_once_with(parent_id or "F", None)
+    connection.get_file.assert_not_called()
+
+
 @pytest.mark.parametrize("parent_id", ["", False, "F", {}])
 def test_empty_refresh_rejects_invalid_parent_id(parent_id: Any) -> None:
     """Never use invalid parent metadata as a request target."""

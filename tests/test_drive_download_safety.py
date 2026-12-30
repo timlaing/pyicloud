@@ -15,6 +15,7 @@ from requests.exceptions import ChunkedEncodingError
 from requests.structures import CaseInsensitiveDict
 
 from pyicloud.cli.context import CLIAbort, _write_to_file, write_response_to_path
+from pyicloud.exceptions import PyiCloudAPIResponseException
 from pyicloud.services.drive import DriveNode
 from tests.test_cmdline import TEST_ROOT, FakeAPI, _invoke
 
@@ -356,6 +357,53 @@ def test_cli_closes_response_if_size_lookup_fails(download_dir: Path) -> None:
             api, "drive", "download", "/report.txt", "--output", str(output)
         )
     assert result.exit_code != 0
+    response.close.assert_called_once_with()
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("reason", "code", "abort"),
+    [
+        ("Invalid Drive file size", None, True),
+        ("Invalid refreshed Drive file metadata", None, True),
+        ("Apple outage", 503, False),
+    ],
+)
+def test_cli_open_api_errors_report_cleanly(
+    download_dir: Path, reason: str, code: int | None, abort: bool
+) -> None:
+    """Non-5xx metadata errors become CLIAbort; 5xx keeps the outage hint path."""
+    api = FakeAPI()
+    output = download_dir / "file.bin"
+    error = PyiCloudAPIResponseException(reason, code)
+    with patch.object(api.drive.root["report.txt"], "open", side_effect=error):
+        result = _invoke(
+            api, "drive", "download", "/report.txt", "--output", str(output)
+        )
+    expected = CLIAbort if abort else PyiCloudAPIResponseException
+    assert isinstance(result.exception, expected)
+    assert reason in str(result.exception)
+    assert not output.exists()
+
+
+def test_cli_invalid_size_closes_response_and_aborts(download_dir: Path) -> None:
+    """Invalid size metadata closes the open response and raises CLIAbort."""
+    api = FakeAPI()
+    node = api.drive.root["report.txt"]
+    output = download_dir / "file.bin"
+    response = _response([b"abc"])
+    with (
+        patch.object(node, "open", return_value=response),
+        patch.object(
+            type(node), "size", new_callable=PropertyMock, create=True
+        ) as size,
+    ):
+        size.side_effect = PyiCloudAPIResponseException("Invalid Drive file size")
+        result = _invoke(
+            api, "drive", "download", "/report.txt", "--output", str(output)
+        )
+    assert isinstance(result.exception, CLIAbort)
+    assert "Invalid Drive file size" in str(result.exception)
     response.close.assert_called_once_with()
     assert not output.exists()
 
