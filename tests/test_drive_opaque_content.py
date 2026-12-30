@@ -109,7 +109,8 @@ def test_successful_file_body_is_not_consumed_or_interpreted(
     assert metadata["timeout"] == (3, 10)
     assert content["stream"] is True
     assert content["timeout"] == (3, 10)
-    assert "opaque_content" not in metadata and "opaque_content" not in content
+    assert "opaque_content" not in metadata
+    assert "opaque_content" not in content
 
 
 @pytest.mark.parametrize("status", [200, 206])
@@ -143,11 +144,12 @@ def test_token_discovery_retains_json_control_plane_error_handling(
 ) -> None:
     """An API error in discovery is not mistaken for user file contents."""
     token = _token({"errorReason": "token unavailable", "errorCode": "ACCESS_DENIED"})
-    with (
-        patch("requests.Session.request", return_value=token) as transport,
-        pytest.raises(PyiCloudAPIResponseException, match="token unavailable") as exc,
-    ):
-        _drive(session).get_file("file", stream=True)
+    with patch("requests.Session.request", return_value=token) as transport:
+        drive = _drive(session)
+        with pytest.raises(
+            PyiCloudAPIResponseException, match="token unavailable"
+        ) as exc:
+            drive.get_file("file", stream=True)
     assert exc.value.code == "ACCESS_DENIED"
     transport.assert_called_once()
 
@@ -186,13 +188,12 @@ def test_opaque_download_does_not_bypass_http_or_auth_errors(
 ) -> None:
     """Opaque means no JSON decoding on success, never bypass HTTP error handling."""
     response = _response(payload, mime=mime, status=status)
-    with (
-        patch(
-            "requests.Session.request", side_effect=[_token(TOKEN), response]
-        ) as transport,
-        pytest.raises(expected),
-    ):
-        _drive(session).get_file("file", stream=True)
+    with patch(
+        "requests.Session.request", side_effect=[_token(TOKEN), response]
+    ) as transport:
+        drive = _drive(session)
+        with pytest.raises(expected):
+            drive.get_file("file", stream=True)
     assert transport.call_count == 2
 
 
@@ -236,13 +237,12 @@ def test_no_redirect_content_response_is_not_changed(
 
 def test_request_failure_remains_normalized(session: PyiCloudSession) -> None:
     """Opaque downloads still classify connection failures normally."""
-    with (
-        patch(
-            "requests.Session.request", side_effect=[_token(TOKEN), Timeout("offline")]
-        ),
-        pytest.raises(PyiCloudConnectionException),
+    with patch(
+        "requests.Session.request", side_effect=[_token(TOKEN), Timeout("offline")]
     ):
-        _drive(session).get_file("file", stream=True)
+        drive = _drive(session)
+        with pytest.raises(PyiCloudConnectionException):
+            drive.get_file("file", stream=True)
 
 
 @pytest.mark.parametrize(
@@ -268,27 +268,25 @@ def test_malformed_token_never_dispatches_a_content_request(
     session: PyiCloudSession, payload: Any
 ) -> None:
     """A malformed token response cannot cause an arbitrary follow-up request."""
-    with (
-        patch("requests.Session.request", return_value=_token(payload)) as transport,
-        pytest.raises(
+    with patch("requests.Session.request", return_value=_token(payload)) as transport:
+        drive = _drive(session)
+        with pytest.raises(
             PyiCloudAPIResponseException, match="Invalid Drive download token metadata"
-        ),
-    ):
-        _drive(session).get_file("file", stream=True)
+        ):
+            drive.get_file("file", stream=True)
     transport.assert_called_once()
 
 
 def test_invalid_token_json_does_not_dispatch_content(session: PyiCloudSession) -> None:
     """Normalize invalid token JSON without leaking the body into an error."""
-    with (
-        patch(
-            "requests.Session.request", return_value=_response(b"bad token body")
-        ) as transport,
-        pytest.raises(
+    with patch(
+        "requests.Session.request", return_value=_response(b"bad token body")
+    ) as transport:
+        drive = _drive(session)
+        with pytest.raises(
             PyiCloudAPIResponseException, match="Invalid Drive download token metadata"
-        ),
-    ):
-        _drive(session).get_file("file", stream=True)
+        ):
+            drive.get_file("file", stream=True)
     transport.assert_called_once()
 
 
@@ -368,10 +366,9 @@ def test_opaque_download_preserves_mcp_bounded_adapter_and_validator(
 
     metadata = _response(json.dumps(TOKEN).encode(), buffered=True)
     response = _response(payload + b"x", buffered=True)
-    with (
-        patch("requests.adapters.HTTPAdapter.send", side_effect=[metadata, response]),
-        pytest.raises(ToolFailure, match="response_too_large"),
-    ):
-        _drive(session).get_file(
-            "file", stream=True, allow_redirects=False, download_url_validator=limit
-        )
+    with patch("requests.adapters.HTTPAdapter.send", side_effect=[metadata, response]):
+        drive = _drive(session)
+        with pytest.raises(ToolFailure, match="response_too_large"):
+            drive.get_file(
+                "file", stream=True, allow_redirects=False, download_url_validator=limit
+            )
