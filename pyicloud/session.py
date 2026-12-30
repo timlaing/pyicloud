@@ -260,11 +260,14 @@ class PyiCloudSession(requests.Session):
         verify: Any = None,
         cert: Any = None,
         json: Any = None,
+        *,
+        opaque_content: bool = False,
     ) -> Response:
-        """Dispatch a request through the normalized session request pipeline."""
+        """Dispatch a normalized request; optionally leave successful content opaque."""
         return self._request(
             cast(str, method),
             cast(str, url),
+            opaque_content=opaque_content,
             params=params,
             data=data,
             headers=headers,
@@ -350,6 +353,8 @@ class PyiCloudSession(requests.Session):
         self,
         method: str,
         url: str,
+        *,
+        opaque_content: bool = False,
         **kwargs: Any,
     ) -> Response:
         """Request method."""
@@ -405,6 +410,12 @@ class PyiCloudSession(requests.Session):
                 )
 
             response.raise_for_status()
+
+            # An opaque file may be JSON and contain keys such as "error".
+            # Do not consume file bodies or interpret them as API errors once
+            # failing statuses have been handled above.
+            if opaque_content:
+                return response
 
             if not self._is_json_response(response):
                 return response

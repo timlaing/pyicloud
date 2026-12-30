@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
+## [Unreleased]
+
+### Fixed
+
+- Treat successful Drive download responses as opaque file data instead of
+  parsing JSON file contents as iCloud service errors or prematurely consuming
+  streamed bodies. Preserve HTTP error handling and pass the supplied timeout
+  to download-token discovery as well as file transfer. Reject malformed
+  download token metadata without issuing a content request.
+
 ## [2026.12.6] - 2026-12-29
 
 ### Changed

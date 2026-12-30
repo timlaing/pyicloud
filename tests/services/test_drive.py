@@ -260,7 +260,9 @@ def test_get_file(pyicloud_service_working: PyiCloudService) -> None:
             drive._document_root + f"/ws/{CLOUD_DOCS_ZONE}/download/by_id",
             params={**drive.params, "document_id": "file_id"},
         )
-        mock_get.assert_any_call("https://example.com/file", params=drive.params)
+        mock_get.assert_any_call(
+            "https://example.com/file", params=drive.params, opaque_content=True
+        )
 
 
 def test_create_folders(pyicloud_service_working: PyiCloudService) -> None:

@@ -9,7 +9,7 @@ import os
 from re import Match, search
 import time
 from typing import IO, Any, cast
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import uuid
 
 from requests import Response
@@ -36,6 +36,36 @@ NODE_ROOT: str = "root"
 NODE_TRASH: str = "TRASH_ROOT"
 CLOUD_DOCS_ZONE_ID_ROOT: str = f"FOLDER::{CLOUD_DOCS_ZONE}::{NODE_ROOT}"
 CLOUD_DOCS_ZONE_ID_TRASH: str = f"FOLDER::{CLOUD_DOCS_ZONE}::{NODE_TRASH}"
+
+
+_INVALID_DOWNLOAD_TOKEN = "Invalid Drive download token metadata"
+
+
+def _download_token_url(token: Any) -> str | None:
+    """Check a token's URL without changing the existing origin/redirect policy."""
+    if token is None:
+        return None
+    if not isinstance(token, dict):
+        raise PyiCloudAPIResponseException(_INVALID_DOWNLOAD_TOKEN)
+    url = token.get("url")
+    # An absent URL can legitimately mean that this representation is unavailable.
+    if url is None or url == "":
+        return None
+    if (
+        not isinstance(url, str)
+        or url != url.strip()
+        or any(ord(char) < 32 or ord(char) == 127 for char in url)
+    ):
+        raise PyiCloudAPIResponseException(_INVALID_DOWNLOAD_TOKEN)
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise ValueError("Invalid content URL")
+        # Accessing port catches out-of-range and non-integer port values.
+        _ = parts.port
+    except ValueError as exc:
+        raise PyiCloudAPIResponseException(_INVALID_DOWNLOAD_TOKEN) from exc
+    return url
 
 
 class DriveService(BaseService):
@@ -109,22 +139,32 @@ class DriveService(BaseService):
         response: Response = self.session.get(
             self._document_root + path,
             params=file_params,
-            **(
-                {"allow_redirects": kwargs["allow_redirects"]}
-                if "allow_redirects" in kwargs
-                else {}
-            ),
+            **{
+                key: kwargs[key]
+                for key in ("allow_redirects", "timeout")
+                if key in kwargs
+            },
         )
         self._raise_if_error(response)
-        response_json = response.json()
+        try:
+            response_json = response.json()
+        except ValueError as exc:
+            raise PyiCloudAPIResponseException(_INVALID_DOWNLOAD_TOKEN) from exc
+        if not isinstance(response_json, dict):
+            raise PyiCloudAPIResponseException(_INVALID_DOWNLOAD_TOKEN)
         validator = kwargs.pop("download_url_validator", None)
-        package_token = response_json.get("package_token")
-        data_token = response_json.get("data_token")
-        if data_token and data_token.get("url"):
-            url = validator(data_token["url"]) if validator else data_token["url"]
+
+        # Only the content request is opaque. Token discovery and all HTTP
+        # failures continue through the session's control-response processing.
+        if isinstance(self.session, PyiCloudSession):
+            kwargs["opaque_content"] = True
+        data_url = _download_token_url(response_json.get("data_token"))
+        if data_url is not None:
+            url = validator(data_url) if validator else data_url
             return self.session.get(url, params=self.params, **kwargs)
-        if package_token and package_token.get("url"):
-            url = validator(package_token["url"]) if validator else package_token["url"]
+        package_url = _download_token_url(response_json.get("package_token"))
+        if package_url is not None:
+            url = validator(package_url) if validator else package_url
             return self.session.get(url, params=self.params, **kwargs)
         raise KeyError("'data_token' nor 'package_token'")
 

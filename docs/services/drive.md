@@ -125,6 +125,17 @@ with drive_file.open(stream=True) as response:
         copyfileobj(response.raw, file_out)
 ```
 
+Drive download token discovery uses the standard iCloud service response handling.
+Successful file responses are returned as opaque data, even when they are labelled
+as JSON or contain keys such as `error` or `reason`. With `stream=True`, the
+ordinary Drive SDK does not read the file body in advance to interpret it as
+service metadata. Actual HTTP errors retain the normal session error handling.
+
+A supplied `timeout` applies to both download-token discovery and the content
+request. The separate zero-size metadata refresh does not yet inherit this
+timeout. Malformed download token metadata raises `PyiCloudAPIResponseException`;
+if neither a data nor package URL is available, the existing `KeyError` is raised.
+
 To interact with files and directions the `mkdir`, `rename` and `delete`
 functions are available for a file or folder:
 
