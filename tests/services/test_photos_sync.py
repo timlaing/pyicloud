@@ -1445,3 +1445,26 @@ def test_xmp_sidecar_fallback_cleanup_keeps_replacement() -> None:
         ):
             materialize_module._write_exclusive_path(sidecar, b"data")
         assert sidecar.read_bytes() == b"user metadata"
+
+
+def test_xmp_sidecar_publish_survives_removed_staging_file() -> None:
+    """A staging file removed externally must not fail a published sidecar."""
+
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        real_unlink = os.unlink
+
+        def unlink_if_not_staging(path: Any) -> None:
+            if Path(path).name.startswith(".pyicloud-xmp-"):
+                real_unlink(path)
+                raise FileNotFoundError(path)
+            real_unlink(path)
+
+        with patch(
+            "pyicloud.services.photos.materialize.os.unlink",
+            side_effect=unlink_if_not_staging,
+        ):
+            _sync_case(destination, [asset], xmp_sidecar=True)
+
+        assert "pyicloud photos-cloudkit" in (destination / "a.jpg.xmp").read_text()
+        assert not list(destination.glob(".pyicloud-xmp-*"))

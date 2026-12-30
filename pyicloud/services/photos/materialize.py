@@ -127,11 +127,7 @@ def set_exif_datetime_if_missing(
     ):
         raise OSError("Unable to parse EXIF timestamp")
 
-    if (
-        exif_payload is not None
-        and exif_ifd_tables is not None
-        and _has_exif_datetime(exif_payload, exif_ifd_tables)
-    ):
+    if _jpeg_has_exif_datetime(data):
         return
 
     updated = _insert_exif_datetime_segment(
@@ -190,7 +186,8 @@ def write_xmp_sidecar(
             # mounts): exclusive creation still refuses occupied paths.
             _write_exclusive_path(sidecar_path, data)
     finally:
-        os.unlink(temporary)
+        with suppress(FileNotFoundError):
+            os.unlink(temporary)
 
 
 def _create_temporary_xmp(directory: Path) -> tuple[int, Path]:
