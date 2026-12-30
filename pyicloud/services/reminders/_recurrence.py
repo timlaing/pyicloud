@@ -78,17 +78,14 @@ def validate_recurrence_rule(rule: RecurrenceRule) -> None:
         if len(values) != len(set(values)):
             raise ValueError(f"{name} contains duplicate entries")
 
-    if not rule.frequency_invalid:
-        unsupported = active - _ALLOWED_SELECTORS[rule.frequency]
-        if unsupported:
-            selectors = ", ".join(sorted(unsupported))
-            raise ValueError(
-                f"{rule.frequency.name} recurrence does not support {selectors}"
-            )
-        if rule.frequency == RecurrenceFrequency.WEEKLY and ordinal_weekdays:
-            raise ValueError(
-                "WEEKLY recurrence requires week_number=0 in days_of_the_week"
-            )
+    unsupported = active - _ALLOWED_SELECTORS[rule.frequency]
+    if unsupported:
+        selectors = ", ".join(sorted(unsupported))
+        raise ValueError(
+            f"{rule.frequency.name} recurrence does not support {selectors}"
+        )
+    if rule.frequency == RecurrenceFrequency.WEEKLY and ordinal_weekdays:
+        raise ValueError("WEEKLY recurrence requires week_number=0 in days_of_the_week")
     if rule.set_positions:
         if not active - {"months_of_the_year", "set_positions"}:
             raise ValueError("set_positions requires at least one day or week selector")

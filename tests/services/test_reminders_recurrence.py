@@ -401,3 +401,31 @@ class TestRecurrenceWrites:
         raw.modify.assert_called_once()
         assert rule.frequency == RecurrenceFrequency.WEEKLY
         assert not rule.frequency_invalid
+
+    def test_scalar_update_preserves_legacy_selectors_with_unknown_frequency(
+        self, recurrence_service: tuple[RemindersService, MagicMock]
+    ) -> None:
+        """An interval-only write neither validates nor sends legacy selectors."""
+        service, raw = recurrence_service
+        legacy_day = RecurrenceDayOfWeek(day_of_the_week=4, week_number=6)
+        rule = RecurrenceRule(
+            id="foo",
+            reminder_id="foo",
+            frequency_invalid=True,
+            record_change_tag="foo",
+            days_of_the_week=[legacy_day],
+            days_of_the_month=[15, 15],
+        )
+
+        service.update_recurrence_rule(rule, interval=2)
+
+        raw.modify.assert_called_once()
+        fields = raw.modify.call_args.kwargs["operations"][0].record.fields
+        assert fields["Interval"].value == 2
+        assert "Frequency" not in fields
+        assert "DaysOfTheWeek" not in fields
+        assert "DaysOfTheMonth" not in fields
+        assert rule.interval == 2
+        assert rule.frequency_invalid
+        assert rule.days_of_the_week == [legacy_day]
+        assert rule.days_of_the_month == [15, 15]

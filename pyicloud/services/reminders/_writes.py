@@ -338,7 +338,10 @@ class RemindersWriteAPI:
             set_positions=set_positions or [],
             record_change_tag=record_change_tag,
         )
-        validate_recurrence_rule(rule)
+        # With an unknown frequency only scalar edits are allowed; retained
+        # legacy selectors are not written and need not pass write validation.
+        if not frequency_invalid:
+            validate_recurrence_rule(rule)
         return rule
 
     @staticmethod
