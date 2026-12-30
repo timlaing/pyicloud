@@ -573,6 +573,30 @@ class BasePhotoLibrary(ABC):
                         modified=record.modified.timestamp if record.modified else None,
                     )
 
+    def confirms_asset_removed(self, asset_id: str) -> bool:
+        """Check authoritative record deletion before removing a local copy."""
+        if self._client is None:
+            return False
+        response = self._client.lookup(
+            record_names=[asset_id], zone_id=CKZoneIDReq(**self.zone_id)
+        )
+        return any(
+            isinstance(record, (CKRecord, CKTombstoneRecord))
+            and record.recordName == asset_id
+            and (
+                isinstance(record, CKTombstoneRecord)
+                or (
+                    record.recordType == "CPLAsset"
+                    and (
+                        record.deleted
+                        or record_field_value(record, "isDeleted") == 1
+                        or record_field_value(record, "isExpunged") == 1
+                    )
+                )
+            )
+            for record in response.records
+        )
+
     def sync_cursor(self) -> str:
         """Return the current sync cursor, resolving it if not yet known."""
         if self._current_sync_token:

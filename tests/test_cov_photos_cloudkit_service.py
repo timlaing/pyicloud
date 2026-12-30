@@ -1362,3 +1362,23 @@ def test_live_companion_without_file_type() -> None:
     })
     assert asset.is_live_photo
     assert asset.resources["original_video"].filename.endswith(".MOV")
+
+
+def test_confirm_removed_requires_explicit_deletion() -> None:
+    """A missing or hidden record is insufficient proof of removal."""
+    client = MagicMock()
+    library = _raw_library(client=client)
+    assert not _raw_library().confirms_asset_removed("a")
+    tombstone = CKTombstoneRecord(recordName="a", deleted=True)
+    records: list[CKRecord | CKTombstoneRecord] = [
+        _ck_record("CPLAsset", "a", {"isHidden": {"type": "INT64", "value": 1}}),
+        _ck_record("CPLAsset", "a", {"isDeleted": {"type": "INT64", "value": 1}}),
+        _ck_record("CPLAsset", "a", {"isExpunged": {"type": "INT64", "value": 1}}),
+        tombstone,
+    ]
+    for record, expected in zip(records, [False, True, True, True], strict=True):
+        client.lookup.return_value = CKLookupResponse(records=[record])
+        assert library.confirms_asset_removed("a") is expected
+        assert not library.confirms_asset_removed("different")
+    client.lookup.return_value = CKLookupResponse(records=[])
+    assert not library.confirms_asset_removed("a")

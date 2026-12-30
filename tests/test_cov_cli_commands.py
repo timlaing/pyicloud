@@ -860,7 +860,7 @@ def test_photos_watch_print_only_filenames_single_iteration() -> None:
 
 
 def test_photos_render_sync_result_skips_skipped_items() -> None:
-    """The text renderer should omit skipped items from the per-file listing."""
+    """The renderer hides routine skips but displays safety information."""
 
     state = SimpleNamespace(console=MagicMock())
     payload: dict[str, Any] = {
@@ -876,7 +876,24 @@ def test_photos_render_sync_result_skips_skipped_items() -> None:
         "listed_count": 2,
         "items": [
             {"action": "downloaded", "path": "/tmp/photos/img.jpg"},
-            {"action": "skipped", "path": "/tmp/photos/skip.jpg"},
+            {
+                "action": "skipped",
+                "path": "/tmp/photos/skip.jpg",
+                "resource_key": "original",
+                "reason": "already-current",
+            },
+            {
+                "action": "skipped",
+                "path": "/tmp/photos/invalid.jpg",
+                "resource_key": "original",
+                "reason": "invalid-download-size",
+            },
+            {
+                "action": "would-delete",
+                "path": "/tmp/photos/img.jpg",
+                "resource_key": "remote",
+                "reason": "conditional-on-verified-originals",
+            },
         ],
     }
 
@@ -887,6 +904,8 @@ def test_photos_render_sync_result_skips_skipped_items() -> None:
     )
     assert "downloaded: /tmp/photos/img.jpg" in printed
     assert "skip.jpg" not in printed
+    assert "invalid-download-size" in printed
+    assert "remote, conditional-on-verified-originals" in printed
 
 
 def test_photos_watch_handles_keyboard_interrupt() -> None:

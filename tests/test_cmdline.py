@@ -358,6 +358,7 @@ class FakePhotosService:
     """Photos service fixture."""
 
     def __init__(self) -> None:
+        self.params = {"dsid": "test-account"}
         photo_album = FakePhotoAlbum("All Photos", [FakePhoto("photo-1", "img.jpg")])
         shared_library_album = FakePhotoAlbum(
             "Library", [FakePhoto("shared-photo-1", "shared.jpg")]
@@ -7608,3 +7609,22 @@ def test_doctor_probe_json_includes_every_result() -> None:
     assert probes["calendar"]["status"] == "ok"
     assert probes["calendar"]["is_failure"] is False
     assert set(probes) == set(PROBED_SERVICES)
+
+
+@pytest.mark.parametrize("command", ["sync", "watch"])
+def test_photos_reject_conflicting_deletion_policies(command: str) -> None:
+    """Reject the destructive combination before resolving the Photos service."""
+    with patch("pyicloud.cli.commands.photos._resolve_photos_service") as resolve:
+        result = _invoke(
+            FakeAPI(),
+            "photos",
+            command,
+            "--directory",
+            str(TEST_ROOT / "photos-conflicting-policies"),
+            "--auto-delete",
+            "--keep-icloud-recent-days",
+            "0",
+        )
+    assert result.exit_code != 0
+    assert "cannot be combined" in str(result.exception)
+    resolve.assert_not_called()

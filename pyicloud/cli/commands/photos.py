@@ -45,6 +45,7 @@ from pyicloud.services.photos.constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
 )
+from pyicloud.services.photos.sync import validate_photo_sync_options
 
 _PHOTO_LIBRARY_KEY_HELP = "Photo library key."
 _PHOTO_SHARED_STREAM_HELP = "Use shared photo stream."
@@ -248,9 +249,13 @@ def _render_photo_sync_result(
         )
     )
     for item in payload["items"]:
-        if item["action"] == "skipped":
+        if item["action"] == "skipped" and item.get("reason") == "already-current":
             continue
-        state.console.print(f"{item['action']}: {item['path']}")
+        description = f"{item['action']}: {item['path']}"
+        if item["action"] in {"would-delete", "deleted", "skipped"}:
+            scope = "remote" if item["resource_key"] == "remote" else "local"
+            description += f" ({scope}, {item.get('reason') or 'unspecified'})"
+        state.console.print(description)
 
 
 def _iter_photo_watch_results(
@@ -973,7 +978,7 @@ def photos_sync(
         "--keep-icloud-recent-days",
         min=0,
         help=(
-            "Delete remote assets after local confirmation unless they "
+            "Delete remote assets after verified original downloads unless they "
             "were taken within N days."
         ),
     ),
@@ -991,7 +996,7 @@ def photos_sync(
         False,
         "--auto-delete",
         help=(
-            "Delete local files that are no longer present remotely for "
+            "Delete verified, unprotected local files confirmed removed remotely for "
             "this sync target."
         ),
     ),
@@ -1004,16 +1009,6 @@ def photos_sync(
     log_level: LogLevelOption = DEFAULT_LOG_LEVEL,
 ) -> None:
     """Synchronize photo resources into a local directory."""
-    state, api, photos = _resolve_photos_service(
-        ctx,
-        username=username,
-        session_dir=session_dir,
-        http_proxy=http_proxy,
-        https_proxy=https_proxy,
-        no_verify_ssl=no_verify_ssl,
-        output_format=output_format,
-        log_level=log_level,
-    )
     options = _build_photo_sync_options(
         directory=directory,
         state_dir=state_dir,
@@ -1033,6 +1028,20 @@ def photos_sync(
         only_print_filenames=only_print_filenames,
         dry_run=dry_run,
         auto_delete=auto_delete,
+    )
+    try:
+        validate_photo_sync_options(options)
+    except PhotosServiceException as err:
+        raise CLIAbort(str(err)) from err
+    state, api, photos = _resolve_photos_service(
+        ctx,
+        username=username,
+        session_dir=session_dir,
+        http_proxy=http_proxy,
+        https_proxy=https_proxy,
+        no_verify_ssl=no_verify_ssl,
+        output_format=output_format,
+        log_level=log_level,
     )
     try:
         sync_result = service_call(
@@ -1146,7 +1155,7 @@ def photos_watch(  # noqa: S3776
         "--keep-icloud-recent-days",
         min=0,
         help=(
-            "Delete remote assets after local confirmation unless they "
+            "Delete remote assets after verified original downloads unless they "
             "were taken within N days."
         ),
     ),
@@ -1164,7 +1173,7 @@ def photos_watch(  # noqa: S3776
         False,
         "--auto-delete",
         help=(
-            "Delete local files that are no longer present remotely for "
+            "Delete verified, unprotected local files confirmed removed remotely for "
             "this sync target."
         ),
     ),
@@ -1190,16 +1199,6 @@ def photos_watch(  # noqa: S3776
 ) -> None:
     """Watch a photo sync target and rerun it on a fixed interval."""
 
-    state, api, photos = _resolve_photos_service(
-        ctx,
-        username=username,
-        session_dir=session_dir,
-        http_proxy=http_proxy,
-        https_proxy=https_proxy,
-        no_verify_ssl=no_verify_ssl,
-        output_format=output_format,
-        log_level=log_level,
-    )
     options = _build_photo_sync_options(
         directory=directory,
         state_dir=state_dir,
@@ -1219,6 +1218,20 @@ def photos_watch(  # noqa: S3776
         only_print_filenames=only_print_filenames,
         dry_run=dry_run,
         auto_delete=auto_delete,
+    )
+    try:
+        validate_photo_sync_options(options)
+    except PhotosServiceException as err:
+        raise CLIAbort(str(err)) from err
+    state, api, photos = _resolve_photos_service(
+        ctx,
+        username=username,
+        session_dir=session_dir,
+        http_proxy=http_proxy,
+        https_proxy=https_proxy,
+        no_verify_ssl=no_verify_ssl,
+        output_format=output_format,
+        log_level=log_level,
     )
     try:
         if state.json_output:

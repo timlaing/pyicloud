@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+import errno
+from functools import partial
 import hashlib
 import json
 import logging
@@ -14,6 +17,7 @@ import re
 import tempfile
 import time
 from typing import Any, cast
+import unicodedata
 
 from .constants import (
     legacy_shared_stream_unsupported_message,
@@ -26,7 +30,12 @@ from .materialize import (
     write_xmp_sidecar,
 )
 from .models import PhotoResource
-from .state import PhotoSyncState, SyncedPhotoResource, create_photo_sync_state
+from .state import (
+    PhotoSyncState,
+    SyncedPhotoResource,
+    create_photo_sync_state,
+    lock_photo_destination,
+)
 
 DEFAULT_FOLDER_STRUCTURE = "none"
 PRIMARY_SYNC_VERSIONS = {"original", "medium", "thumb"}
@@ -185,11 +194,12 @@ def watch_photo_sync(
         sleep_fn(interval_seconds)
 
 
-def run_photo_sync(  # noqa: S3776
-    service: Any, options: PhotoSyncOptions
-) -> PhotoSyncResult:
-    """Synchronize selected photo resources into a local output directory."""
-
+def validate_photo_sync_options(options: PhotoSyncOptions) -> None:
+    """Validate mutually exclusive settings before service access."""
+    if options.auto_delete and options.keep_icloud_recent_days is not None:
+        raise PhotosServiceException(
+            "--auto-delete cannot be combined with --keep-icloud-recent-days."
+        )
     if options.size not in PRIMARY_SYNC_VERSIONS:
         raise PhotosServiceException(
             f"Unsupported photo size '{options.size}'. Choose from: "
@@ -223,7 +233,25 @@ def run_photo_sync(  # noqa: S3776
             "--keep-icloud-recent-days cannot be combined with --until-found."
         )
 
-    if not options.dry_run and not options.only_print_filenames:
+
+def run_photo_sync(  # noqa: S3776
+    service: Any, options: PhotoSyncOptions
+) -> PhotoSyncResult:
+    """Synchronize selected photo resources into a local output directory."""
+
+    validate_photo_sync_options(options)
+    preview = options.dry_run or options.only_print_filenames
+    params = getattr(service, "params", {})
+    dsid = params.get("dsid")
+    owner = hashlib.sha256(str(dsid).encode()).hexdigest() if dsid else None
+    if owner is None and (
+        options.auto_delete or options.keep_icloud_recent_days is not None
+    ):
+        raise PhotosServiceException(
+            "Automatic deletion requires an identified account."
+        )
+    new_parents = _missing_parents(options.directory)
+    if not preview:
         options.directory.mkdir(parents=True, exist_ok=True)
     result = PhotoSyncResult(
         directory=str(options.directory),
@@ -234,22 +262,34 @@ def run_photo_sync(  # noqa: S3776
 
     state_backend = create_photo_sync_state(
         options.state_path(),
-        ephemeral=(options.dry_run or options.only_print_filenames)
-        and not options.state_path().exists(),
-        preview=options.dry_run or options.only_print_filenames,
+        ephemeral=preview and not options.state_path().exists(),
+        preview=preview,
     )
 
-    with state_backend as state:
+    registry_path = options.directory / ".pyicloud-state" / "paths.sqlite3"
+    if registry_path.parent.is_symlink() or registry_path.is_symlink():
+        raise PhotosServiceException("Refusing redirected destination sync state.")
+    registry_backend = create_photo_sync_state(
+        registry_path, ephemeral=preview and not registry_path.exists(), preview=preview
+    )
+    scope = json.dumps([str(options.state_path().resolve()), owner])
+    with (
+        nullcontext() if preview else lock_photo_destination(options.directory),
+        state_backend as state,
+        registry_backend as registry,
+    ):
+        if not state.bind_owner(owner):
+            raise PhotosServiceException("Photo sync state belongs to another account.")
         selected_library = _resolve_library(service, options.library)
         current_cursor = _sync_cursor(selected_library, service)
         result.sync_cursor = current_cursor
         sync_complete = True
         tracked_resources = list(state.iter_resources())
         tracked_paths = {
-            entry.relative_path: (entry.asset_id, entry.resource_key)
+            _path_key(entry.relative_path): (entry.asset_id, entry.resource_key)
             for entry in tracked_resources
         }
-        if _can_short_circuit(
+        if options.until_found is None and _can_short_circuit(
             state=state,
             directory=options.directory,
             current_cursor=current_cursor,
@@ -263,7 +303,10 @@ def run_photo_sync(  # noqa: S3776
             result.short_circuited = True
             return result
 
-        current_entries: set[tuple[str, str]] = set()
+        # Invalidate previous completion before any work that can fail or exit early.
+        if not preview:
+            state.set_sync_cursor(None)
+        present_assets: set[str] = set()
         reserved_paths: set[str] = set()
         consecutive_seen = 0
         cutoff = None
@@ -272,29 +315,45 @@ def run_photo_sync(  # noqa: S3776
         now_local = datetime.now().astimezone()
 
         for asset in _iter_sync_assets(service, selected_library, options):
+            present_assets.add(asset.id)
             added_at = _asset_datetime(asset, "added_date", "asset_date")
-            if cutoff is not None and (added_at is None or added_at < cutoff):
-                continue
+            if cutoff is not None:
+                if added_at is None:
+                    _record_skip(
+                        result, asset.id, "asset", asset.filename, "unknown-added-date"
+                    )
+                    sync_complete = False
+                    continue
+                if added_at < cutoff:
+                    continue
             refreshes_before = getattr(asset, "_download_refreshes", 0)
             resources = _select_resources(asset, options)
             if not resources:
+                if not _intentionally_excluded(asset, options):
+                    _record_skip(
+                        result,
+                        asset.id,
+                        "asset",
+                        asset.filename,
+                        "missing-resource-metadata",
+                    )
+                    sync_complete = False
                 continue
+            if not _complete_selection(asset, resources, options):
+                sync_complete = False
             asset_ready_for_delete = True
             asset_confirmed_local = False
             asset_paths: list[str] = []
+            confirmed: list[SyncedPhotoResource] = []
             for resource_key, resource in resources:
-                relative_path = _unique_relative_path(
-                    candidate=_render_relative_path(
+                manifest = state.get_resource(asset.id, resource_key)
+                relative_path = (
+                    manifest.relative_path
+                    if manifest is not None
+                    else _render_relative_path(
                         asset, resource, options.folder_structure
-                    ),
-                    asset_id=asset.id,
-                    resource_key=resource_key,
-                    reserved_paths=reserved_paths,
-                    tracked_paths=tracked_paths,
+                    )
                 )
-                reserved_paths.add(relative_path)
-                current_entries.add((asset.id, resource_key))
-                asset_paths.append(relative_path)
                 try:
                     target_path = _safe_target_path(options.directory, relative_path)
                 except PhotosServiceException as exc:
@@ -318,34 +377,96 @@ def run_photo_sync(  # noqa: S3776
                     consecutive_seen = 0
                     sync_complete = False
                     continue
-                manifest = state.get_resource(asset.id, resource_key)
-                if _is_current_file(target_path, manifest, resource, relative_path):
+                data = None
+                claimant = _claimant(scope, asset.id, resource_key)
+                current = (
+                    manifest is not None
+                    and _is_current_file(target_path, manifest, resource, relative_path)
+                    and manifest.edited == options.set_exif_datetime
+                    and (
+                        options.keep_icloud_recent_days is None
+                        or _owned_verified(registry, claimant, target_path, manifest)
+                    )
+                )
+                if (
+                    current
+                    and manifest is not None
+                    and not manifest.checksum
+                    and not preview
+                ):
+                    data = asset.download(version=resource_key)
+                    if not _valid_download(data, resource):
+                        _record_skip(
+                            result,
+                            asset.id,
+                            resource_key,
+                            relative_path,
+                            "unverified-remote-revision",
+                        )
+                        sync_complete = False
+                        asset_ready_for_delete = False
+                        consecutive_seen = 0
+                        continue
+                    current = hashlib.sha256(data).hexdigest() == (
+                        manifest.source_digest
+                        or (manifest.local_digest if not manifest.edited else None)
+                    )
+                if current and manifest is not None:
                     result.items.append(
                         PhotoSyncItem(
                             asset_id=asset.id,
                             resource_key=resource_key,
                             path=relative_path,
                             action="skipped",
-                            reason="already-current",
+                            reason="conditional-on-remote-revision"
+                            if preview and not manifest.checksum
+                            else "already-current",
                         )
                     )
                     result.skipped_count += 1
                     asset_confirmed_local = True
-                    _apply_local_metadata(
-                        asset=asset,
-                        _resource=resource,
-                        resource_key=resource_key,
-                        target_path=target_path,
-                        options=options,
-                    )
+                    confirmed.append(manifest)
+                    reserved_paths.add(_path_key(relative_path))
+                    asset_paths.append(relative_path)
+                    if not _try_local_metadata(
+                        asset,
+                        resource,
+                        resource_key,
+                        target_path,
+                        options,
+                        result,
+                        relative_path,
+                    ):
+                        sync_complete = False
+                        asset_ready_for_delete = False
+                        consecutive_seen = 0
+                        continue
                     consecutive_seen += 1
                     if (
                         options.until_found is not None
                         and consecutive_seen >= options.until_found
                     ):
+                        sync_complete = False
                         break
                     continue
 
+                if manifest is not None and target_path.exists():
+                    asset_ready_for_delete = False
+                # Never replace an occupied path, including a locally edited file.
+                relative_path = _unique_relative_path(
+                    candidate=relative_path,
+                    asset_id=asset.id,
+                    resource_key=resource_key,
+                    reserved_paths=reserved_paths,
+                    tracked_paths=tracked_paths,
+                    directory=options.directory,
+                    path_available=partial(
+                        _claim_available, registry, claimant=claimant
+                    ),
+                )
+                target_path = _safe_target_path(options.directory, relative_path)
+                reserved_paths.add(_path_key(relative_path))
+                asset_paths.append(relative_path)
                 consecutive_seen = 0
                 action = "listed" if options.only_print_filenames else "downloaded"
                 if options.dry_run:
@@ -361,11 +482,11 @@ def run_photo_sync(  # noqa: S3776
                         )
                     )
                     result.listed_count += 1
-                    asset_ready_for_delete = False
                     continue
 
-                data = asset.download(version=resource_key)
                 if data is None:
+                    data = asset.download(version=resource_key)
+                if not _valid_download(data, resource):
                     sync_complete = False
                     asset_ready_for_delete = False
                     result.items.append(
@@ -374,30 +495,51 @@ def run_photo_sync(  # noqa: S3776
                             resource_key=resource_key,
                             path=relative_path,
                             action="skipped",
-                            reason="missing-download-data",
+                            reason="missing-download-data"
+                            if data is None
+                            else "invalid-download-size",
                         )
                     )
                     result.skipped_count += 1
                     continue
-                _atomic_write_bytes(target_path, data)
-                _apply_local_metadata(
-                    asset=asset,
-                    _resource=resource,
-                    resource_key=resource_key,
-                    target_path=target_path,
-                    options=options,
-                )
-                downloaded_at = datetime.now(timezone.utc).isoformat()
-                state.upsert_resource(
-                    SyncedPhotoResource(
-                        asset_id=asset.id,
-                        resource_key=resource_key,
-                        relative_path=relative_path,
-                        size=resource.size,
-                        checksum=getattr(resource, "checksum", None),
-                        downloaded_at=downloaded_at,
+                try:
+                    digest, edited, identity = _atomic_write_bytes(
+                        target_path,
+                        data,
+                        exif_date=_asset_datetime(asset, "asset_date")
+                        if options.set_exif_datetime
+                        else None,
                     )
+                except OSError:
+                    sync_complete = False
+                    asset_ready_for_delete = False
+                    result.items.append(
+                        PhotoSyncItem(
+                            asset.id,
+                            resource_key,
+                            relative_path,
+                            "skipped",
+                            "local-write-failed",
+                        )
+                    )
+                    result.skipped_count += 1
+                    continue
+                entry = SyncedPhotoResource(
+                    asset_id=asset.id,
+                    resource_key=resource_key,
+                    relative_path=relative_path,
+                    size=resource.size,
+                    checksum=getattr(resource, "checksum", None),
+                    downloaded_at=datetime.now(timezone.utc).isoformat(),
+                    local_digest=digest,
+                    archived=manifest.archived if manifest else False,
+                    edited=edited or options.set_exif_datetime,
                 )
+                entry.file_identity = identity
+                entry.source_digest = hashlib.sha256(data).hexdigest()
+                _store_claim(registry, claimant, entry)
+                state.upsert_resource(entry)
+                confirmed.append(entry)
                 result.items.append(
                     PhotoSyncItem(
                         asset_id=asset.id,
@@ -408,6 +550,17 @@ def run_photo_sync(  # noqa: S3776
                 )
                 result.downloaded_count += 1
                 asset_confirmed_local = True
+                if not _try_local_metadata(
+                    asset,
+                    resource,
+                    resource_key,
+                    target_path,
+                    options,
+                    result,
+                    relative_path,
+                ):
+                    sync_complete = False
+                    asset_ready_for_delete = False
 
             if getattr(asset, "_download_refreshes", 0) != refreshes_before:
                 # A refreshed download can expose companion renditions that
@@ -417,85 +570,110 @@ def run_photo_sync(  # noqa: S3776
                 asset_ready_for_delete = False
                 sync_complete = False
                 state.set_sync_cursor(None)
-            if _should_delete_remote_asset(
-                asset=asset,
-                options=options,
-                asset_ready_for_delete=asset_ready_for_delete,
-                asset_confirmed_local=asset_confirmed_local,
-                now_local=now_local,
+            complete_original = _archival_selection(asset, resources, options)
+            if (
+                options.keep_icloud_recent_days is not None
+                and not options.only_print_filenames
             ):
-                deleted = asset.delete()
-                sync_complete = False
-                if deleted:
+                if not complete_original or not asset_ready_for_delete:
                     result.items.append(
                         PhotoSyncItem(
-                            asset_id=asset.id,
-                            resource_key="remote",
-                            path=asset_paths[0] if asset_paths else asset.filename,
-                            action="deleted",
-                            reason="keep-icloud-recent-days",
+                            asset.id,
+                            "remote",
+                            asset.filename,
+                            "skipped",
+                            "unverified-originals",
                         )
                     )
-                    result.deleted_count += 1
+                    result.skipped_count += 1
+                elif _asset_datetime(asset, "asset_date") is None:
+                    result.items.append(
+                        PhotoSyncItem(
+                            asset.id,
+                            "remote",
+                            asset.filename,
+                            "skipped",
+                            "unknown-capture-date",
+                        )
+                    )
+                    result.skipped_count += 1
+            if _should_delete_remote_asset(
+                asset=asset,
+                options=replace(options, dry_run=False, only_print_filenames=False),
+                asset_ready_for_delete=asset_ready_for_delete and complete_original,
+                asset_confirmed_local=asset_confirmed_local or preview,
+                now_local=now_local,
+            ):
+                if preview:
+                    if not options.only_print_filenames:
+                        result.items.append(
+                            PhotoSyncItem(
+                                asset.id,
+                                "remote",
+                                asset_paths[0],
+                                "would-delete",
+                                "conditional-on-verified-originals",
+                            )
+                        )
+                        result.listed_count += 1
+                elif _protect_archive(
+                    options.directory,
+                    state,
+                    registry,
+                    scope,
+                    confirmed,
+                    len(resources),
+                    new_parents,
+                ):
+                    sync_complete = False
+                    if (
+                        getattr(asset, "_download_refreshes", 0) == refreshes_before
+                        and asset.delete()
+                    ):
+                        result.items.append(
+                            PhotoSyncItem(
+                                asset.id,
+                                "remote",
+                                asset_paths[0],
+                                "deleted",
+                                "keep-icloud-recent-days",
+                            )
+                        )
+                        result.deleted_count += 1
+                else:
+                    sync_complete = False
+                    _record_skip(
+                        result,
+                        asset.id,
+                        "remote",
+                        asset.filename,
+                        "unverified-originals",
+                    )
             if (
                 options.until_found is not None
                 and consecutive_seen >= options.until_found
             ):
                 break
 
+        if sync_complete and _sync_cursor(selected_library, service) != current_cursor:
+            sync_complete = False
         if (
             options.auto_delete
+            and sync_complete
             and not options.only_print_filenames
-            and not options.dry_run
+            and options.library == "root"
+            and not options.albums
+            and options.recent is None
         ):
             for stale in tracked_resources:
-                key = (stale.asset_id, stale.resource_key)
-                if key in current_entries:
+                if stale.asset_id in present_assets:
                     continue
-                try:
-                    stale_path = _safe_target_path(
-                        options.directory, stale.relative_path
-                    )
-                except PhotosServiceException as exc:
-                    _LOGGER.warning(
-                        "Ignoring unsafe stale local photo path '%s': %s",
-                        stale.relative_path,
-                        exc,
-                    )
-                    state.delete_resource(stale.asset_id, stale.resource_key)
-                    result.items.append(
-                        PhotoSyncItem(
-                            asset_id=stale.asset_id,
-                            resource_key=stale.resource_key,
-                            path=stale.relative_path,
-                            action="skipped",
-                            reason="unsafe-path",
-                        )
-                    )
-                    result.skipped_count += 1
-                    continue
-                if stale_path.exists():
-                    try:
-                        stale_path.unlink()
-                    except OSError as exc:
-                        _LOGGER.warning(
-                            "Failed to remove stale local photo '%s': %s",
-                            stale_path,
-                            exc,
-                        )
-                        continue
-                state.delete_resource(stale.asset_id, stale.resource_key)
-                result.items.append(
-                    PhotoSyncItem(
-                        asset_id=stale.asset_id,
-                        resource_key=stale.resource_key,
-                        path=stale.relative_path,
-                        action="deleted",
-                    )
-                )
-                result.deleted_count += 1
+                if getattr(selected_library, "confirms_asset_removed", lambda _: False)(
+                    stale.asset_id
+                ):
+                    _cleanup_stale(options, state, registry, scope, stale, result)
 
-        if sync_complete and not options.only_print_filenames and not options.dry_run:
+        if sync_complete and not preview and options.until_found is None:
             state.set_sync_cursor(current_cursor)
 
     return result
@@ -519,6 +697,9 @@ def _resolve_library(service: Any, library_key: str) -> Any:
 
 def _sync_cursor(library: Any, service: Any) -> str | None:
     if hasattr(library, "sync_cursor"):
+        # A long-lived library caches its token. Refresh it for each sync pass.
+        if hasattr(library, "current_sync_token"):
+            library.current_sync_token = None
         return cast(str, library.sync_cursor())
     if hasattr(service, "sync_cursor"):
         return cast(str, service.sync_cursor())
@@ -555,14 +736,8 @@ def _can_short_circuit(  # noqa: S3776
             path = _safe_target_path(directory, entry.relative_path)
         except PhotosServiceException:
             return False
-        if not path.exists():
+        if entry.edited or not _verified_file(path, entry):
             return False
-        if entry.size is not None:
-            try:
-                if path.stat().st_size != entry.size:
-                    return False
-            except OSError:
-                return False
     return True
 
 
@@ -697,24 +872,32 @@ def _unique_relative_path(
     resource_key: str,
     reserved_paths: set[str],
     tracked_paths: dict[str, tuple[str, str]],
+    directory: Path | None = None,
+    path_available: Callable[[str], bool] | None = None,
 ) -> str:
-    owner = tracked_paths.get(candidate)
-    if candidate not in reserved_paths and (
-        owner is None or owner == (asset_id, resource_key)
+    owner = tracked_paths.get(_path_key(candidate))
+    if (
+        not _occupied(directory, candidate)
+        and _path_key(candidate) not in reserved_paths
+        and (path_available is None or path_available(candidate))
+        and (owner is None or owner == (asset_id, resource_key))
     ):
         return candidate
     path = PurePosixPath(candidate)
     stem = path.stem
     suffix = path.suffix
-    directory = path.parent
-    discriminator = asset_id[:8]
+    parent = path.parent
+    discriminator = _sanitize_path_component(asset_id[:8], fallback="asset")
     index = 1
     while True:
         suffix_bits = f"_{discriminator}" if index == 1 else f"_{discriminator}_{index}"
-        next_path = (directory / f"{stem}{suffix_bits}{suffix}").as_posix()
-        owner = tracked_paths.get(next_path)
-        if next_path not in reserved_paths and (
-            owner is None or owner == (asset_id, resource_key)
+        next_path = (parent / f"{stem}{suffix_bits}{suffix}").as_posix()
+        owner = tracked_paths.get(_path_key(next_path))
+        if (
+            not _occupied(directory, next_path)
+            and _path_key(next_path) not in reserved_paths
+            and (path_available is None or path_available(next_path))
+            and (owner is None or owner == (asset_id, resource_key))
         ):
             return next_path
         index += 1
@@ -746,6 +929,8 @@ def _sanitize_path_component(value: str, *, fallback: str) -> str:
 
 def _safe_target_path(directory: Path, relative_path: str) -> Path:
     base = directory.resolve(strict=False)
+    if PurePosixPath(_path_key(relative_path)).parts[:1] == (".pyicloud-state",):
+        raise PhotosServiceException("Refusing to access internal sync state.")
     target = (base / relative_path).resolve(strict=False)
     try:
         target.relative_to(base)
@@ -753,6 +938,8 @@ def _safe_target_path(directory: Path, relative_path: str) -> Path:
         raise PhotosServiceException(
             f"Refusing to access path outside sync directory: {relative_path}"
         ) from exc
+    if target != base / relative_path:
+        raise PhotosServiceException(f"Refusing redirected sync path: {relative_path}")
     return target
 
 
@@ -766,23 +953,83 @@ def _is_current_file(
         return False
     if manifest.relative_path != relative_path:
         return False
-    if not path.exists():
+    if not _verified_file(path, manifest):
         return False
-    if resource.size is not None and path.stat().st_size != resource.size:
-        return False
-    checksum = getattr(resource, "checksum", None)
-    return not (checksum and manifest.checksum and checksum != manifest.checksum)
+    return (
+        resource.size == manifest.size
+        and getattr(resource, "checksum", None) == manifest.checksum
+    )
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
+def _occupied(directory: Path | None, relative_path: str) -> bool:
+    if directory is None:
+        return False
+    path = directory / relative_path
+    return path.exists() or path.is_symlink()
+
+
+def _verified_file(path: Path, entry: SyncedPhotoResource) -> bool:
+    if not entry.local_digest:
+        return False
+    try:
+        if not path.is_file() or path.is_symlink():
+            return False
+        before = path.stat()
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        after = path.stat()
+        return (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) == (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+        ) and digest.hexdigest() == entry.local_digest
+    except OSError:
+        return False
+
+
+def _atomic_write_bytes(
+    path: Path, data: bytes, *, exif_date: datetime | None = None
+) -> tuple[str, bool, str]:
+    """Stage bytes and optional metadata, then publish without overwriting."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(prefix=".pyicloud-sync-", dir=path.parent)
+    fd, temp_path = tempfile.mkstemp(
+        prefix=".pyicloud-sync-", suffix=path.suffix, dir=path.parent
+    )
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, path)
+        staged = Path(temp_path)
+        if exif_date is not None:
+            set_exif_datetime_if_missing(staged, exif_date, strict=True)
+        if not staged.stat().st_size:
+            raise OSError("Empty staged photo")
+        with staged.open("rb") as handle:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+            os.fsync(handle.fileno())
+            final_digest = digest.hexdigest()
+            edited = final_digest != hashlib.sha256(data).hexdigest()
+            if edited and exif_date is None:
+                raise OSError("Staged photo differs from downloaded bytes")
+            try:
+                os.link(temp_path, path)
+            except OSError as exc:
+                if exc.errno in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV}:
+                    raise PhotosServiceException(
+                        "Photo sync requires hard-link support for safe publication."
+                    ) from exc
+                raise
+            # Capture the identity from the open staging inode, not from a
+            # destination path that another writer might already have replaced.
+            os.unlink(temp_path)
+            identity = _stat_identity(os.fstat(handle.fileno()))
+        return final_digest, edited, identity
     finally:
         if os.path.exists(temp_path):
             os.unlink(temp_path)
@@ -803,9 +1050,6 @@ def _apply_local_metadata(
 ) -> None:
     if options.dry_run or options.only_print_filenames:
         return
-    taken_at = _asset_datetime(asset, "asset_date")
-    if options.set_exif_datetime and taken_at is not None:
-        set_exif_datetime_if_missing(target_path, taken_at)
     if options.xmp_sidecar and not resource_key.endswith("_video"):
         write_xmp_sidecar(
             path=target_path,
@@ -816,7 +1060,11 @@ def _apply_local_metadata(
 
 def _asset_datetime(asset: Any, *attrs: str) -> datetime | None:
     for attr in attrs:
-        value = getattr(asset, attr, None)
+        value = (
+            getattr(asset, f"recorded_{attr}")
+            if hasattr(asset, f"recorded_{attr}")
+            else getattr(asset, attr, None)
+        )
         if not isinstance(value, datetime):
             continue
         if value.tzinfo is None:
@@ -844,3 +1092,343 @@ def _should_delete_remote_asset(
         return False
     age_days = (now_local - asset_date.astimezone(now_local.tzinfo)).days
     return age_days >= options.keep_icloud_recent_days
+
+
+def _intentionally_excluded(asset: Any, options: PhotoSyncOptions) -> bool:
+    return bool(
+        (asset.item_type == "movie" and options.skip_videos)
+        or (getattr(asset, "is_live_photo", False) and options.skip_live_photos)
+    )
+
+
+def _complete_selection(
+    asset: Any, resources: list[tuple[str, PhotoResource]], options: PhotoSyncOptions
+) -> bool:
+    keys = {key for key, _ in resources}
+    wanted = {options.size}
+    if options.size == "original" and options.align_raw != "as-is":
+        wanted.add("alternative")
+    if not keys.intersection(wanted):
+        return False
+    return (
+        not getattr(asset, "is_live_photo", False)
+        or options.skip_videos
+        or f"{options.live_photo_size}_video" in keys
+    )
+
+
+def _archival_selection(
+    asset: Any, resources: list[tuple[str, PhotoResource]], options: PhotoSyncOptions
+) -> bool:
+    # Alternative originals and adjustment sidecars cannot currently be archived
+    # completely by sync. Preserve those assets remotely.
+    if (
+        options.library != "root"
+        or options.set_exif_datetime
+        or options.size != "original"
+    ):
+        return False
+    if getattr(asset, "has_unarchived_components", False) or {
+        "alternative",
+        "sidecar",
+    }.intersection(asset.resources):
+        return False
+    required = {"original"}
+    if (
+        getattr(asset, "is_live_photo", False)
+        or getattr(asset, "has_live_photo_components", False)
+        or {
+            "original_video",
+            "medium_video",
+            "thumb_video",
+        }.intersection(asset.resources)
+    ):
+        required.add("original_video")
+    return {key for key, _ in resources} == required and all(
+        resource.size is not None and resource.size > 0 for _, resource in resources
+    )
+
+
+def _record_skip(
+    result: PhotoSyncResult, asset_id: str, resource_key: str, path: str, reason: str
+) -> None:
+    result.items.append(PhotoSyncItem(asset_id, resource_key, path, "skipped", reason))
+    result.skipped_count += 1
+
+
+def _valid_download(data: bytes | None, resource: PhotoResource) -> bool:
+    return bool(data) and (resource.size is None or len(data or b"") == resource.size)
+
+
+def _try_local_metadata(
+    asset: Any,
+    resource: PhotoResource,
+    resource_key: str,
+    target_path: Path,
+    options: PhotoSyncOptions,
+    result: PhotoSyncResult,
+    relative_path: str,
+) -> bool:
+    try:
+        _apply_local_metadata(
+            asset=asset,
+            _resource=resource,
+            resource_key=resource_key,
+            target_path=target_path,
+            options=options,
+        )
+    except OSError:
+        _record_skip(
+            result, asset.id, resource_key, relative_path, "local-metadata-failed"
+        )
+        return False
+    return True
+
+
+def _path_key(relative_path: str) -> str:
+    """Conservatively reserve case and Unicode aliases on every filesystem."""
+    return unicodedata.normalize("NFC", relative_path).casefold()
+
+
+def _claimant(scope: str, asset_id: str, resource_key: str) -> str:
+    return hashlib.sha256(
+        json.dumps([scope, asset_id, resource_key]).encode()
+    ).hexdigest()
+
+
+def _file_identity(path: Path) -> str:
+    return _stat_identity(path.stat())
+
+
+def _stat_identity(stat: os.stat_result) -> str:
+    birthtime = getattr(stat, "st_birthtime_ns", 0)
+    return (
+        f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:"
+        f"{stat.st_mtime_ns}:{birthtime}:{stat.st_ctime_ns}"
+    )
+
+
+def _claim_available(
+    registry: PhotoSyncState, relative_path: str, claimant: str
+) -> bool:
+    claim = registry.get_resource(_path_key(relative_path), "path")
+    return claim is None or claim.checksum == claimant
+
+
+def _store_claim(
+    registry: PhotoSyncState, claimant: str, entry: SyncedPhotoResource
+) -> None:
+    # The shared registry uses canonical paths as keys and a hashed manifest,
+    # account, asset and resource identity as the owner. Archive flags are sticky.
+    registry.upsert_resource(
+        replace(
+            entry,
+            asset_id=_path_key(entry.relative_path),
+            resource_key="path",
+            checksum=claimant,
+        )
+    )
+
+
+def _owned_verified(
+    registry: PhotoSyncState, claimant: str, path: Path, entry: SyncedPhotoResource
+) -> bool:
+    claim = registry.get_resource(_path_key(entry.relative_path), "path")
+    if (
+        claim is None
+        or claim.checksum != claimant
+        or claim.local_digest != entry.local_digest
+        or not claim.file_identity
+    ):
+        return False
+    try:
+        return (
+            _file_identity(path) == claim.file_identity
+            and _verified_file(path, entry)
+            and _file_identity(path) == claim.file_identity
+        )
+    except OSError:
+        return False
+
+
+def _cleanup_stale(
+    options: PhotoSyncOptions,
+    state: PhotoSyncState,
+    registry: PhotoSyncState,
+    scope: str,
+    stale: SyncedPhotoResource,
+    result: PhotoSyncResult,
+) -> None:
+    try:
+        path = _safe_target_path(options.directory, stale.relative_path)
+    except PhotosServiceException:
+        _record_skip(
+            result,
+            stale.asset_id,
+            stale.resource_key,
+            stale.relative_path,
+            "unsafe-path",
+        )
+        return
+    claim = registry.get_resource(_path_key(stale.relative_path), "path")
+    claimant = _claimant(scope, stale.asset_id, stale.resource_key)
+    if (
+        stale.archived
+        or not stale.local_digest
+        or claim is None
+        or claim.archived
+        or claim.checksum != claimant
+    ):
+        return
+    exists = path.exists()
+    if exists and not _owned_verified(registry, claimant, path, stale):
+        return
+    if options.dry_run:
+        result.items.append(
+            PhotoSyncItem(
+                stale.asset_id,
+                stale.resource_key,
+                stale.relative_path,
+                "would-delete",
+                "auto-delete",
+            )
+        )
+        result.listed_count += 1
+        return
+    if exists and not _quarantine_remove(path, stale, claim):
+        _record_skip(
+            result,
+            stale.asset_id,
+            stale.resource_key,
+            stale.relative_path,
+            "local-cleanup-failed",
+        )
+        return
+    state.delete_resource(stale.asset_id, stale.resource_key)
+    registry.delete_resource(_path_key(stale.relative_path), "path")
+    result.items.append(
+        PhotoSyncItem(
+            stale.asset_id,
+            stale.resource_key,
+            stale.relative_path,
+            "deleted",
+            "auto-delete",
+        )
+    )
+    result.deleted_count += 1
+
+
+def _quarantine_remove(
+    path: Path, entry: SyncedPhotoResource, claim: SyncedPhotoResource
+) -> bool:
+    """Detach the name, then verify the exact file before removing it.
+
+    A concurrently replaced file is restored without overwriting a new arrival.
+    If restoration fails, the quarantine file is retained for manual recovery.
+    """
+    try:
+        fd, name = tempfile.mkstemp(prefix=".pyicloud-quarantine-", dir=path.parent)
+        os.close(fd)
+    except OSError:
+        return False
+    quarantine = Path(name)
+    try:
+        os.replace(path, quarantine)
+    except OSError:
+        try:
+            quarantine.unlink()
+        except OSError as exc:
+            _LOGGER.warning(
+                "Unable to remove empty quarantine '%s': %s", quarantine, exc
+            )
+        return False
+    try:
+        # Rename may change ctime, but not device, inode, size or mtime.
+        if _file_identity(quarantine).rsplit(":", 1)[0] == (
+            claim.file_identity or ""
+        ).rsplit(":", 1)[0] and _verified_file(quarantine, entry):
+            quarantine.unlink()
+            return True
+    except OSError:
+        pass
+    try:
+        os.link(quarantine, path, follow_symlinks=False)
+        quarantine.unlink()
+    except OSError as exc:
+        _LOGGER.warning("Preserved photo in quarantine '%s': %s", quarantine, exc)
+    return False
+
+
+def _missing_parents(directory: Path) -> set[Path]:
+    """Record parent directories that must be flushed if newly created."""
+    parent = directory.resolve()
+    parents: set[Path] = set()
+    while not parent.exists():
+        parent = parent.parent
+        parents.add(parent)
+    return parents
+
+
+def _protect_archive(
+    directory: Path,
+    state: PhotoSyncState,
+    registry: PhotoSyncState,
+    scope: str,
+    entries: list[SyncedPhotoResource],
+    expected: int,
+    new_parents: set[Path],
+) -> bool:
+    if len(entries) != expected or not all(
+        entry.size is not None
+        and not entry.edited
+        and _owned_verified(
+            registry,
+            _claimant(scope, entry.asset_id, entry.resource_key),
+            _safe_target_path(directory, entry.relative_path),
+            entry,
+        )
+        for entry in entries
+    ):
+        return False
+    for entry in entries:
+        protected = replace(entry, archived=True)
+        _store_claim(
+            registry, _claimant(scope, entry.asset_id, entry.resource_key), protected
+        )
+        state.upsert_resource(protected)
+    return _durable_archive(directory, entries, new_parents) and all(
+        _owned_verified(
+            registry,
+            _claimant(scope, entry.asset_id, entry.resource_key),
+            _safe_target_path(directory, entry.relative_path),
+            entry,
+        )
+        for entry in entries
+    )
+
+
+def _durable_archive(
+    directory: Path, entries: list[SyncedPhotoResource], new_parents: set[Path]
+) -> bool:
+    """Flush the archive bytes, registry and containing directory entries."""
+    base = directory.resolve()
+    parents = new_parents | {base, base.parent, base / ".pyicloud-state"}
+    try:
+        for entry in entries:
+            path = _safe_target_path(base, entry.relative_path)
+            with path.open("rb") as handle:
+                os.fsync(handle.fileno())
+            parent = path.parent
+            while parent != base:
+                parents.add(parent)
+                parent = parent.parent
+        # Flush children before their parents.
+        for parent in sorted(parents, key=lambda path: len(path.parts), reverse=True):
+            fd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except OSError:
+        return False
+    return True

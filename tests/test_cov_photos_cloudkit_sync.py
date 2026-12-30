@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -526,6 +527,7 @@ def test_can_short_circuit_handles_sizeless_and_unreadable_files() -> None:
                 asset_id="asset-present",
                 resource_key="original",
                 relative_path="present.jpg",
+                local_digest=hashlib.sha256(b"abc").hexdigest(),
                 size=None,
                 checksum=None,
                 downloaded_at="2026-04-01T00:00:00+00:00",
@@ -553,6 +555,7 @@ def test_can_short_circuit_handles_sizeless_and_unreadable_files() -> None:
                 asset_id="asset-present",
                 resource_key="original",
                 relative_path="present.jpg",
+                local_digest=hashlib.sha256(b"abc").hexdigest(),
                 size=3,
                 checksum=None,
                 downloaded_at="2026-04-01T00:00:00+00:00",
@@ -886,6 +889,7 @@ def test_is_current_file_branches() -> None:
             asset_id="asset-1",
             resource_key="original",
             relative_path="photo.jpg",
+            local_digest=hashlib.sha256(b"abc").hexdigest(),
             size=3,
             checksum="checksum-1",
             downloaded_at="2026-04-01T00:00:00+00:00",
@@ -896,6 +900,7 @@ def test_is_current_file_branches() -> None:
             asset_id="asset-1",
             resource_key="original",
             relative_path="photo.jpg",
+            local_digest=hashlib.sha256(b"abc").hexdigest(),
             size=3,
             checksum="checksum-2",
             downloaded_at="2026-04-01T00:00:00+00:00",
@@ -904,6 +909,7 @@ def test_is_current_file_branches() -> None:
             asset_id="asset-1",
             resource_key="original",
             relative_path="photo.jpg",
+            local_digest=hashlib.sha256(b"abc").hexdigest(),
             size=3,
             checksum="checksum-1",
             downloaded_at="2026-04-01T00:00:00+00:00",
@@ -918,13 +924,13 @@ def test_is_current_file_branches() -> None:
 
 
 def test_atomic_write_bytes_removes_temp_file_on_failure() -> None:
-    """A failed rename should still clean up the temporary file."""
+    """A failed publication should still clean up the temporary file."""
 
     with _temp_dir("photos-sync-atomic-") as temp_dir:
         target = temp_dir / "photo.jpg"
         with (
             patch(
-                "pyicloud.services.photos.sync.os.replace",
+                "pyicloud.services.photos.sync.os.link",
                 side_effect=OSError("no rename"),
             ),
             pytest.raises(OSError),

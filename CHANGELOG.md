@@ -30,6 +30,21 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   and Photos downloads, reject contradictory ranges and known file lengths,
   clamp resumed ranges to the remaining bytes, and return `total_size` so
   clients can verify full-file assembly.
+- Protect Photos sync archives across deletion-policy changes and account
+  mismatches. Reject incompatible deletion options, validate download lengths
+  and local digests, defer deletion for incomplete originals or unknown
+  capture dates, and require explicit remote deletion before local cleanup.
+- Preserve occupied paths, stage EXIF edits before publication, serialize sync
+  writers and invalidate incomplete inventory cursors. Report conditional
+  deletion actions in dry runs and migrate legacy manifests conservatively.
+- Reserve case and Unicode-equivalent Photos paths across sync targets, persist
+  archive protection in the destination-wide registry, and verify a quarantined
+  file before local removal. Revalidate archive ownership and bytes after
+  persisting deletion protection.
+- Recheck downloads without revision fingerprints, and retry missing metadata
+  without completing the cursor. Preserve media when XMP creation fails, honor
+  changes to the EXIF policy, and report filesystems without safe hard-link
+  publication support.
 
 ## [2026.12.6] - 2026-12-29
 
