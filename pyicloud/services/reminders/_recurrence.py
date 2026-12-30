@@ -1,4 +1,4 @@
-"""Codecs for the selector fields stored on a ``RecurrenceRule`` record.
+"""Selector codecs and write validation for ``RecurrenceRule`` records.
 
 Apple stores every selector (``DaysOfTheWeek`` and the numeric lists) as a JSON
 array inside a CloudKit ``BYTES`` field. CloudKit rejects ``EMPTY_LIST`` and
@@ -13,7 +13,7 @@ import base64
 import json
 from typing import Any
 
-from .models import RecurrenceDayOfWeek
+from .models import RecurrenceDayOfWeek, RecurrenceFrequency, RecurrenceRule
 
 # CloudKit field name -> RecurrenceRule attribute for the plain integer lists.
 INT_SELECTOR_FIELDS: dict[str, str] = {
@@ -23,6 +23,77 @@ INT_SELECTOR_FIELDS: dict[str, str] = {
     "DaysOfTheYear": "days_of_the_year",
     "SetPositions": "set_positions",
 }
+
+# Reminders write policy, not a general EventKit or RFC 5545 validator.
+_ALLOWED_SELECTORS: dict[RecurrenceFrequency, frozenset[str]] = {
+    RecurrenceFrequency.HOURLY: frozenset(),
+    RecurrenceFrequency.DAILY: frozenset({"months_of_the_year"}),
+    RecurrenceFrequency.WEEKLY: frozenset({"days_of_the_week"}),
+    RecurrenceFrequency.MONTHLY: frozenset({
+        "days_of_the_week",
+        "days_of_the_month",
+        "months_of_the_year",
+        "set_positions",
+    }),
+    RecurrenceFrequency.YEARLY: frozenset({
+        "days_of_the_week",
+        *INT_SELECTOR_FIELDS.values(),
+    }),
+}
+
+
+def _validate_weekdays(days: list[RecurrenceDayOfWeek]) -> bool:
+    """Reject invalid or repeated weekday pairs and report whether any is ordinal."""
+    pairs: set[tuple[int, int]] = set()
+    for day in days:
+        weekday, week = day.day_of_the_week, day.week_number
+        if not 1 <= weekday <= 7:
+            raise ValueError("days_of_the_week entries require day_of_the_week in 1..7")
+        if not 0 <= week <= 5:
+            raise ValueError("days_of_the_week entries require week_number in 0..5")
+        pair = (weekday, week)
+        if pair in pairs:
+            raise ValueError(f"days_of_the_week contains duplicate entry {pair}")
+        pairs.add(pair)
+    return any(week for _, week in pairs)
+
+
+def validate_recurrence_rule(rule: RecurrenceRule) -> None:
+    """Check selectors before a write, without restricting CloudKit decoding."""
+    ordinal_weekdays = _validate_weekdays(rule.days_of_the_week)
+    active = {"days_of_the_week"} if rule.days_of_the_week else set()
+    for name, values, limit, signed in (
+        ("days_of_the_month", rule.days_of_the_month, 31, True),
+        ("months_of_the_year", rule.months_of_the_year, 12, False),
+        ("weeks_of_the_year", rule.weeks_of_the_year, 53, True),
+        ("days_of_the_year", rule.days_of_the_year, 366, True),
+        ("set_positions", rule.set_positions, 366, True),
+    ):
+        if values:
+            active.add(name)
+        for value in values:
+            if not 1 <= (abs(value) if signed else value) <= limit:
+                bounds = f"-{limit}..-1 or 1..{limit}" if signed else f"1..{limit}"
+                raise ValueError(f"{name} entry {value} is outside {bounds}")
+        if len(values) != len(set(values)):
+            raise ValueError(f"{name} contains duplicate entries")
+
+    if not rule.frequency_invalid:
+        unsupported = active - _ALLOWED_SELECTORS[rule.frequency]
+        if unsupported:
+            selectors = ", ".join(sorted(unsupported))
+            raise ValueError(
+                f"{rule.frequency.name} recurrence does not support {selectors}"
+            )
+        if rule.frequency == RecurrenceFrequency.WEEKLY and ordinal_weekdays:
+            raise ValueError(
+                "WEEKLY recurrence requires week_number=0 in days_of_the_week"
+            )
+    if rule.set_positions:
+        if not active - {"months_of_the_year", "set_positions"}:
+            raise ValueError("set_positions requires at least one day or week selector")
+        if ordinal_weekdays:
+            raise ValueError("set_positions cannot be combined with ordinal weekdays")
 
 
 def _json_entries(value: object) -> list[Any] | None:

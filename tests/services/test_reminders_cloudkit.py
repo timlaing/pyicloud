@@ -1633,10 +1633,10 @@ class TestRecordToRecurrenceRule:
         assert rr.interval == 2
 
     def test_selector_fields(self, service: RemindersService) -> None:
-        """Selector fields are preserved, including BYTES-encoded days of week."""
+        """Read even legacy selector combinations that are invalid for writes."""
         days = [
             {"dayOfTheWeek": 2, "weekNumber": 0},
-            {"dayOfTheWeek": 4, "weekNumber": 1},
+            {"dayOfTheWeek": 4, "weekNumber": 6},
         ]
         rec = _ck_record(
             "RecurrenceRule",
@@ -1651,7 +1651,7 @@ class TestRecordToRecurrenceRule:
                     "type": "BYTES",
                     "value": base64.b64encode(json.dumps(days).encode()).decode(),
                 },
-                "DaysOfTheMonth": {"type": "INT64_LIST", "value": [1, 15]},
+                "DaysOfTheMonth": {"type": "INT64_LIST", "value": [0, 15, 15, 32]},
                 "MonthsOfTheYear": {"type": "EMPTY_LIST", "value": []},
                 "WeeksOfTheYear": {"type": "INT64_LIST", "value": [2]},
                 "DaysOfTheYear": {"type": "INT64_LIST", "value": [-1]},
@@ -1660,11 +1660,12 @@ class TestRecordToRecurrenceRule:
         )
         rr = service._record_to_recurrence_rule(rec)
 
+        assert rr.frequency == RecurrenceFrequency.WEEKLY
         assert rr.days_of_the_week == [
             RecurrenceDayOfWeek(day_of_the_week=2),
-            RecurrenceDayOfWeek(day_of_the_week=4, week_number=1),
+            RecurrenceDayOfWeek(day_of_the_week=4, week_number=6),
         ]
-        assert rr.days_of_the_month == [1, 15]
+        assert rr.days_of_the_month == [0, 15, 15, 32]
         assert rr.months_of_the_year == []
         assert rr.weeks_of_the_year == [2]
         assert rr.days_of_the_year == [-1]
@@ -2873,23 +2874,23 @@ class TestAdditionalWriteApis:
 
         rr = svc.create_recurrence_rule(
             reminder=reminder,
-            frequency=RecurrenceFrequency.WEEKLY,
+            frequency=RecurrenceFrequency.MONTHLY,
             interval=2,
             occurrence_count=0,
             first_day_of_week=1,
             days_of_the_week=[
                 RecurrenceDayOfWeek(day_of_the_week=2),
-                RecurrenceDayOfWeek(day_of_the_week=4, week_number=1),
+                RecurrenceDayOfWeek(day_of_the_week=4),
             ],
             days_of_the_month=[1, 15],
         )
         assert rr.id.startswith("RecurrenceRule/")
-        assert rr.frequency == RecurrenceFrequency.WEEKLY
+        assert rr.frequency == RecurrenceFrequency.MONTHLY
         assert len(reminder.recurrence_rule_ids) == 1
         create_ops = svc._raw.modify.call_args.kwargs["operations"]
         assert create_ops[1].record.recordType == "RecurrenceRule"
         create_fields = create_ops[1].record.fields
-        assert create_fields["Frequency"].value == int(RecurrenceFrequency.WEEKLY)
+        assert create_fields["Frequency"].value == int(RecurrenceFrequency.MONTHLY)
         assert create_fields["DaysOfTheMonth"].type_tag == "BYTES"
         assert json.loads(create_fields["DaysOfTheMonth"].value) == [1, 15]
         for unset in ("MonthsOfTheYear", "WeeksOfTheYear", "DaysOfTheYear"):
@@ -2897,7 +2898,7 @@ class TestAdditionalWriteApis:
         assert "SetPositions" not in create_fields
         assert json.loads(create_fields["DaysOfTheWeek"].value) == [
             {"dayOfTheWeek": 2, "weekNumber": 0},
-            {"dayOfTheWeek": 4, "weekNumber": 1},
+            {"dayOfTheWeek": 4, "weekNumber": 0},
         ]
 
         svc._raw.modify.reset_mock()
