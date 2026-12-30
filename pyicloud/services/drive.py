@@ -20,6 +20,7 @@ from pyicloud.exceptions import (
     PyiCloudUploadSizeException,
     TokenException,
 )
+from pyicloud.services._drive_download_version import DriveDownloadVersion
 from pyicloud.services._upload_stream import (
     UploadAborted,
     UploadSource,
@@ -144,12 +145,16 @@ class DriveService(BaseService):
         *,
         owner_record_name: str | None = None,
         on_package_download: Callable[[], None] | None = None,
+        on_download_version: Callable[[DriveDownloadVersion | None], None]
+        | None = None,
         **kwargs: Any,
     ) -> Response:
         """Return the raw download response for a Drive file.
 
         If supplied, `on_package_download` runs before downloading via a package
         token, whose serialized byte length can differ from the node's size.
+        An optional `on_download_version` callback observes ordinary data-token
+        version evidence (or None if unavailable) before content dispatch.
         """
         file_params: dict[str, Any] = dict(self.params)
         file_params.update({"document_id": file_id})
@@ -180,17 +185,30 @@ class DriveService(BaseService):
         # failures continue through the session's control-response processing.
         if isinstance(self.session, PyiCloudSession):
             kwargs["opaque_content"] = True
-        data_url = _download_token_url(response_json.get("data_token"))
-        if data_url is not None:
-            url = validator(data_url) if validator else data_url
-            return self.session.get(url, params=self.params, **kwargs)
-        package_url = _download_token_url(response_json.get("package_token"))
-        if package_url is not None:
-            url = validator(package_url) if validator else package_url
-            if on_package_download is not None:
-                on_package_download()
-            return self.session.get(url, params=self.params, **kwargs)
-        raise KeyError("'data_token' nor 'package_token'")
+        data_token = response_json.get("data_token")
+        content_url = _download_token_url(data_token)
+        package = content_url is None
+        if package:
+            content_url = _download_token_url(response_json.get("package_token"))
+        if content_url is None:
+            raise KeyError("'data_token' nor 'package_token'")
+        url = validator(content_url) if validator else content_url
+        if on_download_version is not None:
+            on_download_version(
+                DriveDownloadVersion.from_token(
+                    file_id, response_json, cast(dict[str, Any], data_token), url
+                )
+                if (
+                    not package
+                    and response.status_code == 200
+                    and zone == CLOUD_DOCS_ZONE
+                    and owner_record_name is None
+                )
+                else None
+            )
+        if package and on_package_download is not None:
+            on_package_download()
+        return self.session.get(url, params=self.params, **kwargs)
 
     def get_app_data(self) -> Any:
         """Returns the app library (previously ubiquity)."""

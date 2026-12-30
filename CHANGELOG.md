@@ -25,6 +25,9 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - Report zero-byte Drive files as size `0`, reject invalid size metadata, and
   revalidate cached empty files through their parent folder when known. Apple
   can return HTTP 500 for direct file ID metadata requests.
+- Support resumable MCP downloads of ordinary private Drive files without an
+  HTTP entity tag by binding each continuation to matching data-token revision,
+  content and reference signatures, and the discovered content route.
 
 - Pin the total byte length and strong entity tag (when present) of MCP Drive
   and Photos downloads, reject contradictory ranges and known file lengths,

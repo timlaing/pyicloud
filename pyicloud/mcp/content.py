@@ -13,7 +13,8 @@ from urllib.parse import urlsplit
 
 from requests import Session
 
-from pyicloud.services.drive import DriveNode, DriveService
+from pyicloud.services._drive_download_version import DriveDownloadVersion
+from pyicloud.services.drive import CLOUD_DOCS_ZONE, DriveNode, DriveService
 from pyicloud.services.photos.service import PhotoAsset
 
 from .additional import AdditionalReads, text
@@ -32,6 +33,7 @@ class DownloadState:
     binding: str = ""
     touched: float = field(default_factory=time.monotonic)
     total_size: int | None = None
+    drive_version: DriveDownloadVersion | None = None
 
 
 def clipped_text(value: str, maximum: int) -> tuple[str, bool]:
@@ -96,6 +98,34 @@ def _known_drive_size(resource: DriveNode) -> int | None:
     return None
 
 
+def _private_drive_version_supported(resource: Any) -> bool:
+    """Limit token-based version checks to the observed ordinary private SDK route."""
+    if type(resource) not in {DriveNode} or type(resource.connection) not in {
+        DriveService
+    }:
+        return False
+    data = resource.data
+    document_id = data.get("docwsid")
+    if (
+        not isinstance(document_id, str)
+        or not document_id
+        or data.get("drivewsid") != f"FILE::{CLOUD_DOCS_ZONE}::{document_id}"
+        or data.get("zone") != CLOUD_DOCS_ZONE
+        or data.get("type") != "FILE"
+        or data.get("share")
+        or data.get("shareID")
+        or getattr(resource.open, "__func__", None) is not DriveNode.open
+        or getattr(resource.connection.get_file, "__func__", None)
+        is not DriveService.get_file
+    ):
+        return False
+    try:
+        resource_url(resource.connection.document_root)
+    except ToolFailure:
+        return False
+    return True
+
+
 def _strong_etag(etag: Any) -> str | None:
     """Accept only a syntactically valid strong HTTP entity tag."""
     if isinstance(etag, str) and re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', etag):
@@ -139,6 +169,7 @@ def download_chunk(
     filename: str,
     *,
     expected_size: int | None = None,
+    drive_version: DriveDownloadVersion | None = None,
 ) -> ReadResult:
     """Validate representation size and version before returning a bounded range."""
     try:
@@ -146,6 +177,8 @@ def download_chunk(
         total = _response_total(response, offset, data)
         etag = response.headers.get("ETag")
         if state.etag is not None and etag != state.etag:
+            raise ToolFailure("stale_download")
+        if state.drive_version is not None and drive_version != state.drive_version:
             raise ToolFailure("stale_download")
         if state.total_size is not None and total != state.total_size:
             raise ToolFailure("stale_download")
@@ -156,7 +189,12 @@ def download_chunk(
         next_offset = None if complete else offset + len(data)
         strong_etag = _strong_etag(etag)
         if not complete and strong_etag is None:
-            raise ToolFailure("download_requires_strong_etag")
+            if etag is not None or drive_version is None or state.etag is not None:
+                raise ToolFailure("download_requires_strong_etag")
+            # The ordinary private Drive data-token route has been observed
+            # to keep its original bytes even after same-size replacement.
+            # Never substitute a metadata revision or a byte count alone.
+            state.drive_version = drive_version
         if strong_etag is not None:
             state.etag = strong_etag
         state.total_size = total
@@ -303,17 +341,24 @@ class ContentReads:
             token, state = self._transfer_state(
                 binding, resource, offset, transfer_token
             )
-            chunk_limit, headers = self._download_range(state, offset, maximum)
-            filename, response, expected_size = self._open_download(
-                client, service, resource, version, headers, chunk_limit, previous
+            range_request = self._download_range(state, offset, maximum)
+            filename, response, expected_size, drive_version = self._open_download(
+                client,
+                service,
+                resource,
+                version,
+                range_request,
+                previous,
+                expected_version=state.drive_version,
             )
             result = download_chunk(
                 state,
                 response,
                 offset,
-                chunk_limit,
+                range_request[0],
                 filename,
                 expected_size=expected_size,
+                drive_version=drive_version,
             )
             result.records[0]["transfer_token"] = token
             return result
@@ -342,8 +387,8 @@ class ContentReads:
     def _download_range(
         state: DownloadState, offset: int, maximum: int
     ) -> tuple[int, dict[str, str]]:
-        """Bound a continuation to the pinned representation and strong ETag."""
-        if offset and state.etag is None:
+        """Bound a continuation to the pinned representation and version evidence."""
+        if offset and state.etag is None and state.drive_version is None:
             raise ToolFailure("download_requires_strong_etag")
         # Some content servers ignore a range extending past EOF. Once the
         # representation length is pinned, never request more than remains.
@@ -360,7 +405,7 @@ class ContentReads:
     def _transfer_state(
         self, binding: str, resource: Any, offset: int, token: str
     ) -> tuple[str, DownloadState]:
-        """Pin each independent transfer, not a shared handle, to its own entity tag."""
+        """Pin each independent transfer, not a shared handle, to its own version."""
         if offset == 0:
             if token:
                 raise ToolFailure("invalid_download_transfer")
@@ -503,12 +548,21 @@ class ContentReads:
         service: str,
         resource: Any,
         version: str,
-        headers: dict[str, str],
-        maximum: int,
+        range_request: tuple[int, dict[str, str]],
         previous: dict[BoundedAdapter, float | None],
-    ) -> tuple[str, Any, int | None]:
+        *,
+        expected_version: DriveDownloadVersion | None,
+    ) -> tuple[str, Any, int | None, DriveDownloadVersion | None]:
         """Use only discovered resources with the existing no-redirect range policy."""
+        maximum, headers = range_request
+        drive_version: DriveDownloadVersion | None = None
         limits: dict[BoundedAdapter, int] = {}
+
+        def observe_version(candidate: DriveDownloadVersion | None) -> None:
+            nonlocal drive_version
+            if expected_version is not None and candidate != expected_version:
+                raise ToolFailure("stale_download")
+            drive_version = candidate
 
         def limit(session: Any, value: str | None) -> str:
             url = resource_url(value)
@@ -521,9 +575,16 @@ class ContentReads:
             return url
 
         try:
-            return self._open_limited_download(
-                client, service, resource, version, headers, limit
+            filename, response, expected_size = self._open_limited_download(
+                client,
+                service,
+                resource,
+                version,
+                headers,
+                limit,
+                on_drive_version=observe_version,
             )
+            return filename, response, expected_size, drive_version
         finally:
             for adapter, prior_limit in limits.items():
                 adapter.response_limit = prior_limit
@@ -536,45 +597,65 @@ class ContentReads:
         version: str,
         headers: dict[str, str],
         limit: Callable[[Any, str | None], str],
+        *,
+        on_drive_version: Callable[[DriveDownloadVersion | None], None],
     ) -> tuple[str, Any, int | None]:
         """Apply the transport cap only to content, never token-discovery metadata."""
-        expected_size = None
         if service == "drive":
-            filename = text(resource.name)
-            session = (
-                resource.connection.session if isinstance(resource, DriveNode) else None
+            return ContentReads._open_drive_download(
+                resource, headers, limit, on_drive_version
             )
-            package = False
-
-            def mark_package() -> None:
-                nonlocal package
-                package = True
-
-            options = (
-                {"on_package_download": mark_package}
-                if isinstance(resource, DriveNode)
-                else {}
-            )
-            response = resource.open(
-                stream=True,
-                headers=headers,
-                allow_redirects=False,
-                download_url_validator=lambda value: limit(session, value),
-                **options,
-            )
-            if isinstance(resource, DriveNode) and not package:
-                expected_size = _known_drive_size(resource)
+        filename = text(resource.filename)
+        if type(resource) in {PhotoAsset}:
+            value = PhotoAsset.download_url(resource, version)
         else:
-            filename = text(resource.filename)
-            if type(resource) in {PhotoAsset}:
-                value = PhotoAsset.download_url(resource, version)
-            else:
-                urls = getattr(resource, "download_urls", None)
-                if not isinstance(urls, dict):
-                    raise ToolFailure("unsupported_photo_url_producer")
-                value = urls.get(version)
-            url = limit(client.session, value)
-            response = client.session.get(
-                url, stream=True, headers=headers, allow_redirects=False
-            )
+            urls = getattr(resource, "download_urls", None)
+            if not isinstance(urls, dict):
+                raise ToolFailure("unsupported_photo_url_producer")
+            value = urls.get(version)
+        url = limit(client.session, value)
+        response = client.session.get(
+            url, stream=True, headers=headers, allow_redirects=False
+        )
+        return filename, response, None
+
+    @staticmethod
+    def _open_drive_download(
+        resource: Any,
+        headers: dict[str, str],
+        limit: Callable[[Any, str | None], str],
+        on_drive_version: Callable[[DriveDownloadVersion | None], None],
+    ) -> tuple[str, Any, int | None]:
+        """Verify discovered Drive version evidence before requesting content."""
+        filename = text(resource.name)
+        session = (
+            resource.connection.session if isinstance(resource, DriveNode) else None
+        )
+        package = False
+
+        def mark_package() -> None:
+            nonlocal package
+            package = True
+
+        options: dict[str, Any] = (
+            {"on_package_download": mark_package}
+            if isinstance(resource, DriveNode)
+            else {}
+        )
+        if _private_drive_version_supported(resource):
+            options["on_download_version"] = on_drive_version
+        else:
+            on_drive_version(None)
+        response = resource.open(
+            stream=True,
+            headers=headers,
+            allow_redirects=False,
+            download_url_validator=lambda value: limit(session, value),
+            **options,
+        )
+        expected_size = (
+            _known_drive_size(resource)
+            if isinstance(resource, DriveNode) and not package
+            else None
+        )
         return filename, response, expected_size
