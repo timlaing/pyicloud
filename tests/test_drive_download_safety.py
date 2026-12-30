@@ -1,7 +1,9 @@
 """Regression tests for complete, non-destructive Drive CLI downloads."""
 
 from collections.abc import Iterator
+import errno
 import io
+import os
 from pathlib import Path
 import tempfile
 from typing import Any
@@ -373,16 +375,72 @@ def test_destination_inspection_failure_closes_response(download_dir: Path) -> N
 
 
 def test_no_clobber_publication_requires_hard_link_support(download_dir: Path) -> None:
-    """Unsupported filesystems fail safely rather than falling back to clobbering."""
+    """Unsupported filesystems fail safely with a hard-link hint."""
     output = download_dir / "file.bin"
     response = _response([b"abc"])
+    error = OSError(errno.ENOTSUP, "Operation not supported")
     with (
-        patch("pyicloud.cli.context.os.link", side_effect=OSError("unsupported")),
-        pytest.raises(CLIAbort, match="Unable to save"),
+        patch("pyicloud.cli.context.os.link", side_effect=error),
+        pytest.raises(CLIAbort, match="hard links") as raised,
     ):
         write_response_to_path(response, output, expected_size=3)
+    assert "Operation not supported" in str(raised.value)
+    assert "--overwrite" in str(raised.value)
     response.close.assert_called_once_with()
     assert not list(download_dir.iterdir())
+
+
+def test_save_failure_includes_os_reason(download_dir: Path) -> None:
+    """Local I/O failures report the underlying reason to the CLI user."""
+    output = download_dir / "file.bin"
+    response = _response([b"abc"])
+    error = OSError(errno.ENOSPC, "No space left on device")
+    with (
+        patch("pyicloud.cli.context.os.fsync", side_effect=error),
+        pytest.raises(CLIAbort, match="No space left on device"),
+    ):
+        write_response_to_path(response, output, expected_size=3)
+    assert not output.exists()
+
+
+def test_directory_fsync_persists_publication(download_dir: Path) -> None:
+    """Publication flushes both the staged file and its directory entry."""
+    output = download_dir / "file.bin"
+    with patch("pyicloud.cli.context.os.fsync", wraps=os.fsync) as fsync:
+        write_response_to_path(_response([b"abc"]), output, expected_size=3)
+    assert fsync.call_count == 2
+    assert output.read_bytes() == b"abc"
+
+
+def test_directory_fsync_failure_warns_without_erasing_success(
+    download_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A directory sync error after publication warns without hiding success."""
+    output = download_dir / "file.bin"
+    error = OSError(errno.EIO, "I/O error")
+    with patch("pyicloud.cli.context.os.fsync", side_effect=[None, error]):
+        write_response_to_path(_response([b"abc"]), output, expected_size=3)
+    assert "Could not sync Drive download directory" in caplog.text
+    assert "I/O error" in caplog.text
+    assert output.read_bytes() == b"abc"
+
+
+def test_directory_open_for_sync_failure_warns(
+    download_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Filesystems that cannot open a directory fd warn without failing publication."""
+    output = download_dir / "file.bin"
+    real_open = os.open
+
+    def guarded_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(path) == download_dir:
+            raise OSError(errno.EPERM, "Operation not permitted")
+        return real_open(path, flags, *args, **kwargs)
+
+    with patch("pyicloud.cli.context.os.open", side_effect=guarded_open):
+        write_response_to_path(_response([b"abc"]), output, expected_size=3)
+    assert "Could not open Drive download directory for sync" in caplog.text
+    assert output.read_bytes() == b"abc"
 
 
 @pytest.mark.parametrize("size", [0, "0", 3, "3"])

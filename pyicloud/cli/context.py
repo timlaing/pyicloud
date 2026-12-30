@@ -1044,6 +1044,26 @@ def check_download_destination(output: Path, *, overwrite: bool) -> None:
         raise CLIAbort("Drive download destination already exists. Use --overwrite.")
 
 
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort flush of the directory entry after publication."""
+    logger = logging.getLogger(__name__)
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError as exc:
+        logger.warning(
+            "Could not open Drive download directory for sync: %s (%s)", directory, exc
+        )
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        logger.warning(
+            "Could not sync Drive download directory: %s (%s)", directory, exc
+        )
+    finally:
+        os.close(fd)
+
+
 def write_response_to_path(
     response: Any,
     output: Path,
@@ -1075,7 +1095,17 @@ def write_response_to_path(
             os.replace(temporary, output)
         else:
             # Linking publishes the complete file without a check-then-clobber race.
-            os.link(temporary, output)
+            try:
+                os.link(temporary, output)
+            except FileExistsError:
+                raise
+            except OSError as exc:
+                raise CLIAbort(
+                    "Unable to publish the Drive download without overwriting: "
+                    f"{exc}. The destination filesystem may not "
+                    "support hard links; pass --overwrite to use atomic rename."
+                ) from exc
+        _fsync_directory(output.parent)
     except FileExistsError as exc:
         raise CLIAbort(
             "Drive download destination already exists. Use --overwrite."
@@ -1083,7 +1113,7 @@ def write_response_to_path(
     except RequestException as exc:
         raise CLIAbort("Drive download was interrupted.") from exc
     except OSError as exc:
-        raise CLIAbort("Unable to save the Drive download.") from exc
+        raise CLIAbort(f"Unable to save the Drive download: {exc}") from exc
     finally:
         if temporary is not None:
             try:
