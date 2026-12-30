@@ -13,7 +13,14 @@ from typing import Any
 import typer
 
 from pyicloud.base import PyiCloudService
-from pyicloud.cli.context import CLIAbort, CLIState, get_state, service_call
+from pyicloud.cli.context import (
+    CLIAbort,
+    CLIState,
+    check_download_destination,
+    get_state,
+    service_call,
+    write_photo_to_path,
+)
 from pyicloud.cli.normalize import (
     normalize_album,
     normalize_photo,
@@ -821,6 +828,9 @@ def photos_download(
     ),
     library: str = typer.Option("root", "--library", help=_PHOTO_LIBRARY_KEY_HELP),
     output: Path = typer.Option(..., "--output", help="Destination file path."),
+    overwrite: bool = typer.Option(
+        False, "--overwrite", help="Replace an existing regular file on success."
+    ),
     version: str = typer.Option(
         "original", "--version", help="Photo version to download."
     ),
@@ -861,6 +871,7 @@ def photos_download(
     except KeyError as err:
         raise CLIAbort(f"No photo matched '{photo_id}'.") from err
 
+    check_download_destination(output, overwrite=overwrite, service="Photos")
     data = service_call(
         "Photos",
         lambda: photo.download(version=version),
@@ -868,8 +879,16 @@ def photos_download(
     )
     if data is None:
         raise CLIAbort("No data was returned for that photo version.")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(data)
+    resource = photo.resources.get(version)
+    if (
+        resource is not None
+        and resource.size is not None
+        and resource.size != len(data)
+    ):
+        raise CLIAbort(
+            "Photos download size disagrees with the selected resource metadata."
+        )
+    write_photo_to_path(data, output, overwrite=overwrite)
     if state.json_output:
         state.write_json({
             "photo_id": photo_id,

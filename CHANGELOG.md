@@ -10,6 +10,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Changed
 
+- `icloud photos download` preserves existing files by default; pass
+  `--overwrite` to replace a regular file on success.
 - `icloud drive download` preserves existing local files by default. Use
   `--overwrite` to replace a regular file after successful verification.
 
@@ -22,6 +24,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   download token metadata without issuing a content request.
 - Verify Drive CLI download status and byte counts before publishing files
   atomically, preserving existing contents on failed transfers.
+- Stage standalone Photos CLI downloads and publish atomically after checking
+  the local write and the selected resource size when available.
 - Report zero-byte Drive files as size `0`, reject invalid size metadata, and
   revalidate cached empty files through their parent folder when known. Apple
   can return HTTP 500 for direct file ID metadata requests.

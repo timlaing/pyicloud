@@ -61,6 +61,7 @@ icloud photos list --library 'shared:<zoneName>' --album Favorites --limit 20 --
 icloud photos list --album Favorites --since 2025-06-01 --until 2025-08-31 --username jappleseed@apple.com
 icloud photos get photo-id-123 --format json --username jappleseed@apple.com
 icloud photos get photo-id-123 --library 'shared:<zoneName>' --format json --username jappleseed@apple.com
+icloud photos download photo-id-123 --output ./photo.jpg --username jappleseed@apple.com
 icloud photos sync --directory ./downloads --recent 30 --folder-structure '{:%Y/%m}' --username jappleseed@apple.com
 icloud photos sync --library 'shared:<zoneName>' --directory ./shared-downloads --username jappleseed@apple.com
 icloud photos sync --directory ./downloads --album Favorites --size original --live-photo-size medium --username jappleseed@apple.com
@@ -79,6 +80,20 @@ Library-key notes:
 - `shared` is the Shared Albums / shared-stream module and is not a
   drop-in substitute for CloudKit library reads, `sync-cursor`, `sync`, or
   `watch`
+
+The standalone `download` command preserves existing files by default. Pass
+`--overwrite` to replace an existing regular file only after the downloaded
+bytes have been staged successfully. Directories and destination symlinks
+are rejected. If the selected photo version has a known resource size, the
+byte count must match before publication. Without a known resource size, the
+command can verify the local write but not the completeness of the remote
+resource. The Photos SDK still downloads the selected resource into memory.
+
+The command writes to a private temporary file in the destination directory,
+flushes it, and publishes it atomically. The default no-overwrite publication
+requires a filesystem that supports hard links; `--overwrite` uses atomic
+rename instead and permits replacement of an existing regular file. Failed
+writes leave the previous file intact. This is separate from `sync` and `watch`.
 
 `list` accepts `--since` and `--until` to keep photos captured in a date range.
 Both take an ISO date or datetime: `--since` is inclusive, a bare `--until` date
