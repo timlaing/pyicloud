@@ -115,6 +115,10 @@ If you currently use `icloudpd`, the equivalent workflow in `pyicloud` is:
 - For private-library downloader workflows, `sync` and `watch` are the intended
   replacement path. Shared streams remain a separate surface.
 
+The `--dry-run` and `--only-print-filenames` options read existing sync state
+through a non-mutating snapshot. If SQLite has pending WAL changes, wait for
+the writer to close before retrying.
+
 Common option mappings:
 
 - `icloudpd --directory DIR` -> `icloud photos sync --directory DIR`

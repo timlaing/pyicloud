@@ -587,6 +587,84 @@ def test_run_photo_sync_only_print_does_not_create_output_or_state() -> None:
         temp_dir.rmdir()
 
 
+@pytest.fixture(name="populated_preview_destination")
+def fixture_populated_preview_destination() -> Iterator[tuple[Path, DummyService]]:
+    """Create an existing archive and manifest for preview regression tests."""
+    destination = Path(tempfile.mkdtemp(prefix="photos-preview-", dir=TEST_BASE))
+    try:
+        service = DummyService(
+            DummyAlbum("All Photos", [DummyAsset("a", "a.jpg")]),
+            cursor="cursor",
+        )
+        run_photo_sync(service, PhotoSyncOptions(directory=destination))
+        yield destination, service
+    finally:
+        for path in sorted(destination.rglob("*"), reverse=True):
+            if path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                path.rmdir()
+        destination.rmdir()
+
+
+def test_preview_rejects_pending_wal(
+    populated_preview_destination: tuple[Path, DummyService],
+) -> None:
+    """Preview cannot modify an active writer's SQLite WAL or shared memory."""
+    destination, service = populated_preview_destination
+    options = PhotoSyncOptions(directory=destination, dry_run=True)
+    with SQLitePhotoSyncState(options.state_path()) as writer:
+        writer.set_sync_cursor("new")
+        with pytest.raises(PhotosServiceException, match="pending WAL"):
+            run_photo_sync(service, options)
+        assert writer.get_sync_cursor() == "new"
+
+
+def test_preview_rejects_changed_snapshot(
+    populated_preview_destination: tuple[Path, DummyService],
+) -> None:
+    """Discard an immutable snapshot when the underlying state changes."""
+    destination, service = populated_preview_destination
+    with (
+        patch.object(
+            SQLitePhotoSyncState, "_preview_signature", side_effect=[(1,), (2,)]
+        ),
+        pytest.raises(PhotosServiceException, match="changed during preview"),
+    ):
+        run_photo_sync(service, PhotoSyncOptions(directory=destination, dry_run=True))
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "only_print_filenames"])
+def test_populated_preview_preserves_destination(
+    populated_preview_destination: tuple[Path, DummyService], mode: str
+) -> None:
+    """A preview of an existing destination leaves every file unchanged."""
+    destination, _ = populated_preview_destination
+    service = DummyService(
+        DummyAlbum("All Photos", [DummyAsset("a", "a.jpg")]),
+        cursor="2",
+    )
+    before = {
+        path.relative_to(destination): path.read_bytes()
+        for path in destination.rglob("*")
+        if path.is_file()
+    }
+    run_photo_sync(
+        service,
+        PhotoSyncOptions(
+            directory=destination,
+            dry_run=mode == "dry_run",
+            only_print_filenames=mode == "only_print_filenames",
+        ),
+    )
+    after = {
+        path.relative_to(destination): path.read_bytes()
+        for path in destination.rglob("*")
+        if path.is_file()
+    }
+    assert before == after
+
+
 def test_run_photo_sync_rejects_remote_delete_with_until_found() -> None:
     """Remote deletion must not combine with partial until-found scans."""
 

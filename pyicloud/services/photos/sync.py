@@ -236,6 +236,7 @@ def run_photo_sync(  # noqa: S3776
         options.state_path(),
         ephemeral=(options.dry_run or options.only_print_filenames)
         and not options.state_path().exists(),
+        preview=options.dry_run or options.only_print_filenames,
     )
 
     with state_backend as state:

@@ -9,6 +9,8 @@ import sqlite3
 from types import TracebackType
 from typing import Protocol, runtime_checkable
 
+from .exceptions import PhotosServiceException
+
 
 @dataclass(slots=True)
 class SyncedPhotoResource:
@@ -64,8 +66,9 @@ class PhotoSyncState(Protocol):
 class SQLitePhotoSyncState:
     """SQLite-backed manifest and sync-token store for a photo sync target."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, preview: bool = False) -> None:
         self.db_path = db_path
+        self._preview = preview
         self._conn: sqlite3.Connection | None = None
 
     def __enter__(self) -> SQLitePhotoSyncState:
@@ -85,8 +88,11 @@ class SQLitePhotoSyncState:
 
         if self._conn is not None:
             return
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path)
+        if self._preview:
+            self._conn = self._preview_snapshot()
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(self.db_path)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
@@ -109,6 +115,48 @@ class SQLitePhotoSyncState:
             """
         )
         self._conn.commit()
+
+    def _preview_signature(self) -> tuple[int, ...]:
+        """Reject pending WAL changes instead of touching SQLite sidecars."""
+        wal = self.db_path.with_name(f"{self.db_path.name}-wal")
+        if wal.exists() and wal.stat().st_size:
+            raise PhotosServiceException(
+                "Cannot preview photo sync state with pending WAL changes. "
+                "Retry after the writer closes or a non-destructive sync recovers it."
+            )
+        stat = self.db_path.stat()
+        return (
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+        )
+
+    def _preview_snapshot(self) -> sqlite3.Connection:
+        # A normal mode=ro connection can still create WAL and SHM files.
+        # An immutable connection does not acquire locks or synchronize with a
+        # writer. Read only a database without pending WAL changes and reject a change
+        # during the copy. A preview is advisory, never deletion authority.
+        signature = self._preview_signature()
+        destination = sqlite3.connect(":memory:")
+        try:
+            source = sqlite3.connect(
+                f"{self.db_path.resolve().as_uri()}?mode=ro&immutable=1", uri=True
+            )
+            try:
+                source.backup(destination)
+            finally:
+                source.close()
+            if signature != self._preview_signature():
+                raise PhotosServiceException(
+                    "Photo sync state changed during preview. "
+                    "Retry after sync finishes."
+                )
+        except (OSError, sqlite3.Error, PhotosServiceException):
+            destination.close()
+            raise
+        return destination
 
     def close(self) -> None:
         """Close the SQLite connection if it is open."""
@@ -303,9 +351,10 @@ def create_photo_sync_state(
     db_path: Path,
     *,
     ephemeral: bool = False,
+    preview: bool = False,
 ) -> PhotoSyncState:
     """Return the appropriate sync-state backend for one sync target."""
 
     if ephemeral:
         return MemoryPhotoSyncState()
-    return SQLitePhotoSyncState(db_path)
+    return SQLitePhotoSyncState(db_path, preview=preview)
