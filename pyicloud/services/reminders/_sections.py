@@ -1,0 +1,346 @@
+"""
+List sections for the Reminders service.
+
+A section is a ``ListSection`` record that references its list. Which reminder
+sits in which section is stored on the list record, as a JSON asset shared by
+every reminder in the list. Each write therefore merges into the current asset
+and is conditional on the list's change tag.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping
+import hashlib
+import json
+import time
+from typing import Any
+import uuid
+
+from pyicloud.common.cloudkit import (
+    CKModifyOperation,
+    CKRecord,
+    CKWriteParent,
+    CKWriteRecord,
+    CKZoneChangesZoneReq,
+    CKZoneID,
+    CKZoneIDReq,
+)
+
+from ._protocol import (
+    _as_raw_id,
+    _as_record_name,
+    _generate_resolution_token_map,
+    _merge_resolution_token_map,
+)
+from ._support import _assert_modify_success, _assert_read_success
+from .client import CloudKitRemindersClient
+from .exceptions import RemindersApiError
+from .models import ListSection
+
+_DATA_FIELD = "MembershipsOfRemindersInSectionsAsData"
+_CHECKSUM_FIELD = "MembershipsOfRemindersInSectionsChecksum"
+_CHECKSUM_TOKEN = "membershipsOfRemindersInSectionsChecksum"
+_SCHEMA_VERSION = 20230430
+_APPLE_EPOCH_OFFSET = 978307200.0
+_WRITE_ATTEMPTS = 4
+
+
+def _is_conflict(error: RemindersApiError) -> bool:
+    """Report whether CloudKit rejected a write because the record changed."""
+    payload = error.payload
+    records = payload.get("records") if isinstance(payload, Mapping) else None
+    return isinstance(records, list) and any(
+        isinstance(record, Mapping) and record.get("serverErrorCode") == "CONFLICT"
+        for record in records
+    )
+
+
+class RemindersSectionsAPI:
+    """Section reads and writes for one Reminders zone."""
+
+    def __init__(
+        self,
+        get_raw: Callable[[], CloudKitRemindersClient],
+        zone_id: CKZoneIDReq,
+    ) -> None:
+        self._get_raw = get_raw
+        self._zone_id = zone_id
+
+    def sections(self, list_id: str) -> list[ListSection]:
+        """Return the live sections of ``list_id``, oldest first.
+
+        CloudKit has no per-list index for sections, so this walks the zone's
+        ``ListSection`` changes.
+        """
+        list_record_name = _as_record_name(list_id, "List")
+        found: dict[str, tuple[int, ListSection]] = {}
+        sync_token: str | None = None
+        more_coming = True
+        while more_coming:
+            response = self._get_raw().changes(
+                zone_req=CKZoneChangesZoneReq(
+                    zoneID=CKZoneID.model_validate(self._zone_id.model_dump()),
+                    desiredRecordTypes=["ListSection"],
+                    syncToken=sync_token,
+                )
+            )
+            more_coming = False
+            for zone in response.zones:
+                _assert_read_success(zone.records, "Fetch list sections")
+                for record in zone.records:
+                    self._collect(found, record, list_record_name)
+                sync_token = zone.syncToken
+                more_coming = more_coming or bool(zone.moreComing)
+        return [section for _, section in sorted(found.values(), key=lambda v: v[0])]
+
+    def _collect(
+        self,
+        found: dict[str, tuple[int, ListSection]],
+        record: object,
+        list_record_name: str,
+    ) -> None:
+        """Apply one change-feed entry to the sections found so far."""
+        name = getattr(record, "recordName", None)
+        if not isinstance(name, str):
+            return
+        found.pop(name, None)
+        if not isinstance(record, CKRecord) or record.recordType != "ListSection":
+            return
+        fields = record.fields
+        parent = fields.get_value("List")
+        if parent is None or parent.recordName != list_record_name:
+            return
+        if fields.get_value("Deleted"):
+            return
+        canonical = fields.get_value("CanonicalName")
+        created = fields.get_value("CreationDate")
+        found[name] = (
+            int(created.timestamp() * 1000) if created else 0,
+            ListSection(
+                id=name,
+                list_id=list_record_name,
+                name=fields.get_value("DisplayName") or canonical or "",
+                canonical_name=canonical,
+                record_change_tag=record.recordChangeTag,
+            ),
+        )
+
+    def lookup(self, list_id: str, section_ids: Iterable[str]) -> list[ListSection]:
+        """Return the live sections of ``list_id`` among ``section_ids``.
+
+        Much cheaper than ``sections()`` when the IDs are already known, for
+        example from ``memberships()``. Unknown IDs are left out.
+        """
+        names = sorted({_as_record_name(i, "ListSection") for i in section_ids})
+        if not names:
+            return []
+        list_record_name = _as_record_name(list_id, "List")
+        response = self._get_raw().lookup(names, zone_id=self._zone_id)
+        _assert_read_success(
+            [
+                record
+                for record in response.records
+                if getattr(record, "serverErrorCode", None) != "NOT_FOUND"
+            ],
+            "Look up list sections",
+        )
+        found: dict[str, tuple[int, ListSection]] = {}
+        for record in response.records:
+            if isinstance(record, CKRecord):
+                self._collect(found, record, list_record_name)
+        return [section for _, section in sorted(found.values(), key=lambda v: v[0])]
+
+    def create_section(
+        self, list_id: str, name: str, *, canonical_name: str | None = None
+    ) -> ListSection:
+        """Create a section in ``list_id``."""
+        if not name.strip():
+            raise ValueError("A section needs a name")
+        list_record_name = _as_record_name(list_id, "List")
+        record_name = _as_record_name(str(uuid.uuid4()).upper(), "ListSection")
+        canonical = canonical_name or name
+        response = self._get_raw().modify(
+            operations=[
+                CKModifyOperation(
+                    operationType="create",
+                    record=CKWriteRecord.model_validate({
+                        "recordName": record_name,
+                        "recordType": "ListSection",
+                        "fields": {
+                            "CanonicalName": {
+                                "type": "STRING",
+                                "value": canonical,
+                                "isEncrypted": True,
+                            },
+                            "DisplayName": {
+                                "type": "STRING",
+                                "value": name,
+                                "isEncrypted": True,
+                            },
+                            "List": {
+                                "type": "REFERENCE",
+                                "value": {
+                                    "recordName": list_record_name,
+                                    "action": "VALIDATE",
+                                },
+                            },
+                            "CreationDate": {
+                                "type": "TIMESTAMP",
+                                "value": int(time.time() * 1000),
+                            },
+                            "Deleted": {"type": "INT64", "value": 0},
+                            "Imported": {"type": "INT64", "value": 0},
+                            "ResolutionTokenMap": {
+                                "type": "STRING",
+                                "value": _generate_resolution_token_map([
+                                    "canonicalName",
+                                    "displayName",
+                                    "list",
+                                    "creationDate",
+                                    "minimumSupportedVersion",
+                                ]),
+                            },
+                        },
+                        "parent": CKWriteParent(recordName=list_record_name),
+                    }),
+                )
+            ],
+            zone_id=self._zone_id,
+        )
+        _assert_modify_success(response, "Create list section")
+        return ListSection(
+            id=record_name,
+            list_id=list_record_name,
+            name=name,
+            canonical_name=canonical,
+        )
+
+    def memberships(self, list_id: str) -> dict[str, str]:
+        """Map each sectioned reminder ID in ``list_id`` to its section ID."""
+        document = self._document(self._list_record(list_id))
+        return {
+            _as_record_name(entry["memberID"], "Reminder"): _as_record_name(
+                entry["groupID"], "ListSection"
+            )
+            for entry in document["memberships"]
+            if entry.get("groupID")
+        }
+
+    def assign(self, list_id: str, assignments: Mapping[str, str | None]) -> None:
+        """Move reminders into sections; a ``None`` section removes one.
+
+        The write is retried against the latest asset when the list changed
+        underneath it, so concurrent edits to other reminders survive.
+        """
+        if not assignments:
+            return
+        changes = {
+            _as_raw_id(reminder, "Reminder"): (
+                None if section is None else _as_raw_id(section, "ListSection")
+            )
+            for reminder, section in assignments.items()
+        }
+        for attempt in range(1, _WRITE_ATTEMPTS + 1):
+            record = self._list_record(list_id)
+            document = self._document(record)
+            entries = [
+                entry
+                for entry in document["memberships"]
+                if entry["memberID"] not in changes
+            ]
+            modified_on = time.time() - _APPLE_EPOCH_OFFSET
+            entries.extend(
+                {"memberID": member, "groupID": group, "modifiedOn": modified_on}
+                for member, group in changes.items()
+                if group is not None
+            )
+            document["memberships"] = entries
+            try:
+                self._write(record, document)
+                return
+            except RemindersApiError as exc:
+                if attempt == _WRITE_ATTEMPTS or not _is_conflict(exc):
+                    raise
+
+    def _list_record(self, list_id: str) -> CKRecord:
+        record_name = _as_record_name(list_id, "List")
+        response = self._get_raw().lookup([record_name], zone_id=self._zone_id)
+        _assert_read_success(response.records, "Look up list sections")
+        for record in response.records:
+            if isinstance(record, CKRecord) and record.recordName == record_name:
+                return record
+        raise LookupError(f"List not found: {record_name}")
+
+    def _document(self, record: CKRecord) -> dict[str, Any]:
+        """Decode the membership asset, refusing anything unreadable.
+
+        Treating a bad asset as empty would let the next write erase every
+        membership in the list.
+        """
+        asset = record.fields.get_value(_DATA_FIELD)
+        if asset is None:
+            return {"minimumSupportedVersion": _SCHEMA_VERSION, "memberships": []}
+        data = asset.downloadedData
+        if data is None:
+            if not asset.downloadURL:
+                raise RemindersApiError(
+                    f"Section memberships of {record.recordName} cannot be downloaded"
+                )
+            data = self._get_raw().download_asset_bytes(asset.downloadURL)
+        try:
+            document: dict[str, Any] = json.loads(data)
+            if not all(
+                isinstance(entry["memberID"], str) for entry in document["memberships"]
+            ):
+                raise TypeError("memberID is not a string")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RemindersApiError(
+                f"Section memberships of {record.recordName} are not readable"
+            ) from exc
+        return document
+
+    def _write(self, record: CKRecord, document: dict[str, Any]) -> None:
+        if not record.recordChangeTag:
+            raise RemindersApiError(f"List {record.recordName} has no change tag")
+        data = json.dumps(document, separators=(",", ":")).encode("utf-8")
+        token = self._get_raw().upload_asset(
+            record_type="List",
+            field_name=_DATA_FIELD,
+            record_name=record.recordName,
+            data=data,
+            zone_id=self._zone_id,
+        )
+        response = self._get_raw().modify(
+            operations=[
+                CKModifyOperation(
+                    operationType="update",
+                    record=CKWriteRecord.model_validate({
+                        "recordName": record.recordName,
+                        "recordType": "List",
+                        "recordChangeTag": record.recordChangeTag,
+                        "fields": {
+                            _DATA_FIELD: {
+                                "type": "ASSETID",
+                                "value": token.model_dump(
+                                    mode="json", exclude_none=True
+                                ),
+                            },
+                            _CHECKSUM_FIELD: {
+                                "type": "STRING",
+                                "value": hashlib.sha512(data).hexdigest(),
+                                "isEncrypted": True,
+                            },
+                            "ResolutionTokenMap": {
+                                "type": "STRING",
+                                "value": _merge_resolution_token_map(
+                                    record.fields.get_value("ResolutionTokenMap"),
+                                    [_CHECKSUM_TOKEN],
+                                ),
+                            },
+                        },
+                    }),
+                )
+            ],
+            zone_id=self._zone_id,
+        )
+        _assert_modify_success(response, "Write section memberships")

@@ -52,6 +52,7 @@ from ._support import (
     _refresh_record_change_tag,
     _response_record_change_tag,
 )
+from .client import CloudKitRemindersClient
 from .exceptions import CRDTDecodeError, CRDTStructureError, RemindersApiError
 from .models import (
     Alarm,
@@ -335,6 +336,16 @@ class RemindersWriteAPI:
             set_positions=set_positions or [],
             record_change_tag=record_change_tag,
         )
+
+    @property
+    def get_raw(self) -> Callable[[], CloudKitRemindersClient]:
+        """Raw client provider of the zone this API writes to."""
+        return self._get_raw
+
+    @property
+    def zone_id(self) -> CKZoneIDReq:
+        """Zone this API writes to."""
+        return self._zone_id
 
     @staticmethod
     def _completion_datetime(
