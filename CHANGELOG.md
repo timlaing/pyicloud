@@ -8,6 +8,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [2026.12.7] - 2026-12-31
 
+### Added
+
+- Opt in to creating a missing date alarm in the same atomic write as a timed
+  due-date update with `RemindersService.update(..., ensure_alarm=True)`.
+
 ### Changed
 
 - `icloud drive download` preserves existing local files by default. Use
