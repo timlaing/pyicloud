@@ -50,14 +50,14 @@ _LIST_DISCOVERY_PAGE_SIZE = 200
 
 def _is_reminder_tombstone(rec: CKTombstoneRecord | CKRecord) -> bool:
     # CloudKit usually leaves out recordType, even on a mixed-record feed.
+    if "/" in rec.recordName and not rec.recordName.startswith("Reminder/"):
+        return False
     record_type = (
         rec.recordType
         if isinstance(rec, CKRecord)
         else (rec.model_extra or {}).get("recordType")
     )
-    return not rec.recordName.startswith("Hashtag/") and (
-        not isinstance(record_type, str) or record_type == "Reminder"
-    )
+    return not isinstance(record_type, str) or record_type == "Reminder"
 
 
 def _tombstone_change(record_name: str) -> ReminderChangeEvent:

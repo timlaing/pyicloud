@@ -129,6 +129,32 @@ def test_sync_changes_defaults_to_the_reminder_feed(
     raw.current_sync_token.assert_not_called()
 
 
+def test_sync_changes_only_counts_reminder_tombstones_without_record_type(
+    sync_service: tuple[RemindersService, MagicMock],
+) -> None:
+    """Non-reminder prefixes must not emit deletions or consume the limit."""
+    service, raw = sync_service
+    raw.changes.return_value = _page(
+        *(
+            CKTombstoneRecord(recordName=name, deleted=True)
+            for name in (
+                "List/foo",
+                "Alarm/foo",
+                "Attachment/foo",
+                "foo",
+                "Reminder/bar",
+            )
+        )
+    )
+
+    batch = service.sync_changes(max_changes=2)
+
+    assert batch.changes == [
+        ReminderChangeEvent(type="deleted", reminder_id="foo"),
+        ReminderChangeEvent(type="deleted", reminder_id="Reminder/bar"),
+    ]
+
+
 def test_sync_changes_handles_typed_tombstones_from_wire_json(
     sync_service: tuple[RemindersService, MagicMock],
 ) -> None:
