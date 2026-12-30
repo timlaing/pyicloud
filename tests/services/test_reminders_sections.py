@@ -12,7 +12,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from pyicloud.common.cloudkit import (
+    CKErrorItem,
     CKLookupResponse,
+    CKModifyOperation,
     CKModifyResponse,
     CKRecord,
     CKZoneChangesResponse,
@@ -62,14 +64,18 @@ def page(records: list[CKRecord], more: bool = False) -> CKZoneChangesResponse:
     )
 
 
-def list_response(asset: bool = True, tag: str | None = "t1") -> CKLookupResponse:
-    """Build a list lookup, optionally carrying a membership asset."""
-    fields: dict[str, Any] = {}
+def list_response(
+    asset: bool = True, tag: str | None = "t1", *, token_map: str | None = None
+) -> CKLookupResponse:
+    """Build a list lookup with optional membership asset and token map."""
+    fields: dict[str, object] = {}
     if asset:
         fields["MembershipsOfRemindersInSectionsAsData"] = {
             "type": "ASSETID",
             "value": {"downloadURL": "https://example.invalid/asset"},
         }
+    if token_map is not None:
+        fields["ResolutionTokenMap"] = {"type": "STRING", "value": token_map}
     return CKLookupResponse(
         records=[
             CKRecord.model_validate({
@@ -184,6 +190,27 @@ def test_sections_by_id(service: RemindersService, raw: MagicMock) -> None:
     assert [s.name for s in found] == ["a"]
     raw.changes.assert_not_called()
     assert not service.sections(LIST, ids=[])
+
+
+def test_sections_by_id_across_lookup_batches(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """A second batch is fetched and its records participate in the global sort."""
+    ids = [f"foo{i:03d}" for i in range(201)]
+    names = [f"ListSection/{section_id}" for section_id in ids]
+    records = [section_record(name, created=201 - i) for i, name in enumerate(ids)]
+    raw.lookup.side_effect = [
+        CKLookupResponse(records=list(records[:200])),
+        CKLookupResponse(records=list(records[200:])),
+    ]
+
+    found = service.sections(LIST, ids=ids)
+
+    assert [call.args for call in raw.lookup.call_args_list] == [
+        (names[:200],),
+        (names[200:],),
+    ]
+    assert [section.id for section in found] == names[::-1]
 
 
 def test_memberships_are_keyed_by_record_name(service: RemindersService) -> None:
@@ -303,12 +330,53 @@ def test_missing_list_and_change_tag(service: RemindersService, raw: MagicMock) 
         service.section_memberships(LIST)
 
 
+@pytest.mark.parametrize(
+    ("code", "expected_error"),
+    [("NOT_FOUND", LookupError), ("BAD_REQUEST", RemindersApiError)],
+)
+def test_list_lookup_error_record(
+    service: RemindersService,
+    raw: MagicMock,
+    code: str,
+    expected_error: type[Exception],
+) -> None:
+    """Only a missing list is reported as a lookup error, on reads and writes."""
+    raw.lookup.side_effect = answer(
+        CKLookupResponse(
+            records=[CKErrorItem(recordName=LIST.id, serverErrorCode=code)]
+        )
+    )
+
+    with pytest.raises(expected_error, match=LIST.id):
+        service.section_memberships(LIST)
+    with pytest.raises(expected_error, match=LIST.id):
+        service.assign_sections(LIST, {"Reminder/R1": None})
+    raw.download_asset_bytes.assert_not_called()
+    raw.upload_asset.assert_not_called()
+
+
 def test_create_section(service: RemindersService, raw: MagicMock) -> None:
-    """A section is a child of its list and keeps its canonical name."""
+    """A section is a child of its list and carries the acknowledged revision."""
+
+    def acknowledge(
+        *, operations: list[CKModifyOperation], **_: object
+    ) -> CKModifyResponse:
+        return CKModifyResponse(
+            records=[
+                CKRecord(
+                    recordName=operations[0].record.recordName,
+                    recordType="ListSection",
+                    recordChangeTag="foo-tag",
+                )
+            ]
+        )
+
+    raw.modify.side_effect = acknowledge
     created = service.create_section(LIST, "Fruit", canonical_name="Produce")
     record = raw.modify.call_args.kwargs["operations"][0].record
     assert record.parent.recordName == "List/L1"
     assert (created.name, created.canonical_name) == ("Fruit", "Produce")
+    assert created.record_change_tag == "foo-tag"
     with pytest.raises(ValueError):
         service.create_section(LIST, " ")
 
@@ -362,27 +430,40 @@ def test_asset_counter_advances_only_when_present(
 ) -> None:
     """An existing asset counter moves with the data; none is invented."""
     name = "membershipsOfRemindersInSectionsAsData"
-    listing = list_response()
-    record = listing.records[0]
-    assert isinstance(record, CKRecord)
     entry = {"counter": 3, "modificationTime": 1.0, "replicaID": "R"}
-    stored = CKRecord.model_validate({
-        **record.model_dump(mode="json"),
-        "fields": {
-            **record.model_dump(mode="json")["fields"],
-            "ResolutionTokenMap": {
-                "type": "STRING",
-                "value": json.dumps({"map": {name: entry} if has_counter else {}}),
-            },
-        },
-    })
-    raw.lookup.side_effect = answer(CKLookupResponse(records=[stored]))
+    token_map = json.dumps({"map": {name: entry} if has_counter else {}})
+    raw.lookup.side_effect = answer(list_response(token_map=token_map))
     service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
     written = raw.modify.call_args.kwargs["operations"][0].record
     tokens = json.loads(written.fields["ResolutionTokenMap"].value)["map"]
     assert (name in tokens) is has_counter
     if has_counter:
         assert tokens[name]["counter"] == 4
+
+
+@pytest.mark.parametrize(
+    "token_map",
+    [
+        "not json",
+        "[]",
+        '{"map": 3}',
+        '{"map": ["membershipsOfRemindersInSectionsAsData"]}',
+    ],
+)
+def test_assign_recovers_from_malformed_token_map(
+    service: RemindersService, raw: MagicMock, token_map: str
+) -> None:
+    """Malformed metadata is rebuilt without inventing an asset counter."""
+    raw.lookup.side_effect = answer(list_response(token_map=token_map))
+
+    service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
+
+    assert uploaded(raw) == {"R1": "S1", "R2": "S2"}
+    written = raw.modify.call_args.kwargs["operations"][0].record
+    tokens = json.loads(written.fields["ResolutionTokenMap"].value)["map"]
+    checksum = "membershipsOfRemindersInSectionsChecksum"
+    assert set(tokens) == {checksum}
+    assert tokens[checksum]["counter"] == 1
 
 
 def test_sections_carry_the_list_route(

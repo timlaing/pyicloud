@@ -33,7 +33,11 @@ from ._protocol import (
     _generate_resolution_token_map,
     _merge_resolution_token_map,
 )
-from ._support import _assert_modify_success, _assert_read_success
+from ._support import (
+    _assert_modify_success,
+    _assert_read_success,
+    _response_record_change_tag,
+)
 from .client import CloudKitRemindersClient
 from .exceptions import RemindersApiError
 from .models import ListSection
@@ -56,6 +60,20 @@ def _is_conflict(error: RemindersApiError) -> bool:
         isinstance(record, Mapping) and record.get("serverErrorCode") in _CONFLICT_CODES
         for record in records
     )
+
+
+def _has_asset_counter(token_map: str | None) -> bool:
+    """Check for an existing asset counter without requiring valid metadata."""
+    if not token_map:
+        return False
+    try:
+        document: object = json.loads(token_map)
+    except ValueError:
+        return False
+    if not isinstance(document, dict):
+        return False
+    tokens: object = document.get("map")
+    return isinstance(tokens, dict) and _DATA_TOKEN in tokens
 
 
 class RemindersSectionsAPI:
@@ -140,22 +158,23 @@ class RemindersSectionsAPI:
         example from ``memberships()``. Unknown IDs are left out.
         """
         names = sorted({_as_record_name(i, "ListSection") for i in section_ids})
-        if not names:
-            return []
         list_record_name = _as_record_name(list_id, "List")
-        response = self._get_raw().lookup(names, zone_id=self._zone_id)
-        _assert_read_success(
-            [
-                record
-                for record in response.records
-                if getattr(record, "serverErrorCode", None) != "NOT_FOUND"
-            ],
-            "Look up list sections",
-        )
         found: dict[str, tuple[int, ListSection]] = {}
-        for record in response.records:
-            if isinstance(record, CKRecord):
-                self._collect(found, record, list_record_name)
+        for start in range(0, len(names), _LOOKUP_BATCH):
+            response = self._get_raw().lookup(
+                names[start : start + _LOOKUP_BATCH], zone_id=self._zone_id
+            )
+            _assert_read_success(
+                [
+                    record
+                    for record in response.records
+                    if getattr(record, "serverErrorCode", None) != "NOT_FOUND"
+                ],
+                "Look up list sections",
+            )
+            for record in response.records:
+                if isinstance(record, CKRecord):
+                    self._collect(found, record, list_record_name)
         return [section for _, section in sorted(found.values(), key=lambda v: v[0])]
 
     def create_section(
@@ -221,6 +240,7 @@ class RemindersSectionsAPI:
             list_id=list_record_name,
             name=name,
             canonical_name=canonical,
+            record_change_tag=_response_record_change_tag(response, record_name),
             scope=self._scope,
             zone_name=self._zone_name,
             zone_owner=self._zone_owner,
@@ -322,7 +342,14 @@ class RemindersSectionsAPI:
     def _list_record(self, list_id: str) -> CKRecord:
         record_name = _as_record_name(list_id, "List")
         response = self._get_raw().lookup([record_name], zone_id=self._zone_id)
-        _assert_read_success(response.records, "Look up list sections")
+        _assert_read_success(
+            [
+                record
+                for record in response.records
+                if getattr(record, "serverErrorCode", None) != "NOT_FOUND"
+            ],
+            "Look up list sections",
+        )
         for record in response.records:
             if isinstance(record, CKRecord) and record.recordName == record_name:
                 return record
@@ -368,7 +395,7 @@ class RemindersSectionsAPI:
         modified = [_CHECKSUM_TOKEN]
         # Apple's devices do not always keep a counter for the asset itself,
         # but one that exists must move with the data.
-        if token_map and _DATA_TOKEN in json.loads(token_map).get("map", {}):
+        if _has_asset_counter(token_map):
             modified.append(_DATA_TOKEN)
         token = self._get_raw().upload_asset(
             record_type="List",
