@@ -1606,12 +1606,13 @@ def test_legacy_manifest_recovery_does_not_adopt_unverified_bytes() -> None:
 
 def test_destination_lock_rejects_overlapping_writer() -> None:
     """A second writer cannot race cleanup or archive protection."""
+    assets = [DummyAsset("a", "a.jpg")]
     with (
         _review_temp() as destination,
         lock_photo_destination(destination),
         pytest.raises(PhotosServiceException, match="destination lock"),
     ):
-        _sync_case(destination, [DummyAsset("a", "a.jpg")])
+        _sync_case(destination, assets)
 
 
 def test_existing_xmp_sidecar_is_preserved() -> None:
@@ -2104,6 +2105,7 @@ def test_sidecar_failure_does_not_repeat_media_download() -> None:
 
 def test_unsupported_hard_link_reports_destination_requirement() -> None:
     """A filesystem without safe publication support must fail explicitly."""
+    assets = [DummyAsset("a", "a.jpg")]
     with _review_temp() as destination:
         with (
             patch(
@@ -2112,7 +2114,7 @@ def test_unsupported_hard_link_reports_destination_requirement() -> None:
             ),
             pytest.raises(PhotosServiceException, match="hard-link support"),
         ):
-            _sync_case(destination, [DummyAsset("a", "a.jpg")])
+            _sync_case(destination, assets)
         assert not list(destination.glob(".pyicloud-sync-*"))
         assert not (destination / "a.jpg").exists()
 
@@ -2193,13 +2195,14 @@ def test_durable_archive_flushes_new_destination_ancestors() -> None:
 
 def test_redirected_registry_is_rejected() -> None:
     """Do not write a destination's shared registry into another directory."""
+    assets = [DummyAsset("a", "a.jpg")]
     with _review_temp() as folder:
         destination = folder / "destination"
         destination.mkdir()
         (destination / ".pyicloud-state").symlink_to(folder)
         try:
             with pytest.raises(PhotosServiceException, match="redirected destination"):
-                _sync_case(destination, [DummyAsset("a", "a.jpg")])
+                _sync_case(destination, assets)
         finally:
             (destination / ".pyicloud-state").unlink()
 

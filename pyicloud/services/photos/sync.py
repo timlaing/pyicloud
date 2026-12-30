@@ -31,6 +31,7 @@ from .materialize import (
 )
 from .models import PhotoResource
 from .state import (
+    SYNC_STATE_DIRECTORY,
     PhotoSyncState,
     SyncedPhotoResource,
     create_photo_sync_state,
@@ -106,7 +107,7 @@ class PhotoSyncOptions:
     def state_root(self) -> Path:
         """Return the directory where sync state should be stored."""
 
-        return self.state_dir or self.directory / ".pyicloud-state"
+        return self.state_dir or self.directory / SYNC_STATE_DIRECTORY
 
     def state_path(self) -> Path:
         """Return the SQLite path for this sync target."""
@@ -266,7 +267,7 @@ def run_photo_sync(  # noqa: S3776
         preview=preview,
     )
 
-    registry_path = options.directory / ".pyicloud-state" / "paths.sqlite3"
+    registry_path = options.directory / SYNC_STATE_DIRECTORY / "paths.sqlite3"
     if registry_path.parent.is_symlink() or registry_path.is_symlink():
         raise PhotosServiceException("Refusing redirected destination sync state.")
     registry_backend = create_photo_sync_state(
@@ -313,6 +314,10 @@ def run_photo_sync(  # noqa: S3776
         if options.recent is not None:
             cutoff = datetime.now(timezone.utc) - timedelta(days=options.recent)
         now_local = datetime.now().astimezone()
+        # Evaluate retention eligibility for previews without executing deletion.
+        retention_check_options: PhotoSyncOptions = replace(
+            options, dry_run=False, only_print_filenames=False
+        )
 
         for asset in _iter_sync_assets(service, selected_library, options):
             present_assets.add(asset.id)
@@ -599,7 +604,7 @@ def run_photo_sync(  # noqa: S3776
                     result.skipped_count += 1
             if _should_delete_remote_asset(
                 asset=asset,
-                options=replace(options, dry_run=False, only_print_filenames=False),
+                options=retention_check_options,
                 asset_ready_for_delete=asset_ready_for_delete and complete_original,
                 asset_confirmed_local=asset_confirmed_local or preview,
                 now_local=now_local,
@@ -929,7 +934,7 @@ def _sanitize_path_component(value: str, *, fallback: str) -> str:
 
 def _safe_target_path(directory: Path, relative_path: str) -> Path:
     base = directory.resolve(strict=False)
-    if PurePosixPath(_path_key(relative_path)).parts[:1] == (".pyicloud-state",):
+    if PurePosixPath(_path_key(relative_path)).parts[:1] == (SYNC_STATE_DIRECTORY,):
         raise PhotosServiceException("Refusing to access internal sync state.")
     target = (base / relative_path).resolve(strict=False)
     try:
@@ -1391,7 +1396,7 @@ def _protect_archive(
     ):
         return False
     for entry in entries:
-        protected = replace(entry, archived=True)
+        protected: SyncedPhotoResource = replace(entry, archived=True)
         _store_claim(
             registry, _claimant(scope, entry.asset_id, entry.resource_key), protected
         )
@@ -1412,7 +1417,7 @@ def _durable_archive(
 ) -> bool:
     """Flush the archive bytes, registry and containing directory entries."""
     base = directory.resolve()
-    parents = new_parents | {base, base.parent, base / ".pyicloud-state"}
+    parents = new_parents | {base, base.parent, base / SYNC_STATE_DIRECTORY}
     try:
         for entry in entries:
             path = _safe_target_path(base, entry.relative_path)

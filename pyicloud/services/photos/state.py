@@ -12,6 +12,8 @@ from typing import Protocol, runtime_checkable
 
 from .exceptions import PhotosServiceException
 
+SYNC_STATE_DIRECTORY = ".pyicloud-state"
+
 
 @dataclass(slots=True)
 class SyncedPhotoResource:
@@ -458,7 +460,7 @@ def lock_photo_destination(directory: Path) -> Generator[None, None, None]:
     SQLite releases the lock on process exit. The empty lock database remains
     on disk; deleting it during another sync would defeat coordination.
     """
-    root = directory.resolve() / ".pyicloud-state"
+    root = directory.resolve() / SYNC_STATE_DIRECTORY
     root.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(root / "writer.sqlite3", timeout=0)
     try:
