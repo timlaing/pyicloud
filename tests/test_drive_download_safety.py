@@ -386,6 +386,27 @@ def test_cli_open_api_errors_report_cleanly(
     assert not output.exists()
 
 
+@pytest.mark.parametrize("path", ["/", "/report.txt"])
+@pytest.mark.parametrize(
+    ("reason", "code", "abort"),
+    [
+        ("Invalid Drive file size", None, True),
+        ("Apple outage", 503, False),
+    ],
+)
+def test_cli_drive_list_metadata_error_reporting(
+    path: str, reason: str, code: int | None, abort: bool
+) -> None:
+    """Malformed Drive metadata becomes CLIAbort; 5xx keeps the outage path."""
+    api = FakeAPI()
+    error = PyiCloudAPIResponseException(reason, code)
+    with patch("pyicloud.cli.commands.drive.normalize_drive_node", side_effect=error):
+        result = _invoke(api, "drive", "list", path)
+    expected = CLIAbort if abort else PyiCloudAPIResponseException
+    assert isinstance(result.exception, expected)
+    assert reason in str(result.exception)
+
+
 def test_cli_missing_download_representation_aborts(download_dir: Path) -> None:
     """A token response without a usable URL reports a clean CLI error."""
     api = FakeAPI()

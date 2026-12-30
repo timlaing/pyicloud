@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import typer
 
@@ -45,6 +46,17 @@ def _resolve_drive_node_or_abort(
         raise CLIAbort(f"Path not found: {path}") from err
 
 
+def _normalize_drive_nodes(*nodes: Any) -> list[dict[str, Any]]:
+    """Normalize Drive nodes, turning invalid metadata into a clean CLI error."""
+
+    try:
+        return [normalize_drive_node(node) for node in nodes]
+    except PyiCloudAPIResponseException as exc:
+        if is_server_error(exc):
+            raise
+        raise CLIAbort(str(exc)) from exc
+
+
 @app.command("list")
 def drive_list(
     ctx: typer.Context,
@@ -77,7 +89,7 @@ def drive_list(
     drive = service_call("Drive", lambda: api.drive, account_name=api.account_name)
     node = _resolve_drive_node_or_abort(drive, path, trash=trash)
     if node.type == "file":
-        node_payload = normalize_drive_node(node)
+        node_payload = _normalize_drive_nodes(node)[0]
         if state.json_output:
             state.write_json(node_payload)
             return
@@ -97,7 +109,7 @@ def drive_list(
         )
         return
 
-    payload = [normalize_drive_node(child) for child in node.get_children()]
+    payload = _normalize_drive_nodes(*node.get_children())
     if state.json_output:
         state.write_json(payload)
         return
@@ -152,6 +164,7 @@ def drive_download(
         raise CLIAbort("Only files can be downloaded.")
     check_download_destination(output, overwrite=overwrite)
     is_package = False
+    response: Any = None
 
     def mark_package() -> None:
         nonlocal is_package
@@ -163,21 +176,25 @@ def drive_download(
             headers={"Accept-Encoding": "identity"},
             on_package_download=mark_package,
         )
-        try:
-            # open() can refresh stale zero-byte metadata. Package serialization,
-            # unlike ordinary file content, can differ from the logical node size.
-            expected_size = None if is_package else node.size
-        except BaseException:
-            response.close()
-            raise
+        # open() can refresh stale zero-byte metadata. Package serialization,
+        # unlike ordinary file content, can differ from the logical node size.
+        expected_size = None if is_package else node.size
     except PyiCloudAPIResponseException as exc:
+        if response is not None:
+            response.close()
         if is_server_error(exc):
             raise
         raise CLIAbort(str(exc)) from exc
     except KeyError as exc:
+        if response is not None:
+            response.close()
         raise CLIAbort(
             "No downloadable representation is available for this Drive file."
         ) from exc
+    except BaseException:
+        if response is not None:
+            response.close()
+        raise
     write_response_to_path(
         response, output, expected_size=expected_size, overwrite=overwrite
     )
