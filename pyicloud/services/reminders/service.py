@@ -9,7 +9,7 @@ Public API:
   - RemindersService.sync_cursor() -> str
   - RemindersService.iter_changes(since=None) -> Iterable[ReminderChangeEvent]
   - RemindersService.create(...)
-  - RemindersService.update(reminder) -> None
+  - RemindersService.update(reminder, *, ensure_alarm=False) -> None
   - RemindersService.delete(reminder) -> None
   - RemindersService.move(reminder, target_list) -> list[Reminder]
   - RemindersService.reconcile_move(reminder, source, target, ...) -> list[Reminder]
@@ -367,13 +367,16 @@ class RemindersService(BaseService):
             alarm=alarm,
         )
 
-    def update(self, reminder: Reminder) -> None:
+    def update(self, reminder: Reminder, *, ensure_alarm: bool = False) -> None:
         """
         Persist changes made to a ``Reminder`` model back to iCloud.
 
         Fetch the reminder, mutate its fields locally, then pass it to
         ``update()``. Date alarms follow the due date: they move with a timed
         due date and are deleted when the due date is cleared or made all-day.
+        With ``ensure_alarm=True``, a missing date alarm for a timed due date
+        is created in the same request, leaving other alarms intact. A timed
+        due date without a usable IANA time zone raises ``ValueError``.
         """
         reads, writes = self._apis_for(reminder)
         date_alarms = (
@@ -385,7 +388,7 @@ class RemindersService(BaseService):
             if reminder.alarm_ids
             else []
         )
-        writes.update(reminder, date_alarms)
+        writes.update(reminder, date_alarms, ensure_alarm=ensure_alarm)
 
     def delete(self, reminder: Reminder) -> None:
         """
