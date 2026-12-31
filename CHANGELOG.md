@@ -30,6 +30,9 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   and Photos downloads, reject contradictory ranges and known file lengths,
   clamp resumed ranges to the remaining bytes, and return `total_size` so
   clients can verify full-file assembly.
+- Stop the Find My background monitor when the manager's initial devices read
+  fails, so repeated setup attempts no longer leave unreachable monitor threads
+  behind.
 
 ## [2026.12.6] - 2026-12-29
 
@@ -47,9 +50,6 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   password and verification code submissions unchanged.
 - Preserve existing XMP sidecars, including ones created concurrently, and
   publish new sidecars without replacing occupied paths.
-- Stop the Find My background monitor when the manager's initial devices read
-  fails, so repeated setup attempts no longer leave unreachable monitor threads
-  behind.
 
 ## [2026.12.5] - 2026-12-28
 
