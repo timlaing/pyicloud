@@ -15,6 +15,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Photos sync and watch count complete assets for `--until-found` so a current still cannot hide a missing Live Photo video.
+
 - Photos sync retries incomplete album scans and skips local and remote deletion when album counts disagree.
 
 - Photos sync keeps the iCloud copy when a requested XMP sidecar cannot be verified.

@@ -941,7 +941,7 @@ def photos_sync(
         None,
         "--until-found",
         min=1,
-        help="Stop after N consecutive already-current files.",
+        help="Stop after N consecutive assets with all requested files current.",
     ),
     skip_videos: bool = typer.Option(
         False,
@@ -1118,7 +1118,7 @@ def photos_watch(  # noqa: S3776
         None,
         "--until-found",
         min=1,
-        help="Stop after N consecutive already-current files.",
+        help="Stop after N consecutive assets with all requested files current.",
     ),
     skip_videos: bool = typer.Option(
         False,

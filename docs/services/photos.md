@@ -196,17 +196,25 @@ If you currently use `icloudpd`, the equivalent workflow in `pyicloud` is:
 - For private-library downloader workflows, `sync` and `watch` are the intended
   replacement path. Shared streams remain a separate surface.
 
+Three options need special attention when migrating.
+
+- `icloudpd --recent N` selects the latest N assets. PyiCloud's `--recent N`
+  selects assets added within the past N **days**.
+- `--until-found N` counts consecutive assets with all requested media already
+  current. A Live Photo counts once. Repairing either component resets the
+  count. Use a full scan to find gaps beyond the stopping point.
+- `icloudpd --skip-live-photos` omits the video companion. PyiCloud's
+  `--skip-live-photos` omits the entire pair. Use `--skip-videos` to keep
+  the still image if you also want to exclude standalone videos.
+
 Common option mappings:
 
 - `icloudpd --directory DIR` -> `icloud photos sync --directory DIR`
-- `icloudpd --recent N` -> `icloud photos sync --recent N`
-- `icloudpd --until-found N` -> `icloud photos sync --until-found N`
 - `icloudpd --album NAME` -> `icloud photos sync --album NAME`
 - `icloudpd --folder-structure FORMAT` -> `icloud photos sync --folder-structure FORMAT`
 - `icloudpd --size SIZE` -> `icloud photos sync --size SIZE`
 - `icloudpd --live-photo-size SIZE` -> `icloud photos sync --live-photo-size SIZE`
 - `icloudpd --skip-videos` -> `icloud photos sync --skip-videos`
-- `icloudpd --skip-live-photos` -> `icloud photos sync --skip-live-photos`
 - `icloudpd --align-raw MODE` -> `icloud photos sync --align-raw MODE`
 - `icloudpd --xmp-sidecar` -> `icloud photos sync --xmp-sidecar`
 - `icloudpd --set-exif-datetime` -> `icloud photos sync --set-exif-datetime`

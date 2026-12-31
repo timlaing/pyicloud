@@ -2413,3 +2413,66 @@ def test_overlapping_albums_checked_individually(mock_photo_album: Any) -> None:
         assert not run_photo_sync(service, options).short_circuited
         assert run_photo_sync(service, options).short_circuited
         assert asset.downloaded_versions == ["original"]
+
+
+def _live_sync_asset() -> DummyAsset:
+    asset = DummyAsset("live", "live.jpg", is_live_photo=True)
+    asset.resources["original_video"] = PhotoResource(
+        key="original_video",
+        filename="live.mov",
+        url="https://example.invalid/live.mov",
+        size=len(b"live:original_video"),
+        type="com.apple.quicktime-movie",
+        checksum="video",
+    )
+    return asset
+
+
+@pytest.mark.parametrize("missing", ["live.mov", "live.jpg"])
+def test_until_found_repairs_live_pair_before_stopping(missing: str) -> None:
+    """Neither half of a repaired pair can trigger an early stop."""
+    with _review_temp() as folder:
+        live = _live_sync_asset()
+        _sync_case(folder, [live])
+        (folder / missing).unlink()
+        later = DummyAsset("later", "later.jpg")
+        result = _sync_case(folder, [live, later], until_found=1)
+        assert result.downloaded_count == 2
+        assert (folder / missing).is_file()
+        assert later.downloaded_versions == ["original"]
+
+
+def test_until_found_counts_live_pair_once() -> None:
+    """Two files from one asset cannot satisfy a two-asset threshold."""
+    with _review_temp() as folder:
+        live = _live_sync_asset()
+        second = DummyAsset("second", "second.jpg")
+        later = DummyAsset("later", "later.jpg")
+        _sync_case(folder, [live, second])
+        result = _sync_case(folder, [live, second, later], until_found=2)
+        assert result.skipped_count == 3
+        assert not later.downloaded_versions
+
+
+def test_until_found_resets_on_incomplete_live_selection() -> None:
+    """Missing companion metadata interrupts a streak even with a current still."""
+    with _review_temp() as folder:
+        first = DummyAsset("first", "first.jpg")
+        live = _live_sync_asset()
+        second = DummyAsset("second", "second.jpg")
+        later = DummyAsset("later", "later.jpg")
+        _sync_case(folder, [first, live, second])
+        del live.resources["original_video"]
+        _sync_case(folder, [first, live, second, later], until_found=2)
+        assert later.downloaded_versions == ["original"]
+
+
+def test_until_found_respects_skipped_video() -> None:
+    """An intentionally excluded companion is not required for early stopping."""
+    with _review_temp() as folder:
+        live = _live_sync_asset()
+        later = DummyAsset("later", "later.jpg")
+        _sync_case(folder, [live], skip_videos=True)
+        _sync_case(folder, [live, later], skip_videos=True, until_found=1)
+        assert live.downloaded_versions == ["original"]
+        assert not later.downloaded_versions

@@ -330,6 +330,7 @@ def run_photo_sync(  # noqa: S3776
             added_at = _asset_datetime(asset, "added_date", "asset_date")
             if cutoff is not None:
                 if added_at is None:
+                    consecutive_seen = 0
                     _record_skip(
                         result, asset.id, "asset", asset.filename, "unknown-added-date"
                     )
@@ -341,6 +342,7 @@ def run_photo_sync(  # noqa: S3776
             resources = _select_resources(asset, options)
             if not resources:
                 if not _intentionally_excluded(asset, options):
+                    consecutive_seen = 0
                     _record_skip(
                         result,
                         asset.id,
@@ -350,12 +352,14 @@ def run_photo_sync(  # noqa: S3776
                     )
                     sync_complete = False
                 continue
-            if not _complete_selection(asset, resources, options):
+            selection_complete = _complete_selection(asset, resources, options)
+            if not selection_complete:
                 sync_complete = False
             asset_ready_for_delete = not incomplete
             asset_confirmed_local = False
             asset_paths: list[str] = []
             confirmed: list[SyncedPhotoResource] = []
+            current_resources = 0
             for resource_key, resource in resources:
                 manifest = state.get_resource(asset.id, resource_key)
                 relative_path = (
@@ -385,7 +389,6 @@ def run_photo_sync(  # noqa: S3776
                     )
                     result.skipped_count += 1
                     asset_ready_for_delete = False
-                    consecutive_seen = 0
                     sync_complete = False
                     continue
                 data = None
@@ -416,7 +419,6 @@ def run_photo_sync(  # noqa: S3776
                         )
                         sync_complete = False
                         asset_ready_for_delete = False
-                        consecutive_seen = 0
                         continue
                     current = hashlib.sha256(data).hexdigest() == (
                         manifest.source_digest
@@ -450,15 +452,9 @@ def run_photo_sync(  # noqa: S3776
                     ):
                         sync_complete = False
                         asset_ready_for_delete = False
-                        consecutive_seen = 0
                         continue
-                    consecutive_seen += 1
-                    if (
-                        options.until_found is not None
-                        and consecutive_seen >= options.until_found
-                    ):
-                        sync_complete = False
-                        break
+                    if not preview or manifest.checksum:
+                        current_resources += 1
                     continue
 
                 if manifest is not None and target_path.exists():
@@ -478,7 +474,6 @@ def run_photo_sync(  # noqa: S3776
                 target_path = _safe_target_path(options.directory, relative_path)
                 reserved_paths.add(_path_key(relative_path))
                 asset_paths.append(relative_path)
-                consecutive_seen = 0
                 action = "listed" if options.only_print_filenames else "downloaded"
                 if options.dry_run:
                     action = "listed"
@@ -672,11 +667,18 @@ def run_photo_sync(  # noqa: S3776
                         asset.filename,
                         "unverified-originals",
                     )
-            if (
-                options.until_found is not None
-                and consecutive_seen >= options.until_found
-            ):
-                break
+            if options.until_found is not None:
+                if (
+                    selection_complete
+                    and current_resources == len(resources)
+                    and getattr(asset, "_download_refreshes", 0) == refreshes_before
+                ):
+                    consecutive_seen += 1
+                else:
+                    consecutive_seen = 0
+                if consecutive_seen >= options.until_found:
+                    sync_complete = False
+                    break
 
         for name in incomplete:
             sync_complete = False
