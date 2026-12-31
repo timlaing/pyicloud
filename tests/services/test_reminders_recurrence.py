@@ -7,14 +7,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from pyicloud.common.cloudkit import CKModifyResponse
-from pyicloud.services.reminders import RemindersService
+from pyicloud.services import reminders
+from pyicloud.services.reminders import RemindersService, validate_recurrence_rule
 from pyicloud.services.reminders._recurrence import (
     decode_days_of_week,
     decode_int_selector,
     encode_days_of_week,
     encode_days_of_week_field,
     encode_int_selector_field,
-    validate_recurrence_rule,
 )
 from pyicloud.services.reminders.models import (
     RecurrenceDayOfWeek,
@@ -154,6 +154,10 @@ _NUMERIC_SELECTORS = (
 
 class TestValidateSelectors:
     """Check write-only selector bounds, uniqueness, and combinations."""
+
+    def test_public_export(self) -> None:
+        """The validator is part of the Reminders package's public API."""
+        assert "validate_recurrence_rule" in reminders.__all__
 
     @pytest.mark.parametrize(("selector", "limit", "signed"), _NUMERIC_SELECTORS)
     def test_numeric_selector_limits(

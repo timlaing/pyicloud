@@ -1,5 +1,6 @@
 """Public API for the Reminders service."""
 
+from ._recurrence import validate_recurrence_rule
 from .models import (
     AlarmWithTrigger,
     ListRemindersResult,
@@ -16,4 +17,5 @@ __all__ = [
     "Reminder",
     "ReminderChangeEvent",
     "RemindersList",
+    "validate_recurrence_rule",
 ]
