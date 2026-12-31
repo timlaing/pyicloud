@@ -2323,3 +2323,93 @@ def test_invalid_generated_xmp_blocks_retention() -> None:
         assert b"a\x01b" in (folder / "a.jpg.xmp").read_bytes()
         assert not asset.deleted
         assert any(item.reason == "unverified-xmp" for item in result.items)
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_partial_album_retries_same_cursor(mock_photo_album: Any, repeat: bool) -> None:
+    """An empty or repeated page must not seal a partial inventory."""
+    assets = [DummyAsset(str(i), f"{i}.jpg") for i in range(5)]
+    mock_photo_album._page_size = 4
+    service = DummyService(mock_photo_album, cursor="same")
+    with (
+        _review_temp() as folder,
+        patch.object(mock_photo_album, "_get_len", return_value=5),
+    ):
+        options = PhotoSyncOptions(directory=folder)
+        with patch.object(
+            mock_photo_album,
+            "_get_photos_at",
+            side_effect=[assets[:2], assets[:2] if repeat else []],
+        ) as pages:
+            first = run_photo_sync(service, options)
+            assert pages.call_count == 2
+            assert first.downloaded_count == 2
+            assert any(item.reason == "incomplete-album-scan" for item in first.items)
+        with patch.object(
+            mock_photo_album, "_get_photos_at", side_effect=[assets[:4], assets[4:]]
+        ):
+            second = run_photo_sync(service, options)
+            assert not second.short_circuited
+            assert second.downloaded_count == 3
+            assert run_photo_sync(service, options).short_circuited
+        assert all(asset.downloaded_versions == ["original"] for asset in assets)
+
+
+@pytest.mark.parametrize("expected", [0, 3])
+def test_partial_album_blocks_deletion(mock_photo_album: Any, expected: int) -> None:
+    """A count disagreement in either direction prevents both forms of deletion."""
+    asset = DummyAsset("a", "a.jpg")
+    service = DummyService(mock_photo_album, cursor="next")
+    with (
+        _review_temp() as folder,
+        patch.object(mock_photo_album, "_get_len", return_value=expected),
+        patch.object(mock_photo_album, "_get_photos_at", return_value=[asset]),
+        patch.object(
+            service.libraries["root"], "confirms_asset_removed", return_value=True
+        ) as confirm,
+    ):
+        _sync_case(folder, [DummyAsset("old", "old.jpg")])
+        run_photo_sync(service, PhotoSyncOptions(directory=folder, auto_delete=True))
+        confirm.assert_not_called()
+        assert (folder / "old.jpg").exists()
+        result = run_photo_sync(
+            service, PhotoSyncOptions(directory=folder, keep_icloud_recent_days=0)
+        )
+        assert not asset.deleted
+        assert any(item.reason == "incomplete-album-scan" for item in result.items)
+
+
+def test_legacy_cursor_rechecks_inventory_once() -> None:
+    """An old completion marker cannot conceal a missing photo after upgrade."""
+    with _review_temp() as folder:
+        first = DummyAsset("a", "a.jpg")
+        result = _sync_case(folder, [first])
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            state.conn.execute(
+                "UPDATE sync_meta SET key = 'sync_cursor' "
+                "WHERE key = 'verified_sync_cursor'"
+            )
+            state.conn.commit()
+        assets = [first, DummyAsset("b", "b.jpg")]
+        assert _sync_case(folder, assets).downloaded_count == 1
+        assert first.downloaded_versions == ["original"]
+        assert _sync_case(folder, assets).short_circuited
+
+
+def test_overlapping_albums_checked_individually(mock_photo_album: Any) -> None:
+    """Membership in a second album counts even if the file was already seen."""
+    asset = DummyAsset("a", "a.jpg")
+    service = DummyService(DummyAlbum("First", [asset]), cursor="same")
+    service.libraries["root"].albums.append(mock_photo_album)
+    with (
+        _review_temp() as folder,
+        patch.object(mock_photo_album, "_get_len", side_effect=[2, 1]),
+        patch.object(mock_photo_album, "_get_photos_at", return_value=[asset]),
+    ):
+        options = PhotoSyncOptions(directory=folder, albums=("First", "Test Album"))
+        first = run_photo_sync(service, options)
+        assert first.downloaded_count == 1
+        assert any(item.reason == "incomplete-album-scan" for item in first.items)
+        assert not run_photo_sync(service, options).short_circuited
+        assert run_photo_sync(service, options).short_circuited
+        assert asset.downloaded_versions == ["original"]

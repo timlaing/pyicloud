@@ -157,6 +157,11 @@ backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
   staged before publication. A failed sidecar write leaves the media and
   manifest in place so a later run can retry the metadata without duplicating
   the download. Keep the unmodified originals for archival use.
+- If an album yields a different number of distinct assets than its reported
+  count, sync reports `incomplete-album-scan`, keeps downloaded files, skips
+  cleanup and retries on the next run. Remote retention buffers the asset
+  listing in memory before processing it. The first run after upgrading
+  rechecks older cursors without discarding verified media.
 - Preview results show `would-delete` actions. Remote actions are conditional
   on verification at execution time. Preview does not download media, record
   completion or create SQLite journal files. If state contains pending WAL

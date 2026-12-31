@@ -1909,6 +1909,7 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
         offset = len(self) - 1 if self._direction == DirectionEnum.DESCENDING else 0
         seen: set[str] = set()
         while True:
+            previous_count = len(seen)
             num_results = 0
             for photo in self._get_photos_at(offset, self._direction, self.page_size):
                 num_results += 1
@@ -1918,7 +1919,7 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
                 yield photo
             # An empty page must always end pagination: with page_size=1 the
             # half-page threshold is 0, which would otherwise never stop.
-            if num_results < max(1, self.page_size // 2):
+            if len(seen) == previous_count or num_results < max(1, self.page_size // 2):
                 break
             if self._direction == DirectionEnum.DESCENDING:
                 offset -= num_results

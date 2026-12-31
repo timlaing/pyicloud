@@ -144,7 +144,8 @@ class SQLitePhotoSyncState:
                     ADD COLUMN archived INTEGER NOT NULL DEFAULT 1;
                 ALTER TABLE synced_resources
                     ADD COLUMN edited INTEGER NOT NULL DEFAULT 0;
-                DELETE FROM sync_meta WHERE key = 'sync_cursor';
+                DELETE FROM sync_meta
+                WHERE key IN ('sync_cursor', 'verified_sync_cursor');
                 COMMIT;
                 """
             )
@@ -230,7 +231,9 @@ class SQLitePhotoSyncState:
             "UPDATE synced_resources SET archived = 1, local_digest = NULL, "
             "file_identity = NULL, source_digest = NULL"
         )
-        self.conn.execute("DELETE FROM sync_meta WHERE key = 'sync_cursor'")
+        self.conn.execute(
+            "DELETE FROM sync_meta WHERE key IN ('sync_cursor', 'verified_sync_cursor')"
+        )
         self.conn.execute(
             "INSERT INTO sync_meta(key, value) VALUES('owner', ?)", (owner,)
         )
@@ -240,9 +243,10 @@ class SQLitePhotoSyncState:
     def get_sync_cursor(self) -> str | None:
         """Return the last successful sync cursor for this target."""
 
+        # Earlier cursors may describe a partial scan. Keep the media claims.
         row = self.conn.execute(
             "SELECT value FROM sync_meta WHERE key = ?",
-            ("sync_cursor",),
+            ("verified_sync_cursor",),
         ).fetchone()
         return None if row is None else row["value"]
 
@@ -250,7 +254,10 @@ class SQLitePhotoSyncState:
         """Persist the last successful sync cursor for this target."""
 
         if value is None:
-            self.conn.execute("DELETE FROM sync_meta WHERE key = ?", ("sync_cursor",))
+            self.conn.execute(
+                "DELETE FROM sync_meta "
+                "WHERE key IN ('sync_cursor', 'verified_sync_cursor')"
+            )
         else:
             self.conn.execute(
                 """
@@ -258,7 +265,7 @@ class SQLitePhotoSyncState:
                 VALUES(?, ?)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """,
-                ("sync_cursor", value),
+                ("verified_sync_cursor", value),
             )
         self.conn.commit()
 

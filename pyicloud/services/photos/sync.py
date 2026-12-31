@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sized
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -320,7 +320,12 @@ def run_photo_sync(  # noqa: S3776
             options, dry_run=False, only_print_filenames=False
         )
 
-        for asset in _iter_sync_assets(service, selected_library, options):
+        incomplete: list[str] = []
+        assets = _iter_sync_assets(service, selected_library, options, incomplete)
+        # Remote retention acts inside the loop. Validate the entire listing first.
+        if options.keep_icloud_recent_days is not None:
+            assets = iter(list(assets))
+        for asset in assets:
             present_assets.add(asset.id)
             added_at = _asset_datetime(asset, "added_date", "asset_date")
             if cutoff is not None:
@@ -347,7 +352,7 @@ def run_photo_sync(  # noqa: S3776
                 continue
             if not _complete_selection(asset, resources, options):
                 sync_complete = False
-            asset_ready_for_delete = True
+            asset_ready_for_delete = not incomplete
             asset_confirmed_local = False
             asset_paths: list[str] = []
             confirmed: list[SyncedPhotoResource] = []
@@ -673,6 +678,9 @@ def run_photo_sync(  # noqa: S3776
             ):
                 break
 
+        for name in incomplete:
+            sync_complete = False
+            _record_skip(result, "", "album", name, "incomplete-album-scan")
         if sync_complete and _sync_cursor(selected_library, service) != current_cursor:
             sync_complete = False
         if (
@@ -759,10 +767,22 @@ def _can_short_circuit(  # noqa: S3776
     return True
 
 
+def _scan_album(album: Any, incomplete: list[str] | None) -> Iterator[Any]:
+    """Check each album before cross-album deduplication can hide a short scan."""
+    count = 0
+    for asset in album.photos:
+        count += 1
+        yield asset
+    # BasePhotoAlbum.photos yields unique IDs and resets its cached length.
+    if incomplete is not None and isinstance(album, Sized) and count != len(album):
+        incomplete.append(getattr(album, "name", "All Photos"))
+
+
 def _iter_sync_assets(  # noqa: S3776
     service: Any,
     library: Any,
     options: PhotoSyncOptions,
+    incomplete: list[str] | None = None,
 ) -> Iterator[Any]:
     seen: set[str] = set()
     album_names = options.normalized_albums()
@@ -785,7 +805,7 @@ def _iter_sync_assets(  # noqa: S3776
                 raise PhotosServiceException(
                     f"No album named '{album_name}' was found."
                 )
-            for asset in album.photos:
+            for asset in _scan_album(album, incomplete):
                 if asset.id in seen:
                     continue
                 seen.add(asset.id)
@@ -802,7 +822,7 @@ def _iter_sync_assets(  # noqa: S3776
         raise PhotosServiceException(
             f"Photo library '{options.library}' does not expose a default asset feed."
         )
-    for asset in source.photos:
+    for asset in _scan_album(source, incomplete):
         if asset.id in seen:
             continue
         seen.add(asset.id)
