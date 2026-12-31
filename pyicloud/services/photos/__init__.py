@@ -10,6 +10,7 @@ Library album and mixed-view coverage remains deferred.
 
 from __future__ import annotations
 
+from ._indexing import PhotoLibraryPreview
 from .constants import (
     PRIMARY_ZONE,
     UPLOAD_HYDRATION_INTERVAL,
@@ -85,6 +86,7 @@ __all__ = [
     "PhotoAsset",
     "PhotoChangeEvent",
     "PhotoLibrary",
+    "PhotoLibraryPreview",
     "PhotoResource",
     "PhotoStreamAsset",
     "PhotoStreamLibrary",

@@ -43,6 +43,7 @@ from pyicloud.exceptions import (
 from pyicloud.services.base import BaseService
 from pyicloud.session import PyiCloudSession
 
+from ._indexing import PhotoLibraryPreview, indexing_status, read_preview
 from .client import PhotosCloudKitClient
 from .constants import (
     PRIMARY_ZONE,
@@ -84,7 +85,6 @@ from .models import (
 )
 from .queries import (
     album_query,
-    check_indexing_state_query,
     list_query,
     parent_filter,
     photo_lookup_query,
@@ -428,23 +428,17 @@ class BasePhotoLibrary(ABC):
         if self._indexing_state != "FINISHED":
             raise PyiCloudServiceNotActivatedException(
                 "iCloud Photo Library not finished indexing. "
+                f"Zone {self.zone_id.get('zoneName')}: {self._indexing_state!r}. "
                 "Please try again in a few minutes."
             )
 
     def _indexing_state_via_typed_client(
         self, client: PhotosCloudKitClient
     ) -> str | None:
-        response = client.query(
-            query=check_indexing_state_query(),
-            zone_id=CKZoneIDReq(**self.zone_id),
-            results_limit=1,
+        state, self._current_sync_token = indexing_status(
+            client, CKZoneIDReq(**self.zone_id)
         )
-        self._current_sync_token = response.syncToken
-        for record in response.records:
-            if isinstance(record, CKRecord):
-                state = record.fields.get_value("state")
-                return str(state) if state is not None else None
-        return None
+        return state
 
     def _indexing_state_via_rest(self) -> str | None:
         request = self.service.session.post(
@@ -461,8 +455,7 @@ class BasePhotoLibrary(ABC):
         if _is_mock_like(response):
             return "FINISHED"
         state = (
-            response
-            .get("records", [{}])[0]
+            (response.get("records") or [{}])[0]
             .get("fields", {})
             .get("state", {})
             .get("value")
@@ -3437,6 +3430,33 @@ class PhotosService(BaseService):
             else None
         )
 
+    def preview_library(
+        self, library: str = "root", *, limit: int = 25
+    ) -> PhotoLibraryPreview:
+        """Read a partial inventory, including during active indexing."""
+        return read_preview(self._private_client, self._shared_client, library, limit)
+
+    def _open_discovered_library(
+        self,
+        libraries: "dict[str, BasePhotoLibrary | PhotoStreamLibrary]",
+        key: str,
+        **settings: Any,
+    ) -> bool:
+        """An unavailable secondary index must not hide a ready sibling."""
+        try:
+            libraries[key] = PhotoLibrary(
+                self,
+                upload_hydration_timeout=self._upload_hydration_timeout,
+                upload_hydration_interval=self._upload_hydration_interval,
+                **settings,
+            )
+        except (PyiCloudServiceNotActivatedException, PhotosApiError) as exc:
+            LOGGER.warning(
+                "Photos library %s unavailable (%s)", key, type(exc).__name__
+            )
+            return False
+        return True
+
     def _get_root_library(self) -> PhotoLibrary:
         """Build the primary library lazily so shared-only callers still work."""
         if self._root_library is None:
@@ -3492,7 +3512,13 @@ class PhotosService(BaseService):
             libraries["shared"] = self._shared_library
         try:
             libraries["root"] = self._get_root_library()
-        except (PyiCloudServiceNotActivatedException, PhotosZoneNotFoundError):
+        except (PyiCloudServiceNotActivatedException, PhotosApiError) as exc:
+            if (
+                isinstance(exc, PhotosApiError)
+                and not isinstance(exc, PhotosZoneNotFoundError)
+                and exc.status not in {502, 503, 504}
+            ):
+                raise
             if _can_use_typed_cloudkit(self.session):
                 self._discover_shared_typed_zones(libraries)
             if not libraries:
@@ -3502,8 +3528,8 @@ class PhotosService(BaseService):
         if _can_use_typed_cloudkit(self.session):
             if not self._discover_typed_zones(libraries):
                 return libraries
-        else:
-            self._discover_legacy_zones(libraries)
+        elif not self._discover_legacy_zones(libraries):
+            return libraries
         self._libraries = libraries
         return self._libraries
 
@@ -3531,6 +3557,7 @@ class PhotosService(BaseService):
                 self.params.get("dsid"),
                 self.service_endpoint,
             )
+        complete = True
         for zone in private_zones.zones:
             if zone.deleted:
                 continue
@@ -3546,16 +3573,16 @@ class PhotosService(BaseService):
             if _is_shared_library_zone_name(zone_name):
                 key = f"shared:{zone_name}"
                 scope = "shared-library"
-            libraries[key] = PhotoLibrary(
-                self,
+            if not self._open_discovered_library(
+                libraries,
+                key,
                 zone_id=zone_dict,
                 client=self._private_client,
                 upload_url=self._upload_url,
-                upload_hydration_timeout=self._upload_hydration_timeout,
-                upload_hydration_interval=self._upload_hydration_interval,
                 scope=scope,
-            )
-        return self._discover_shared_typed_zones(libraries)
+            ):
+                complete = False
+        return self._discover_shared_typed_zones(libraries) and complete
 
     def _discover_shared_typed_zones(
         self,
@@ -3564,6 +3591,7 @@ class PhotosService(BaseService):
         """Discover shared zones, returning False when discovery needs a retry."""
         try:
             shared_zones = self._shared_client.zones_list()
+            complete = True
             for zone in shared_zones.zones:
                 if zone.deleted:
                     continue
@@ -3572,33 +3600,34 @@ class PhotosService(BaseService):
                 key = f"shared:{zone_name}"
                 if key in libraries:
                     continue
-                libraries[key] = PhotoLibrary(
-                    self,
+                if not self._open_discovered_library(
+                    libraries,
+                    key,
                     zone_id=zone_dict,
                     client=self._shared_client,
-                    upload_hydration_timeout=self._upload_hydration_timeout,
-                    upload_hydration_interval=self._upload_hydration_interval,
                     scope=(
                         "shared-album"
                         if _is_shared_album_zone_name(zone_name)
                         else "shared-library"
                     ),
-                )
+                ):
+                    complete = False
         except PyiCloudException:  # pylint: disable=broad-exception-caught
             LOGGER.debug("Shared CloudKit photos zones unavailable", exc_info=True)
             return False
-        return True
+        return complete
 
     def _discover_legacy_zones(
         self,
         libraries: "dict[str, BasePhotoLibrary | PhotoStreamLibrary]",
-    ) -> None:
+    ) -> bool:
         """Discover additional zones via the legacy REST zones/list endpoint."""
         response = self.session.post(
             f"{self.service_endpoint}/zones/list?{urlencode(self.params)}",
             json={},
             headers={CONTENT_TYPE: CONTENT_TYPE_TEXT},
         ).json()
+        complete = True
         for zone in response.get("zones", []):
             if zone.get("deleted"):
                 continue
@@ -3614,14 +3643,15 @@ class PhotosService(BaseService):
             if _is_shared_library_zone_name(zone_name):
                 key = f"shared:{zone_name}"
                 scope = "shared-library"
-            libraries[key] = PhotoLibrary(
-                self,
+            if not self._open_discovered_library(
+                libraries,
+                key,
                 zone_id=zone_id,
                 upload_url=self._upload_url,
-                upload_hydration_timeout=self._upload_hydration_timeout,
-                upload_hydration_interval=self._upload_hydration_interval,
                 scope=scope,
-            )
+            ):
+                complete = False
+        return complete
 
     @property
     def all(self) -> PhotoAlbum:

@@ -4,12 +4,38 @@
 
 You can access the iCloud Photo Library through the `photos` property.
 
-The public Photos classes remain in `pyicloud.services.photos.service` with
-package re-exports unchanged. The private `queries` module owns typed query
+Import Photos classes from `pyicloud.services.photos`. The private `queries` module owns typed query
 construction and raw request serialization, including zone owner, projections
 and continuation markers. Libraries and albums still own caches and request
 ordering; materialization remains in `materialize`. These internal module
 boundaries are not additional public import guarantees.
+
+## Preview a library during indexing
+
+```python
+preview = api.photos.preview_library(limit=25)
+print(preview.zone_name, preview.indexing_state)
+for asset_id, filename in preview.items:
+    print(asset_id, filename)
+```
+
+Pass a `shared:SharedSync-…` library key as the first argument to check only
+that shared library. The default is `root`. The preview returns at most one
+page (1 to 100 requested assets). It can be empty or incomplete even when the
+index is ready. It exposes no mutation methods or cursor. Never use missing
+entries to infer deletion.
+
+The preview tries a migrated private zone only when Apple explicitly reports
+`PrimarySync` missing and the private zone list identifies `PrimarySync1` as
+the sole live primary candidate. This route is confined to the preview.
+Ordinary sync, uploads and deletion keep their existing zone selection.
+
+CloudKit readiness checks make up to three attempts for active indexing,
+isolated `ATOMIC_ERROR` records and HTTP 502, 503 or 504. Authentication
+errors and rate limits receive no additional retries. A preview can proceed
+during active indexing if Apple allows the listing query. Normal library
+access still requires `FINISHED`. An unavailable secondary index is omitted
+from discovery and checked again on the next access.
 
 ## Photos CLI
 

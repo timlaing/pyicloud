@@ -8,12 +8,18 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [Unreleased]
 
+### Added
+
+- Photos can preview a single private or shared library during indexing.
+
 ### Changed
 
 - `icloud drive download` preserves existing local files by default. Use
   `--overwrite` to replace a regular file after successful verification.
 
 ### Fixed
+
+- Photos retries transient index queries and keeps available libraries visible when another zone is still indexing.
 
 - Treat successful Drive download responses as opaque file data instead of
   parsing JSON file contents as iCloud service errors or prematurely consuming
