@@ -236,6 +236,14 @@ def validate_photo_sync_options(options: PhotoSyncOptions) -> None:
         )
 
 
+@dataclass(slots=True)
+class _RetentionCandidate:
+    asset: Any
+    entries: list[SyncedPhotoResource]
+    expected: int
+    refreshes: int
+
+
 def run_photo_sync(  # noqa: S3776
     service: Any, options: PhotoSyncOptions
 ) -> PhotoSyncResult:
@@ -322,9 +330,7 @@ def run_photo_sync(  # noqa: S3776
 
         incomplete: list[str] = []
         assets = _iter_sync_assets(service, selected_library, options, incomplete)
-        # Remote retention acts inside the loop. Validate the entire listing first.
-        if options.keep_icloud_recent_days is not None:
-            assets = iter(list(assets))
+        pending: list[_RetentionCandidate] = []
         for asset in assets:
             present_assets.add(asset.id)
             added_at = _asset_datetime(asset, "added_date", "asset_date")
@@ -402,12 +408,11 @@ def run_photo_sync(  # noqa: S3776
                         or _owned_verified(registry, claimant, target_path, manifest)
                     )
                 )
-                if (
-                    current
-                    and manifest is not None
-                    and not manifest.checksum
-                    and not preview
-                ):
+                token = getattr(resource, "file_checksum", None)
+                needs_revision = manifest is not None and (
+                    not manifest.checksum or token != manifest.file_checksum
+                )
+                if current and manifest is not None and needs_revision and not preview:
                     data = asset.download(version=resource_key)
                     if not _valid_download(data, resource):
                         _record_skip(
@@ -425,6 +430,9 @@ def run_photo_sync(  # noqa: S3776
                         or (manifest.local_digest if not manifest.edited else None)
                     )
                 if current and manifest is not None:
+                    if not preview and token != manifest.file_checksum:
+                        manifest = replace(manifest, file_checksum=token)
+                        state.upsert_resource(manifest)
                     result.items.append(
                         PhotoSyncItem(
                             asset_id=asset.id,
@@ -432,7 +440,7 @@ def run_photo_sync(  # noqa: S3776
                             path=relative_path,
                             action="skipped",
                             reason="conditional-on-remote-revision"
-                            if preview and not manifest.checksum
+                            if preview and needs_revision
                             else "already-current",
                         )
                     )
@@ -453,7 +461,7 @@ def run_photo_sync(  # noqa: S3776
                         sync_complete = False
                         asset_ready_for_delete = False
                         continue
-                    if not preview or manifest.checksum:
+                    if not preview or not needs_revision:
                         current_resources += 1
                     continue
 
@@ -536,6 +544,7 @@ def run_photo_sync(  # noqa: S3776
                     relative_path=relative_path,
                     size=resource.size,
                     checksum=getattr(resource, "checksum", None),
+                    file_checksum=getattr(resource, "file_checksum", None),
                     downloaded_at=datetime.now(timezone.utc).isoformat(),
                     local_digest=digest,
                     archived=manifest.archived if manifest else False,
@@ -622,50 +631,11 @@ def run_photo_sync(  # noqa: S3776
                             )
                         )
                         result.listed_count += 1
-                elif options.xmp_sidecar and any(
-                    not verified_xmp_sidecar(
-                        options.directory / entry.relative_path,
-                        getattr(asset, "_asset_record", None),
-                    )
-                    for entry in confirmed
-                    if not entry.resource_key.endswith("_video")
-                ):
-                    sync_complete = False
-                    _record_skip(
-                        result, asset.id, "remote", asset.filename, "unverified-xmp"
-                    )
-                elif _protect_archive(
-                    options.directory,
-                    state,
-                    registry,
-                    scope,
-                    confirmed,
-                    len(resources),
-                    new_parents,
-                ):
-                    sync_complete = False
-                    if (
-                        getattr(asset, "_download_refreshes", 0) == refreshes_before
-                        and asset.delete()
-                    ):
-                        result.items.append(
-                            PhotoSyncItem(
-                                asset.id,
-                                "remote",
-                                asset_paths[0],
-                                "deleted",
-                                "keep-icloud-recent-days",
-                            )
-                        )
-                        result.deleted_count += 1
                 else:
-                    sync_complete = False
-                    _record_skip(
-                        result,
-                        asset.id,
-                        "remote",
-                        asset.filename,
-                        "unverified-originals",
+                    pending.append(
+                        _RetentionCandidate(
+                            asset, confirmed, len(resources), refreshes_before
+                        )
                     )
             if options.until_found is not None:
                 if (
@@ -685,8 +655,46 @@ def run_photo_sync(  # noqa: S3776
             _record_skip(result, "", "album", name, "incomplete-album-scan")
         if sync_complete and _sync_cursor(selected_library, service) != current_cursor:
             sync_complete = False
+        if pending:
+            for candidate in pending:
+                asset = candidate.asset
+                if not sync_complete or not current_cursor:
+                    _record_skip(
+                        result, asset.id, "remote", asset.filename, "unstable-inventory"
+                    )
+                    continue
+                if not _verify_archive(
+                    candidate, options, state, registry, scope, new_parents, result
+                ):
+                    continue
+                # A previous removal can also advance the zone. Do not adopt a
+                # new cursor without a fresh inventory.
+                if _sync_cursor(selected_library, service) != current_cursor:
+                    sync_complete = False
+                    _record_skip(
+                        result, asset.id, "remote", asset.filename, "unstable-inventory"
+                    )
+                    continue
+                if not _unchanged_archive(candidate, options):
+                    _record_skip(
+                        result, asset.id, "remote", asset.filename, "archive-changed"
+                    )
+                    continue
+                if asset.delete():
+                    result.items.append(
+                        PhotoSyncItem(
+                            asset.id,
+                            "remote",
+                            candidate.entries[0].relative_path,
+                            "deleted",
+                            "keep-icloud-recent-days",
+                        )
+                    )
+                    result.deleted_count += 1
+            sync_complete = False
         if (
             options.auto_delete
+            and current_cursor
             and sync_complete
             and not options.only_print_filenames
             and options.library == "root"
@@ -699,6 +707,16 @@ def run_photo_sync(  # noqa: S3776
                 if getattr(selected_library, "confirms_asset_removed", lambda _: False)(
                     stale.asset_id
                 ):
+                    if _sync_cursor(selected_library, service) != current_cursor:
+                        sync_complete = False
+                        _record_skip(
+                            result,
+                            stale.asset_id,
+                            stale.resource_key,
+                            stale.relative_path,
+                            "unstable-inventory",
+                        )
+                        break
                     _cleanup_stale(options, state, registry, scope, stale, result)
 
         if sync_complete and not preview and options.until_found is None:
@@ -998,6 +1016,10 @@ def _is_current_file(
     return (
         resource.size == manifest.size
         and getattr(resource, "checksum", None) == manifest.checksum
+        and (
+            manifest.file_checksum is None
+            or getattr(resource, "file_checksum", None) == manifest.file_checksum
+        )
     )
 
 
@@ -1173,6 +1195,10 @@ def _archival_selection(
         "sidecar",
     }.intersection(asset.resources):
         return False
+    for _, resource in resources:
+        token = getattr(resource, "file_checksum", None)
+        if token is not None and token != getattr(resource, "checksum", None):
+            return False
     required = {"original"}
     if (
         getattr(asset, "is_live_photo", False)
@@ -1407,6 +1433,68 @@ def _missing_parents(directory: Path) -> set[Path]:
         parent = parent.parent
         parents.add(parent)
     return parents
+
+
+def _unchanged_archive(
+    candidate: _RetentionCandidate, options: PhotoSyncOptions
+) -> bool:
+    """Close the local verification gap during the last remote cursor read."""
+    asset = candidate.asset
+    if getattr(asset, "_download_refreshes", 0) != candidate.refreshes:
+        return False
+    try:
+        for entry in candidate.entries:
+            path = _safe_target_path(options.directory, entry.relative_path)
+            if _file_identity(path) != entry.file_identity:
+                return False
+            if (
+                options.xmp_sidecar
+                and not entry.resource_key.endswith("_video")
+                and not verified_xmp_sidecar(
+                    path, getattr(asset, "_asset_record", None)
+                )
+            ):
+                return False
+    except (OSError, PhotosServiceException):
+        return False
+    return True
+
+
+def _verify_archive(
+    candidate: _RetentionCandidate,
+    options: PhotoSyncOptions,
+    state: PhotoSyncState,
+    registry: PhotoSyncState,
+    scope: str,
+    new_parents: set[Path],
+    result: PhotoSyncResult,
+) -> bool:
+    """Revalidate the archive after the entire scan and before remote removal."""
+    asset = candidate.asset
+    if options.xmp_sidecar and any(
+        not verified_xmp_sidecar(
+            _safe_target_path(options.directory, entry.relative_path),
+            getattr(asset, "_asset_record", None),
+        )
+        for entry in candidate.entries
+        if not entry.resource_key.endswith("_video")
+    ):
+        _record_skip(result, asset.id, "remote", asset.filename, "unverified-xmp")
+        return False
+    if getattr(
+        asset, "_download_refreshes", 0
+    ) != candidate.refreshes or not _protect_archive(
+        options.directory,
+        state,
+        registry,
+        scope,
+        candidate.entries,
+        candidate.expected,
+        new_parents,
+    ):
+        _record_skip(result, asset.id, "remote", asset.filename, "unverified-originals")
+        return False
+    return True
 
 
 def _protect_archive(

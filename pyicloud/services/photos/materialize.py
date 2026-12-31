@@ -147,12 +147,33 @@ def set_exif_datetime_if_missing(
         LOGGER.debug("Failed to write %s after EXIF update", path)
 
 
+def _missing_xmp_fields(record: Any, metadata: PhotoXmpMetadata) -> bool:
+    """A missing decoded value is safe only when the source was absent."""
+    fields = {
+        "captionEnc": metadata.title,
+        "extendedDescEnc": metadata.description,
+        "keywordsEnc": metadata.keywords,
+        "adjustmentSimpleDataEnc": metadata.orientation,
+        "assetDate": metadata.create_date,
+        "locationEnc": metadata.gps_latitude,
+    }
+    if any(
+        value is None and record_field_value(record, key) is not None
+        for key, value in fields.items()
+    ):
+        return True
+    return (
+        record_field_value(record, "locationEnc") is not None
+        and metadata.gps_longitude is None
+    )
+
+
 def verified_xmp_sidecar(path: Path, asset_record: Any) -> bool:
     """Require the current export without parsing arbitrary local XML."""
     sidecar = path.with_name(f"{path.name}.xmp")
     try:
         metadata = build_xmp_metadata(asset_record)
-        if metadata is None:
+        if metadata is None or _missing_xmp_fields(asset_record, metadata):
             return False
         expected = _xmp_bytes(metadata)
         # Serialization alone can leave invalid XML control characters.

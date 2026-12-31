@@ -121,6 +121,13 @@ their timestamps are unavailable.
 Both deletion options are off by default. Keep them off for an independent
 backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
 
+- Remote retention waits for a complete scan and rechecks the library token
+  before each removal. A changed token, including one caused by an earlier
+  removal, defers remaining candidates until another run. A missing token also
+  blocks removal. Look for `unstable-inventory` in the sync result.
+- Sync tracks both the resource fingerprint and file checksum. A conflicting
+  checksum blocks remote retention. Older manifests are rescanned and saved
+  bytes are compared with a fresh download when a checksum first appears.
 - Remote retention requires a known capture date, a nonempty download of the
   declared size and verification of the saved bytes. It is restricted to the
   private library, original renditions and complete Live Photos. Assets with
@@ -141,7 +148,8 @@ backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
   archived assets remain protected from automatic local cleanup, including
   across sync targets, policy changes and ambiguous deletion responses.
 - Local cleanup requires an unfiltered private-library inventory and explicit
-  remote record deletion. Hidden, absent or unresolved records alone do not
+  remote record deletion in a single response record matching the requested
+  zone, including its owner and type. Hidden, absent or unresolved records alone do not
   authorize cleanup. Edited, replaced and unverified local files are
   preserved. Cleanup detaches a candidate into a temporary quarantine name,
   verifies its identity and content, then removes only a matching file. If an
@@ -152,7 +160,7 @@ backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
   files are preserved and new copies receive alternate names. Existing XMP
   sidecars are also preserved. With `--xmp-sidecar`, remote retention requires
   a regular sidecar matching the current XML export byte for byte. Edited or
-  stale sidecars block deletion (`unverified-xmp`). Back up your edits and move
+  stale sidecars and unreadable source metadata block deletion (`unverified-xmp`). Back up your edits and move
   the sidecar aside to allow regeneration on the next run. EXIF edits are
   staged before publication. A failed sidecar write leaves the media and
   manifest in place so a later run can retry the metadata without duplicating

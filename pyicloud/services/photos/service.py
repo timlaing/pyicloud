@@ -580,21 +580,24 @@ class BasePhotoLibrary(ABC):
         response = self._client.lookup(
             record_names=[asset_id], zone_id=CKZoneIDReq(**self.zone_id)
         )
-        return any(
-            isinstance(record, (CKRecord, CKTombstoneRecord))
-            and record.recordName == asset_id
-            and (
-                isinstance(record, CKTombstoneRecord)
-                or (
-                    record.recordType == "CPLAsset"
-                    and (
-                        record.deleted
-                        or record_field_value(record, "isDeleted") == 1
-                        or record_field_value(record, "isExpunged") == 1
-                    )
-                )
-            )
-            for record in response.records
+        if len(response.records) != 1:
+            return False
+        record = response.records[0]
+        if not isinstance(record, (CKRecord, CKTombstoneRecord)):
+            return False
+        if record.recordName != asset_id or record.zoneID is None:
+            return False
+        expected = CKZoneIDReq(**self.zone_id)
+        if record.zoneID.model_dump(exclude_none=True) != expected.model_dump(
+            exclude_none=True
+        ):
+            return False
+        if isinstance(record, CKTombstoneRecord):
+            return True
+        return record.recordType == "CPLAsset" and (
+            record.deleted is True
+            or record_field_value(record, "isDeleted") == 1
+            or record_field_value(record, "isExpunged") == 1
         )
 
     def sync_cursor(self) -> str:

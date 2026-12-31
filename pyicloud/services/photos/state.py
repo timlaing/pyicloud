@@ -30,6 +30,7 @@ class SyncedPhotoResource:
     edited: bool = False
     file_identity: str | None = None
     source_digest: str | None = None
+    file_checksum: str | None = None
 
 
 @runtime_checkable
@@ -152,6 +153,15 @@ class SQLitePhotoSyncState:
         if "file_identity" not in columns:
             self._conn.execute(
                 "ALTER TABLE synced_resources ADD COLUMN file_identity TEXT"
+            )
+        if "file_checksum" not in columns:
+            self._conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                ALTER TABLE synced_resources ADD COLUMN file_checksum TEXT;
+                DELETE FROM sync_meta WHERE key = 'verified_sync_cursor';
+                COMMIT;
+                """
             )
         if "source_digest" not in columns:
             self._conn.execute(
@@ -277,7 +287,8 @@ class SQLitePhotoSyncState:
         row = self.conn.execute(
             """
             SELECT asset_id, resource_key, relative_path, size, checksum, downloaded_at,
-                local_digest, archived, edited, file_identity, source_digest
+                local_digest, archived, edited, file_identity, source_digest,
+                file_checksum
             FROM synced_resources
             WHERE asset_id = ? AND resource_key = ?
             """,
@@ -297,6 +308,7 @@ class SQLitePhotoSyncState:
             edited=bool(row["edited"]),
             file_identity=row["file_identity"],
             source_digest=row["source_digest"],
+            file_checksum=row["file_checksum"],
         )
 
     def upsert_resource(self, resource: SyncedPhotoResource) -> None:
@@ -306,9 +318,10 @@ class SQLitePhotoSyncState:
             """
             INSERT INTO synced_resources(
                 asset_id, resource_key, relative_path, size, checksum, downloaded_at,
-                local_digest, archived, edited, file_identity, source_digest
+                local_digest, archived, edited, file_identity, source_digest,
+                file_checksum
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(asset_id, resource_key) DO UPDATE SET
                 relative_path = excluded.relative_path,
                 size = excluded.size,
@@ -318,7 +331,8 @@ class SQLitePhotoSyncState:
                 archived = MAX(synced_resources.archived, excluded.archived),
                 edited = excluded.edited,
                 file_identity = excluded.file_identity,
-                source_digest = excluded.source_digest
+                source_digest = excluded.source_digest,
+                file_checksum = excluded.file_checksum
             """,
             (
                 resource.asset_id,
@@ -332,6 +346,7 @@ class SQLitePhotoSyncState:
                 resource.edited,
                 resource.file_identity,
                 resource.source_digest,
+                resource.file_checksum,
             ),
         )
         self.conn.commit()
@@ -354,7 +369,8 @@ class SQLitePhotoSyncState:
         rows = self.conn.execute(
             """
             SELECT asset_id, resource_key, relative_path, size, checksum, downloaded_at,
-                local_digest, archived, edited, file_identity, source_digest
+                local_digest, archived, edited, file_identity, source_digest,
+                file_checksum
             FROM synced_resources
             ORDER BY relative_path
             """
@@ -372,6 +388,7 @@ class SQLitePhotoSyncState:
                 edited=bool(row["edited"]),
                 file_identity=row["file_identity"],
                 source_digest=row["source_digest"],
+                file_checksum=row["file_checksum"],
             )
 
     def resource_count(self) -> int:

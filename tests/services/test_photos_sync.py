@@ -2476,3 +2476,131 @@ def test_until_found_respects_skipped_video() -> None:
         _sync_case(folder, [live, later], skip_videos=True, until_found=1)
         assert live.downloaded_versions == ["original"]
         assert not later.downloaded_versions
+
+
+def test_retention_waits_for_stable_inventory() -> None:
+    """A later download can invalidate an earlier deletion candidate."""
+    with _review_temp() as folder:
+        first = DummyAsset("a", "first.jpg")
+        second = DummyAsset("b", "second.jpg")
+        service = DummyService(DummyAlbum("all", [first, second]), cursor="start")
+
+        def changed(version: str) -> bytes:
+            assert not first.deleted
+            service.libraries["root"]._cursor = "changed"
+            return f"b:{version}".encode()
+
+        with patch.object(second, "download", side_effect=changed):
+            result = run_photo_sync(
+                service, PhotoSyncOptions(folder, keep_icloud_recent_days=0)
+            )
+        assert not first.deleted and not second.deleted
+        assert result.downloaded_count == 2
+        assert any(item.reason == "unstable-inventory" for item in result.items)
+
+
+def test_cleanup_rechecks_cursor_after_lookup() -> None:
+    """A changed inventory invalidates a positive removal response."""
+    with _review_temp() as folder:
+        _sync_case(folder, [DummyAsset("a", "a.jpg")])
+        service = DummyService(DummyAlbum("all", []), cursor="start")
+        library = service.libraries["root"]
+
+        def changed(_: str) -> bool:
+            library._cursor = "changed"
+            return True
+
+        with patch.object(library, "confirms_asset_removed", side_effect=changed):
+            result = run_photo_sync(service, PhotoSyncOptions(folder, auto_delete=True))
+        assert result.deleted_count == 0
+        assert (folder / "a.jpg").is_file()
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "captionEnc",
+        "extendedDescEnc",
+        "keywordsEnc",
+        "locationEnc",
+        "adjustmentSimpleDataEnc",
+    ],
+)
+def test_unreadable_xmp_source_prevents_retention(field: str) -> None:
+    """Discarded metadata must not become evidence of a complete archive."""
+    with _review_temp() as folder:
+        asset = DummyAsset(
+            "a",
+            "a.jpg",
+            asset_record={"recordName": "a", "fields": {field: {"value": b"\xff"}}},
+        )
+        _sync_case(folder, [asset], xmp_sidecar=True, keep_icloud_recent_days=0)
+        assert not asset.deleted
+
+
+def test_conflicting_token_prevents_retention() -> None:
+    """An unchanged fingerprint cannot override a changed token checksum."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        resource = asset.resources["original"]
+        resource.file_checksum = resource.checksum
+        _sync_case(folder, [asset])
+        resource.file_checksum = "different"
+        asset._payloads["original"] = b"b:original"
+        result = _sync_case(folder, [asset], "second", keep_icloud_recent_days=0)
+        assert not asset.deleted
+        assert (folder / "a.jpg").read_bytes() == b"a:original"
+        assert not any(item.reason == "already-current" for item in result.items)
+        _sync_case(folder, [asset], "third", keep_icloud_recent_days=0)
+        assert not asset.deleted
+
+
+def test_migrate_file_checksum_without_duplicate() -> None:
+    """Upgrade an old manifest only after comparing the remote bytes again."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(folder, [asset])
+        path = PhotoSyncOptions(folder).state_path()
+        with sqlite3.connect(path) as db:
+            db.execute("ALTER TABLE synced_resources DROP COLUMN file_checksum")
+        db.close()
+        resource = asset.resources["original"]
+        resource.file_checksum = resource.checksum
+        result = _sync_case(folder, [asset])
+        assert not result.short_circuited
+        assert asset.downloaded_versions == ["original", "original"]
+        assert result.downloaded_count == 0
+        with SQLitePhotoSyncState(path) as state:
+            assert next(state.iter_resources()).file_checksum == resource.checksum
+        _sync_case(folder, [asset], "next", keep_icloud_recent_days=0)
+        assert asset.deleted
+        assert len(asset.downloaded_versions) == 2
+
+
+@pytest.mark.parametrize("change", ["token", "file", "sidecar", "missing"])
+def test_retention_last_check(change: str) -> None:
+    """Do not delete if evidence changes during the final request."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        service = DummyService(DummyAlbum("all", [asset]), cursor="start")
+
+        def cursor() -> str:
+            if cursor_mock.call_count == 3:
+                if change == "token":
+                    return "changed"
+                if change == "missing":
+                    (folder / "a.jpg").unlink()
+                else:
+                    name = "a.jpg" if change == "file" else "a.jpg.xmp"
+                    (folder / name).write_bytes(b"edited")
+            return "start"
+
+        with patch.object(
+            service.libraries["root"], "sync_cursor", side_effect=cursor
+        ) as cursor_mock:
+            result = run_photo_sync(
+                service,
+                PhotoSyncOptions(folder, xmp_sidecar=True, keep_icloud_recent_days=0),
+            )
+        assert not asset.deleted
+        assert result.items[-1].reason in {"archive-changed", "unstable-inventory"}

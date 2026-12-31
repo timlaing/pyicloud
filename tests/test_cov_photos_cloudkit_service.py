@@ -1377,8 +1377,28 @@ def test_confirm_removed_requires_explicit_deletion() -> None:
         tombstone,
     ]
     for record, expected in zip(records, [False, True, True, True], strict=True):
+        record.zoneID = CKZoneID(**library.zone_id)
         client.lookup.return_value = CKLookupResponse(records=[record])
         assert library.confirms_asset_removed("a") is expected
         assert not library.confirms_asset_removed("different")
     client.lookup.return_value = CKLookupResponse(records=[])
+    assert not library.confirms_asset_removed("a")
+
+
+def test_removal_requires_unambiguous_zone() -> None:
+    """A same-name record from another zone or owner cannot authorize cleanup."""
+    client = MagicMock()
+    zone = {"zoneName": "SharedSync-test", "ownerRecordName": "owner"}
+    library = _raw_library(client=client, zone_id=zone)
+    valid = CKTombstoneRecord(recordName="a", deleted=True, zoneID=CKZoneID(**zone))
+    for wrong in [
+        None,
+        CKZoneID(zoneName="other"),
+        CKZoneID(zoneName="SharedSync-test", ownerRecordName="other"),
+    ]:
+        client.lookup.return_value = CKLookupResponse(
+            records=[valid.model_copy(update={"zoneID": wrong})]
+        )
+        assert not library.confirms_asset_removed("a")
+    client.lookup.return_value = CKLookupResponse(records=[valid, valid])
     assert not library.confirms_asset_removed("a")
