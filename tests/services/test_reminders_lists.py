@@ -4,11 +4,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable
 import json
 import re
 from typing import cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -442,18 +442,76 @@ def test_rejected_write_does_not_update_cache() -> None:
     assert service._list_zones[CACHE_KEY] is target
 
 
-def test_older_discovery_cannot_restore_pre_edit_metadata() -> None:
-    """A list snapshot already in flight may reflect a pre-write value."""
+@pytest.mark.parametrize("action", ["create", "update", "delete"])
+def test_list_write_overlays_only_its_route_during_discovery(action: str) -> None:
+    """Keep the write without letting an unrelated revoked route linger."""
     service, _ = _service(_record())
     target = RemindersList(id=LIST_ID, title="foo")
+    private = RemindersList(id="List/foo-route", title="foo")
+    shared = RemindersList(
+        id=private.id, title="foo", scope="shared", zone_name="foo", zone_owner="foo"
+    )
 
-    def items() -> Iterable[RemindersList]:
+    def initial(*, state: ListDiscoveryState) -> Iterable[RemindersList]:
+        yield from (private, shared, target)
+        state.complete = True
+
+    def refreshed(*, state: ListDiscoveryState) -> Iterable[RemindersList]:
+        yield private.model_copy(update={"title": "foo-refreshed"})
         yield target
         state.complete = True
 
-    state = ListDiscoveryState()
-    snapshot = iter(service._cache_lists(items(), state=state))
-    assert next(snapshot) is target
-    updated = service.update_list(target, title="foo-renamed")
-    assert not list(snapshot)
-    assert service._list_zones[CACHE_KEY] is updated
+    with patch.object(service._reads, "lists", side_effect=initial):
+        list(service.lists())
+    with pytest.raises(ValueError, match="Ambiguous list ID"):
+        service._list_route(private.id)
+    with patch.object(service._reads, "lists", side_effect=refreshed):
+        snapshot = iter(service.lists())
+        assert next(snapshot).id == private.id
+        result: RemindersList | None
+        if action == "create":
+            result = service.create_list("foo-created")
+        else:
+            result = _action(service, action)(target)
+        assert list(snapshot) == [target]
+    assert service._list_route(private.id) == ("private", "Reminders", None)
+    assert (
+        service._list_zones[(private.id, "private", "Reminders", None)].title
+        == "foo-refreshed"
+    )
+    assert (
+        shared.id,
+        shared.scope,
+        shared.zone_name,
+        shared.zone_owner,
+    ) not in service._list_zones
+    if result is None:
+        assert CACHE_KEY not in service._list_zones
+    else:
+        assert service._list_zones[(result.id, "private", "Reminders", None)] is result
+    assert not service._list_zone_mutations
+
+
+def test_list_mutations_are_pruned_after_overlapping_discoveries() -> None:
+    """A newer snapshot supersedes old mutations, even with a snapshot still open."""
+    service, _ = _service(_record())
+    target = RemindersList(id=LIST_ID, title="foo")
+
+    def items(*, state: ListDiscoveryState) -> Iterable[RemindersList]:
+        yield target
+        state.complete = True
+
+    with patch.object(service._reads, "lists", side_effect=items):
+        older = cast(Generator[RemindersList, None, None], service.lists())
+        assert next(older) is target
+        service.update_list(target, title="foo-renamed")
+        assert CACHE_KEY in service._list_zone_mutations
+        list(service.lists())
+        assert not service._list_zone_mutations
+        service.delete_list(target)
+        assert CACHE_KEY in service._list_zone_mutations
+        older.close()
+    assert not service._list_zone_mutations
+    assert CACHE_KEY not in service._list_zones
+    service.update_list(target, title="foo-renamed")
+    assert not service._list_zone_mutations
