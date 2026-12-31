@@ -19,6 +19,7 @@ import time
 from typing import Any, cast
 import unicodedata
 
+from ._cleanup import generation, removal_evidence
 from .constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
@@ -313,9 +314,13 @@ def run_photo_sync(  # noqa: S3776
             result.short_circuited = True
             return result
 
+        previous = (
+            generation(state) if options.auto_delete and state.get_sync_cursor() else {}
+        )
         # Invalidate previous completion before any work that can fail or exit early.
         if not preview:
             state.set_sync_cursor(None)
+        active_masters: set[str] = set()
         present_assets: set[str] = set()
         reserved_paths: set[str] = set()
         consecutive_seen = 0
@@ -333,6 +338,8 @@ def run_photo_sync(  # noqa: S3776
         pending: list[_RetentionCandidate] = []
         for asset in assets:
             present_assets.add(asset.id)
+            if options.auto_delete:
+                active_masters.add(getattr(asset, "master_id", ""))
             added_at = _asset_datetime(asset, "added_date", "asset_date")
             if cutoff is not None:
                 if added_at is None:
@@ -700,24 +707,41 @@ def run_photo_sync(  # noqa: S3776
             and options.library == "root"
             and not options.albums
             and options.recent is None
+            and not options.skip_videos
+            and not options.skip_live_photos
         ):
+            missing = {entry.asset_id for entry in tracked_resources} - present_assets
+            evidence = removal_evidence(selected_library, missing, active_masters)
+            if _sync_cursor(selected_library, service) != current_cursor:
+                sync_complete = False
+                evidence = {}
             for stale in tracked_resources:
-                if stale.asset_id in present_assets:
+                if stale.asset_id not in missing:
                     continue
-                if getattr(selected_library, "confirms_asset_removed", lambda _: False)(
-                    stale.asset_id
-                ):
-                    if _sync_cursor(selected_library, service) != current_cursor:
-                        sync_complete = False
-                        _record_skip(
-                            result,
-                            stale.asset_id,
-                            stale.resource_key,
-                            stale.relative_path,
-                            "unstable-inventory",
-                        )
-                        break
-                    _cleanup_stale(options, state, registry, scope, stale, result)
+                revision = evidence.get(stale.asset_id)
+                if not revision or previous.get(stale.asset_id) != revision:
+                    reason = "awaiting-second-scan" if revision else "unconfirmed"
+                    _record_skip(
+                        result,
+                        stale.asset_id,
+                        stale.resource_key,
+                        stale.relative_path,
+                        reason,
+                    )
+                    continue
+                if _sync_cursor(selected_library, service) != current_cursor:
+                    sync_complete = False
+                    _record_skip(
+                        result,
+                        stale.asset_id,
+                        stale.resource_key,
+                        stale.relative_path,
+                        "unstable-inventory",
+                    )
+                    break
+                _cleanup_stale(options, state, registry, scope, stale, result)
+            if sync_complete and not preview:
+                generation(state, evidence)
 
         if sync_complete and not preview and options.until_found is None:
             state.set_sync_cursor(current_cursor)

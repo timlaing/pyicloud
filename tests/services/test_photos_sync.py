@@ -86,6 +86,18 @@ class DummyAlbum:
         return iter(self._assets)
 
 
+@pytest.fixture(autouse=True)
+def fixture_removals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Supply authoritative revisions for the synthetic inventory."""
+
+    def evidence(library: Any, missing: set[str], _active: set[str]) -> dict[str, str]:
+        return {
+            name: "revision" for name in missing if library.confirms_asset_removed(name)
+        }
+
+    monkeypatch.setattr(sync_module, "removal_evidence", evidence)
+
+
 class DummyLibrary:
     """Library fixture for sync tests."""
 
@@ -140,6 +152,7 @@ class DummyAsset:
         payloads: dict[str, bytes] | None = None,
     ) -> None:
         self.id = asset_id
+        self.master_id = asset_id
         self.filename = filename
         self.item_type = item_type
         self.is_live_photo = is_live_photo
@@ -358,6 +371,15 @@ def test_run_photo_sync_auto_delete_removes_stale_files() -> None:
             first_service,
             PhotoSyncOptions(directory=output_dir, state_dir=state_dir),
         )
+        assert (
+            run_photo_sync(
+                second_service,
+                PhotoSyncOptions(
+                    directory=output_dir, state_dir=state_dir, auto_delete=True
+                ),
+            ).deleted_count
+            == 0
+        )
         result = run_photo_sync(
             second_service,
             PhotoSyncOptions(
@@ -407,6 +429,12 @@ def test_run_photo_sync_auto_delete_ignores_unsafe_stale_paths() -> None:
                 )
             )
 
+        run_photo_sync(
+            service,
+            PhotoSyncOptions(
+                directory=output_dir, state_dir=state_dir, auto_delete=True
+            ),
+        )
         result = run_photo_sync(
             service,
             PhotoSyncOptions(
@@ -511,6 +539,15 @@ def test_run_photo_sync_auto_delete_continues_when_unlink_fails() -> None:
         )
 
         original_replace = os.replace
+        assert (
+            run_photo_sync(
+                second_service,
+                PhotoSyncOptions(
+                    directory=output_dir, state_dir=state_dir, auto_delete=True
+                ),
+            ).deleted_count
+            == 0
+        )
 
         def flaky_replace(source: Path, destination: Path) -> None:
             if source.name == "old-1.jpg":
@@ -1446,6 +1483,7 @@ def test_archive_protection_survives_policy_switch(delete_result: bool) -> None:
         with patch.object(a, "delete", return_value=delete_result) as delete:
             _sync_case(destination, [a], keep_icloud_recent_days=0)
             delete.assert_called_once()
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
         result = _sync_case(destination, [], "2", auto_delete=True)
         assert result.deleted_count == 0
         assert (destination / "a.jpg").exists()
@@ -1495,6 +1533,7 @@ def test_preview_plans_destruction_without_mutation() -> None:
         asset = DummyAsset("a", "a.jpg")
         original = _sync_case(destination, [asset])
         state_path = Path(original.state_path)
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
         before = {
             path: path.read_bytes() for path in destination.rglob("*") if path.is_file()
         }
@@ -1594,6 +1633,7 @@ def test_legacy_manifest_recovery_does_not_adopt_unverified_bytes() -> None:
             )
         finally:
             conn.close()
+        assert _sync_case(destination, [], auto_delete=True).deleted_count == 0
         result = _sync_case(destination, [], auto_delete=True)
         assert result.deleted_count == 0
         assert (destination / "a.jpg").read_bytes() == b"old archive"
@@ -1634,6 +1674,7 @@ def test_cleanup_preserves_changed_tracked_file() -> None:
         _sync_case(destination, [asset])
         path = destination / "a.jpg"
         path.write_bytes(b"0123456789")
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
         assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
         assert path.read_bytes() == b"0123456789"
 
@@ -1870,6 +1911,12 @@ def test_archive_protection_across_manifests() -> None:
         archived = destination / archive.items[0].path
         assert archived.name != "a.jpg"
         assert archived.read_bytes() == b"a:original"
+        assert (
+            _sync_case(
+                destination, [], "2", state_dir=first, auto_delete=True
+            ).deleted_count
+            == 0
+        )
         _sync_case(destination, [], "2", state_dir=first, auto_delete=True)
         assert archived.read_bytes() == b"a:original"
 
@@ -1891,6 +1938,7 @@ def test_path_aliases_cannot_claim_archives(names: tuple[str, str]) -> None:
         archived = destination / result.items[0].path
         assert second.deleted
         assert result.items[0].path != names[1]
+        assert _sync_case(destination, [], "3", auto_delete=True).deleted_count == 0
         _sync_case(destination, [], "3", auto_delete=True)
         assert archived.read_bytes() == b"same"
 
@@ -1983,6 +2031,7 @@ def test_cleanup_replacement_after_verification_preserved() -> None:
                 source.write_bytes(b"replacement")
             replace_file(source, target)
 
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
         with patch("pyicloud.services.photos.sync.os.replace", side_effect=race):
             result = _sync_case(destination, [], "2", auto_delete=True)
         assert result.deleted_count == 0
@@ -2002,6 +2051,7 @@ def test_cleanup_quarantine_preserves_both_concurrent_files() -> None:
             replace_file(source, target)
             source.write_bytes(b"second replacement")
 
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
         with patch("pyicloud.services.photos.sync.os.replace", side_effect=race):
             result = _sync_case(destination, [], "2", auto_delete=True)
         assert result.deleted_count == 0
@@ -2018,6 +2068,7 @@ def test_identical_replacement_is_not_owned() -> None:
         path = destination / "a.jpg"
         path.rename(destination / "saved.jpg")
         path.write_bytes(b"a:original")
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
         assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
         assert path.read_bytes() == b"a:original"
 
@@ -2604,3 +2655,19 @@ def test_retention_last_check(change: str) -> None:
             )
         assert not asset.deleted
         assert result.items[-1].reason in {"archive-changed", "unstable-inventory"}
+
+
+def test_cleanup_requires_consecutive_revisions() -> None:
+    """A preview, changed revision or reappearance cannot count as confirmation."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(folder, [asset])
+        with patch.object(sync_module, "removal_evidence", return_value={"a": "old"}):
+            assert not _sync_case(
+                folder, [], "2", auto_delete=True, dry_run=True
+            ).deleted_count
+            assert not _sync_case(folder, [], "2", auto_delete=True).deleted_count
+        assert not _sync_case(folder, [], "2", auto_delete=True).deleted_count
+        _sync_case(folder, [asset], "3", auto_delete=True)
+        assert not _sync_case(folder, [], "4", auto_delete=True).deleted_count
+        assert _sync_case(folder, [], "4", auto_delete=True).deleted_count == 1

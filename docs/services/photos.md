@@ -118,6 +118,14 @@ their timestamps are unavailable.
 
 ### Safe sync and retention
 
+Private `--auto-delete` requires two consecutive complete, unfiltered cleanup
+runs with the same deleted asset revision. The first reports
+`awaiting-second-scan`. Previews never advance this count. Recently Deleted,
+the zone change feed and a fresh lookup must agree. Hidden assets and masters
+still referenced by another active asset are protected. A full change scan can
+take time on large libraries. If the record expires before confirmation, the
+local copy stays in place.
+
 Both deletion options are off by default. Keep them off for an independent
 backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
 
@@ -148,7 +156,7 @@ backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
   archived assets remain protected from automatic local cleanup, including
   across sync targets, policy changes and ambiguous deletion responses.
 - Local cleanup requires an unfiltered private-library inventory and explicit
-  remote record deletion in a single response record matching the requested
+  remote deletion confirmed by a fresh lookup and a change page matching the requested
   zone, including its owner and type. Hidden, absent or unresolved records alone do not
   authorize cleanup. Edited, replaced and unverified local files are
   preserved. Cleanup detaches a candidate into a temporary quarantine name,

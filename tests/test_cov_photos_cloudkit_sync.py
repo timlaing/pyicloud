@@ -334,14 +334,15 @@ def test_run_photo_sync_auto_delete_skips_current_and_missing_paths() -> None:
         run_photo_sync(first_service, options)
         (temp_dir / "output" / "gone.jpg").unlink()
 
-        result = run_photo_sync(
-            second_service,
-            PhotoSyncOptions(
-                directory=temp_dir / "output",
-                state_dir=temp_dir / "state",
-                auto_delete=True,
-            ),
+        cleanup = PhotoSyncOptions(
+            directory=options.directory, state_dir=options.state_dir, auto_delete=True
         )
+        with patch(
+            "pyicloud.services.photos.sync.removal_evidence",
+            return_value={"asset-gone": "revision"},
+        ):
+            assert run_photo_sync(second_service, cleanup).deleted_count == 0
+            result = run_photo_sync(second_service, cleanup)
 
     assert result.deleted_count == 1
     assert any(item.path == "gone.jpg" for item in result.items)
