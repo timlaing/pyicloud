@@ -3,6 +3,7 @@ High-level Reminders service built on top of the iCloud Reminders CloudKit API.
 
 Public API:
   - RemindersService.lists() -> Iterable[RemindersList]
+  - RemindersService.create_list(...) / update_list(...) / delete_list(...)
   - RemindersService.reminders(list_id=None) -> Iterable[Reminder]
   - RemindersService.list_reminders(list_id, include_completed=False, results_limit=200)
   - RemindersService.get(reminder_id) -> Reminder
@@ -45,6 +46,7 @@ from pyicloud.common.cloudkit import CKRecord, CKZoneIDReq
 from pyicloud.common.cloudkit.base import CloudKitExtraMode
 from pyicloud.services.base import BaseService
 
+from ._lists import RemindersListAPI, list_edit_fields
 from ._mappers import RemindersRecordMapper
 from ._protocol import (
     _as_record_name,
@@ -86,8 +88,8 @@ class RemindersService(BaseService):
     """
     Typed Reminders API for snapshot reads, incremental sync, and mutations.
 
-    Use this service for list discovery, reminder CRUD, and supported reminder
-    metadata such as alarms, hashtags, attachments, and recurrence rules.
+    Use this service for list discovery, private list CRUD, reminder CRUD, and
+    supported reminder metadata such as alarms, attachments, and recurrence rules.
     """
 
     _CONTAINER = "com.apple.reminders"
@@ -134,6 +136,7 @@ class RemindersService(BaseService):
         def get_raw() -> CloudKitRemindersClient:
             return self._raw
 
+        self._list_writes = RemindersListAPI(get_raw, LOGGER)
         self._mapper = RemindersRecordMapper(get_raw, LOGGER)
         self._reads = RemindersReadAPI(
             get_raw, self._mapper, LOGGER, lambda: self._shared_raw
@@ -155,6 +158,75 @@ class RemindersService(BaseService):
 
         state = ListDiscoveryState()
         return self._cache_lists(self._reads.lists(state=state), state=state)
+
+    def create_list(
+        self,
+        title: str,
+        *,
+        color: str | None = None,
+        badge_emblem: str | None = None,
+        sorting_style: str = "manual",
+    ) -> RemindersList:
+        """Create a private reminder list and return it.
+
+        Supply a non-blank title. ``color`` accepts a symbolic color name,
+        ``#RRGGBB``, or Apple color JSON; the default is blue.
+        """
+        created = self._list_writes.create_list(
+            title, color=color, badge_emblem=badge_emblem, sorting_style=sorting_style
+        )
+        self._cache_list_write(created)
+        return created
+
+    def update_list(
+        self,
+        target_list: str | RemindersList,
+        *,
+        title: str | None = None,
+        color: str | None = None,
+        badge_emblem: str | None = None,
+        sorting_style: str | None = None,
+    ) -> RemindersList:
+        """Update and return a private list, leaving omitted fields unchanged.
+
+        Supply at least one field. Shared lists, groups, and deleted lists
+        cannot be updated. See :meth:`create_list` for color formats.
+        """
+        fields = list_edit_fields(
+            title=title,
+            color=color,
+            badge_emblem=badge_emblem,
+            sorting_style=sorting_style,
+        )
+        updated = self._list_writes.update_list(
+            self._list_write_context(target_list), fields
+        )
+        self._cache_list_write(updated)
+        return updated
+
+    def delete_list(self, target_list: str | RemindersList) -> None:
+        """Soft-delete a private list, as the iPhone app does.
+
+        Does not rewrite ``Account.ListIDsMergeableOrdering``. Shared lists
+        and groups cannot be deleted. A list already soft-deleted is unchanged.
+        """
+        target = self._list_write_context(target_list)
+        self._list_writes.delete_list(target)
+        record_name = _as_record_name(target.id, "List")
+        self._list_zones.pop(
+            (record_name, target.scope, target.zone_name, target.zone_owner), None
+        )
+        self._committed_discovery_order = self._discovery_order
+
+    def _list_write_context(self, target: str | RemindersList) -> RemindersList:
+        if isinstance(target, str):
+            return self._list_context(_as_record_name(target, "List"))
+        return target
+
+    def _cache_list_write(self, item: RemindersList) -> None:
+        self._list_zones[(item.id, item.scope, item.zone_name, item.zone_owner)] = item
+        # An in-flight snapshot can contain pre-mutation metadata.
+        self._committed_discovery_order = self._discovery_order
 
     def _cache_lists(
         self, items: Iterable[RemindersList], *, state: ListDiscoveryState

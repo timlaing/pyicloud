@@ -8,6 +8,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [2026.12.7] - 2026-12-31
 
+### Added
+
+- Create, update, and soft-delete private reminder lists with `create_list()`,
+  `update_list()`, and `delete_list()`.
+
 ### Changed
 
 - `icloud drive download` preserves existing local files by default. Use
