@@ -27,6 +27,7 @@ from .exceptions import PhotosServiceException
 from .materialize import (
     apply_align_raw_policy,
     set_exif_datetime_if_missing,
+    verified_xmp_sidecar,
     write_xmp_sidecar,
 )
 from .models import PhotoResource
@@ -621,6 +622,18 @@ def run_photo_sync(  # noqa: S3776
                             )
                         )
                         result.listed_count += 1
+                elif options.xmp_sidecar and any(
+                    not verified_xmp_sidecar(
+                        options.directory / entry.relative_path,
+                        getattr(asset, "_asset_record", None),
+                    )
+                    for entry in confirmed
+                    if not entry.resource_key.endswith("_video")
+                ):
+                    sync_complete = False
+                    _record_skip(
+                        result, asset.id, "remote", asset.filename, "unverified-xmp"
+                    )
                 elif _protect_archive(
                     options.directory,
                     state,

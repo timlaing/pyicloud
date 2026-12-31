@@ -150,7 +150,10 @@ backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
   Do not delete these files without checking their contents.
 - Existing files are never replaced during sync. Modified or conflicting
   files are preserved and new copies receive alternate names. Existing XMP
-  sidecars are also preserved. EXIF edits are
+  sidecars are also preserved. With `--xmp-sidecar`, remote retention requires
+  a regular sidecar matching the current XML export byte for byte. Edited or
+  stale sidecars block deletion (`unverified-xmp`). Back up your edits and move
+  the sidecar aside to allow regeneration on the next run. EXIF edits are
   staged before publication. A failed sidecar write leaves the media and
   manifest in place so a later run can retry the metadata without duplicating
   the download. Keep the unmodified originals for archival use.

@@ -1293,7 +1293,7 @@ def _review_temp() -> Generator[Path, None, None]:
         yield folder
     finally:
         for path in sorted(folder.rglob("*"), reverse=True):
-            if path.is_file():
+            if path.is_symlink() or path.is_file():
                 path.unlink()
             elif path.is_dir():
                 path.rmdir()
@@ -2267,3 +2267,59 @@ def test_ambiguous_primary_media_type_with_companion_is_not_deleted() -> None:
         ):
             _sync_case(destination, [asset], keep_icloud_recent_days=0)
             delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind", ["empty", "directory", "link", "edited", "missing", "invalid"]
+)
+def test_retention_requires_verified_xmp(kind: str) -> None:
+    """Keep the original if the requested metadata cannot be verified."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        sidecar = folder / "a.jpg.xmp"
+        _sync_case(folder, [asset], xmp_sidecar=True)
+        data = sidecar.read_bytes()
+        sidecar.unlink()
+        if kind == "directory":
+            sidecar.mkdir()
+        elif kind == "link":
+            sidecar.symlink_to(folder / "absent")
+        elif kind == "edited":
+            sidecar.write_bytes(data.replace(b"pyicloud", b"modified"))
+        elif kind == "empty":
+            sidecar.touch()
+        elif kind == "invalid":
+            sidecar.write_bytes(b"<broken")
+        else:
+            del asset._asset_record
+        result = _sync_case(
+            folder, [asset], "2", xmp_sidecar=True, keep_icloud_recent_days=0
+        )
+        assert not asset.deleted
+        assert any(item.reason == "unverified-xmp" for item in result.items)
+        assert asset.downloaded_versions == ["original"]
+
+
+def test_retention_accepts_regenerated_xmp() -> None:
+    """A missing export can be repaired without downloading media again."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(folder, [asset], xmp_sidecar=True)
+        (folder / "a.jpg.xmp").unlink()
+        _sync_case(folder, [asset], "2", xmp_sidecar=True, keep_icloud_recent_days=0)
+        assert asset.deleted
+        assert asset.downloaded_versions == ["original"]
+
+
+def test_invalid_generated_xmp_blocks_retention() -> None:
+    """A byte match alone cannot validate a caption containing a control character."""
+    with _review_temp() as folder:
+        asset = DummyAsset(
+            "a", "a.jpg", asset_record={"fields": {"captionEnc": {"value": "YQFi"}}}
+        )
+        result = _sync_case(
+            folder, [asset], xmp_sidecar=True, keep_icloud_recent_days=0
+        )
+        assert b"a\x01b" in (folder / "a.jpg.xmp").read_bytes()
+        assert not asset.deleted
+        assert any(item.reason == "unverified-xmp" for item in result.items)
