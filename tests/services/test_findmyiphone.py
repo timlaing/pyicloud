@@ -1521,6 +1521,17 @@ def _monitoring_thread(
     return monitor
 
 
+def _track_monitor_starts() -> tuple[list[MonitoringThread], Any]:
+    """Record started monitors while keeping the session-wide thread model."""
+    started: list[MonitoringThread] = []
+
+    def start(thread: MonitoringThread) -> None:
+        thread.__dict__["_test_alive"] = True
+        started.append(thread)
+
+    return started, patch.object(MonitoringThread, "start", start)
+
+
 def test_monitor_thread_calls_func_at_interval() -> None:
     """MonitoringThread calls the callback once the interval has passed."""
 
@@ -1637,6 +1648,80 @@ def test_stop_monitoring_stops_an_existing_manager(
 
     thread.stop.assert_called_once_with()
     assert manager.monitor._thread is None
+
+
+def test_failed_construction_does_not_leave_a_monitor_thread() -> None:
+    """A failed initial refresh must stop the monitor it resumed."""
+    started, patch_start = _track_monitor_starts()
+
+    with (
+        patch_start,
+        patch.object(
+            FindMyiPhoneServiceManager,
+            "_refresh_client",
+            side_effect=RuntimeError("boom"),
+        ),
+        pytest.raises(RuntimeError),
+    ):
+        _make_manager(refresh_interval=30)
+
+    assert len(started) == 1
+    assert started[0]._stop_event.is_set()
+    assert not started[0].is_alive()
+
+
+def test_failed_devices_setup_retries_do_not_leak_monitor_threads(
+    pyicloud_service_working: PyiCloudService,
+) -> None:
+    """Unassigned managers from failed setups must not leave threads behind."""
+    service = pyicloud_service_working
+    started, patch_start = _track_monitor_starts()
+
+    with (
+        patch_start,
+        patch.object(
+            FindMyiPhoneServiceManager,
+            "_refresh_client",
+            side_effect=RuntimeError("boom"),
+        ),
+    ):
+        for _ in range(3):
+            with pytest.raises(RuntimeError):
+                _ = service.devices
+            service.stop_monitoring()
+            assert service._devices is None
+
+    assert len(started) == 3
+    assert all(
+        thread._stop_event.is_set() and not thread.is_alive() for thread in started
+    )
+
+
+def test_stop_monitoring_stops_the_monitor_resumed_after_a_failed_refresh(
+    pyicloud_service_working: PyiCloudService,
+) -> None:
+    """A failed refresh on a live manager keeps monitoring stoppable (#601)."""
+    service = pyicloud_service_working
+    with (
+        patch.object(FindMyiPhoneServiceManager, "_refresh_client"),
+        patch.object(FindMyiPhoneServiceManager, "_initialize_devices"),
+    ):
+        manager = service.devices
+    assert manager.monitor.is_running()
+
+    with (
+        patch.object(manager, "_refresh_client", side_effect=RuntimeError("boom")),
+        patch.object(manager, "_initialize_devices"),
+        pytest.raises(RuntimeError),
+    ):
+        manager.refresh()
+
+    assert manager.monitor.is_running()
+    assert not manager.is_alive
+
+    service.stop_monitoring()
+    assert not service.is_monitoring()
+    assert not manager.monitor.is_running()
 
 
 def test_stop_monitor_is_idempotent_and_a_refresh_keeps_it_stopped() -> None:

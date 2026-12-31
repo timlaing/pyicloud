@@ -89,7 +89,14 @@ class FindMyiPhoneServiceManager(BaseService):
         # newer server context or device state.
         self._refresh_lock: threading.Lock = threading.Lock()
 
-        self._refresh_client_with_reauth(locate=locate)
+        try:
+            self._refresh_client_with_reauth(locate=locate)
+        except BaseException:
+            # A failed construction never reaches the caller, so
+            # stop_monitoring() cannot stop the monitor the failed refresh
+            # resumed. Stop it here so setup retries do not leave threads behind.
+            self._monitor.stop()
+            raise
         self._initialized = True
 
     def with_reauth(self, request: Callable[[], _T]) -> _T:
