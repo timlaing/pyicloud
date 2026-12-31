@@ -718,9 +718,14 @@ def run_photo_sync(  # noqa: S3776
             for stale in tracked_resources:
                 if stale.asset_id not in missing:
                     continue
-                revision = evidence.get(stale.asset_id)
-                if not revision or previous.get(stale.asset_id) != revision:
-                    reason = "awaiting-second-scan" if revision else "unconfirmed"
+                removal_revision = evidence.get(stale.asset_id)
+                if (
+                    not removal_revision
+                    or previous.get(stale.asset_id) != removal_revision
+                ):
+                    reason = (
+                        "awaiting-second-scan" if removal_revision else "unconfirmed"
+                    )
                     _record_skip(
                         result,
                         stale.asset_id,

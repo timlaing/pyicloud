@@ -14,6 +14,7 @@ from pyicloud.common.cloudkit import (
     CKZoneIDReq,
 )
 
+from ._zone_identity import bound_zone
 from .constants import SmartAlbumEnum
 from .exceptions import PhotosServiceException
 from .state import PhotoSyncState, SQLitePhotoSyncState
@@ -50,8 +51,10 @@ def _deleted(record: CKRecord) -> bool:
 
 
 def _zone_matches(record: CKRecord, zone: dict[str, Any]) -> bool:
-    return record.zoneID is None or all(
-        getattr(record.zoneID, key, None) == value for key, value in zone.items()
+    reference = record.fields.get_value("masterRef")
+    return all(
+        identity is None or identity.model_dump(exclude_none=True) == zone
+        for identity in (record.zoneID, getattr(reference, "zoneID", None))
     )
 
 
@@ -65,10 +68,14 @@ def _inventory(library: Any, kind: SmartAlbumEnum) -> dict[str, CKRecord]:
 
 
 def _changes(
-    client: Any, zone: dict[str, Any], missing: set[str], active: set[str]
+    client: Any,
+    route: dict[str, Any],
+    zone: dict[str, Any],
+    missing: set[str],
+    active: set[str],
 ) -> dict[str, CKRecord]:
     request = CKZoneChangesZoneReq(
-        zoneID=CKZoneID(**zone),
+        zoneID=CKZoneID(**route),
         desiredKeys=_FIELDS,
         desiredRecordTypes=["CPLAsset"],
         reverse=True,
@@ -78,7 +85,7 @@ def _changes(
     tokens: set[str] = set()
     for page in client.iter_changes(zone_req=request):
         if (
-            page.zoneID.model_dump(exclude_none=True) != zone
+            page.zoneID.model_dump(exclude_none=True) not in (route, zone)
             or not page.syncToken
             or page.syncToken in tokens
         ):
@@ -155,8 +162,15 @@ def removal_evidence(
         missing = missing & deleted.keys()
     if not missing:
         return {}
-    zone = library.zone_id
-    changes = _changes(client, zone, missing, active)
+    route = dict(library.zone_id)
+    zone = bound_zone(library)
+    if (
+        not zone
+        or (private or getattr(library, "database_scope", None) == "shared")
+        and not zone.get("ownerRecordName")
+    ):
+        return {}
+    changes = _changes(client, route, zone, missing, active)
     verified = {}
     for name, record in changes.items():
         master = _master(record)
@@ -165,7 +179,7 @@ def removal_evidence(
         if private and not _same_revision(deleted[name], record, zone):
             continue
         records = client.lookup(
-            record_names=[name], zone_id=CKZoneIDReq(**zone), desired_keys=_FIELDS
+            record_names=[name], zone_id=CKZoneIDReq(**route), desired_keys=_FIELDS
         ).records
         if len(records) == 1 and _same_revision(records[0], record, zone):
             identity = [

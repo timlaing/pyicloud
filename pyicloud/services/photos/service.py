@@ -43,6 +43,7 @@ from pyicloud.exceptions import (
 from pyicloud.services.base import BaseService
 from pyicloud.session import PyiCloudSession
 
+from ._zone_identity import bound_zone, zone_cursor
 from .client import PhotosCloudKitClient
 from .constants import (
     PRIMARY_ZONE,
@@ -606,10 +607,14 @@ class BasePhotoLibrary(ABC):
             return self._current_sync_token
         if self._client is not None and _can_use_typed_cloudkit(self.service.session):
             zones = self._client.zones_list()
-            for zone in zones.zones:
-                if zone.zoneID.zoneName == self.zone_id["zoneName"]:
-                    self._current_sync_token = zone.syncToken
-                    break
+            rows = [
+                {
+                    "zoneID": zone.zoneID.model_dump(exclude_none=True),
+                    "syncToken": zone.syncToken,
+                    "deleted": zone.deleted,
+                }
+                for zone in zones.zones
+            ]
         else:
             endpoint = self.service.service_endpoint
             params = urlencode(self.service.params)
@@ -619,11 +624,8 @@ class BasePhotoLibrary(ABC):
                 json={},
                 headers={CONTENT_TYPE: CONTENT_TYPE_TEXT},
             ).json()
-            for zone in response.get("zones", []):
-                zone_id = zone.get("zoneID", {})
-                if zone_id.get("zoneName") == self.zone_id["zoneName"]:
-                    self._current_sync_token = zone.get("syncToken")
-                    break
+            rows = response.get("zones", [])
+        self._current_sync_token = zone_cursor(bound_zone(self), rows)
         if not self._current_sync_token:
             raise PhotosServiceException("No sync token available for photo library")
         return self._current_sync_token
@@ -3565,7 +3567,12 @@ class PhotosService(BaseService):
             zone_dict = zone.zoneID.model_dump(exclude_none=True)
             zone_name = zone.zoneID.zoneName
             if zone_name == PRIMARY_ZONE["zoneName"]:
-                self._get_root_library().current_sync_token = zone.syncToken
+                self._get_root_library().current_sync_token = (
+                    zone.syncToken
+                    if len(primary) == 1
+                    and zone.zoneID.zoneType in (None, PRIMARY_ZONE["zoneType"])
+                    else None
+                )
                 continue
             key = zone_name
             scope = (
@@ -3633,7 +3640,9 @@ class PhotosService(BaseService):
             zone_id = zone.get("zoneID", {})
             zone_name = zone_id.get("zoneName")
             if zone_name == PRIMARY_ZONE["zoneName"]:
-                self._get_root_library().current_sync_token = zone.get("syncToken")
+                self._get_root_library().current_sync_token = zone_cursor(
+                    PRIMARY_ZONE, response["zones"]
+                )
                 continue
             key = zone_name
             scope = (

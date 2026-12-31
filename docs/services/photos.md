@@ -118,6 +118,11 @@ their timestamps are unavailable.
 
 ### Safe sync and retention
 
+Sync requires a unique live zone for the requested owner. Duplicate matching
+zones cannot supply a sync token. Private cleanup keeps local files when
+account-bound owner discovery is unavailable or a record contradicts it.
+Changing the observed owner resets removal confirmation.
+
 Private `--auto-delete` requires two consecutive complete, unfiltered cleanup
 runs with the same deleted asset revision. The first reports
 `awaiting-second-scan`. Previews never advance this count. Recently Deleted,
