@@ -76,6 +76,21 @@ def _has_asset_counter(token_map: str | None) -> bool:
     return isinstance(tokens, dict) and _DATA_TOKEN in tokens
 
 
+def _member_guard(record: CKRecord) -> CKModifyOperation:
+    """Guard a validated member without changing its fields."""
+    if not record.recordChangeTag:
+        raise RemindersApiError(f"{record.recordName} has no change tag")
+    return CKModifyOperation(
+        operationType="update",
+        record=CKWriteRecord(
+            recordName=record.recordName,
+            recordType=record.recordType,
+            recordChangeTag=record.recordChangeTag,
+            fields={},
+        ),
+    )
+
+
 class RemindersSectionsAPI:
     """Section reads and writes for one Reminders zone."""
 
@@ -267,11 +282,13 @@ class RemindersSectionsAPI:
             if name in present and group in present
         }
 
-    def _in_list(self, list_id: str, record_names: Iterable[str]) -> set[str]:
-        """Return which of ``record_names`` are live records of ``list_id``."""
+    def _in_list(
+        self, list_id: str, record_names: Iterable[str]
+    ) -> dict[str, CKRecord]:
+        """Return the requested live records of ``list_id``, keyed by name."""
         list_record_name = _as_record_name(list_id, "List")
         names = sorted(set(record_names))
-        present: set[str] = set()
+        present: dict[str, CKRecord] = {}
         for start in range(0, len(names), _LOOKUP_BATCH):
             response = self._get_raw().lookup(
                 names[start : start + _LOOKUP_BATCH], zone_id=self._zone_id
@@ -291,15 +308,15 @@ class RemindersSectionsAPI:
                 if parent is None or parent.recordName != list_record_name:
                     continue
                 if not record.fields.get_value("Deleted"):
-                    present.add(record.recordName)
+                    present[record.recordName] = record
         return present
 
     def assign(self, list_id: str, assignments: Mapping[str, str | None]) -> None:
         """Move reminders into sections; a ``None`` section removes one.
 
-        The write is retried against the latest asset when the list changed
-        underneath it, so concurrent edits to other reminders survive. Each
-        reminder being filed, and its section, must belong to the list.
+        Each reminder being filed, and its section, must belong to the list.
+        On a conflict the members are revalidated and the change is merged
+        into the latest asset, preserving concurrent edits to other reminders.
         """
         if not assignments:
             return
@@ -316,12 +333,14 @@ class RemindersSectionsAPI:
             for name, prefix in ((member, "Reminder"), (group, "ListSection"))
         }
         for attempt in range(1, _WRITE_ATTEMPTS + 1):
-            missing = filed - self._in_list(list_id, filed)
+            present = self._in_list(list_id, filed)
+            missing = filed - present.keys()
             if missing:
                 raise LookupError(
                     f"Not in {_as_record_name(list_id, 'List')}: "
                     f"{', '.join(sorted(missing))}"
                 )
+            guards = [_member_guard(member) for member in present.values()]
             record = self._list_record(list_id)
             document = self._document(record)
             entries = [
@@ -337,7 +356,7 @@ class RemindersSectionsAPI:
             )
             document["memberships"] = entries
             try:
-                self._write(record, document)
+                self._write(record, document, guards)
                 return
             except RemindersApiError as exc:
                 if attempt == _WRITE_ATTEMPTS or not _is_conflict(exc):
@@ -391,7 +410,12 @@ class RemindersSectionsAPI:
             ) from exc
         return document
 
-    def _write(self, record: CKRecord, document: dict[str, Any]) -> None:
+    def _write(
+        self,
+        record: CKRecord,
+        document: dict[str, Any],
+        guards: list[CKModifyOperation],
+    ) -> None:
         if not record.recordChangeTag:
             raise RemindersApiError(f"List {record.recordName} has no change tag")
         data = json.dumps(document, separators=(",", ":")).encode("utf-8")
@@ -436,8 +460,10 @@ class RemindersSectionsAPI:
                             },
                         },
                     }),
-                )
+                ),
+                *guards,
             ],
             zone_id=self._zone_id,
+            atomic=True,
         )
         _assert_modify_success(response, "Write section memberships")

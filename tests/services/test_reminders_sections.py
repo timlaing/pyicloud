@@ -89,7 +89,11 @@ def list_response(
 
 
 def member_record(
-    name: str, list_id: str | None = "List/L1", deleted: int = 0
+    name: str,
+    list_id: str | None = "List/L1",
+    deleted: int = 0,
+    *,
+    tag: str | None = "foo-tag",
 ) -> CKRecord:
     """Build the part of a reminder or section that places it in a list."""
     fields: dict[str, object] = {"Deleted": {"type": "INT64", "value": deleted}}
@@ -101,6 +105,7 @@ def member_record(
     return CKRecord.model_validate({
         "recordType": name.split("/")[0],
         "recordName": name,
+        "recordChangeTag": tag,
         "fields": fields,
     })
 
@@ -243,6 +248,58 @@ def test_assign_none_removes(service: RemindersService, raw: MagicMock) -> None:
     """``None`` takes a reminder out of its section."""
     service.assign_sections(LIST, {"Reminder/R1": None})
     assert not uploaded(raw)
+    operations = raw.modify.call_args.kwargs["operations"]
+    assert [op.record.recordName for op in operations] == [LIST.id]
+
+
+def test_assign_atomically_guards_validated_records(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """The list update and deduplicated member guards commit together."""
+    raw.lookup.side_effect = answer(
+        list_response(),
+        R1=member_record("Reminder/R1", tag="foo-1"),
+        R2=member_record("Reminder/R2", tag="foo-2"),
+        S2=member_record("ListSection/S2", tag="foo-3"),
+    )
+
+    service.assign_sections(
+        LIST, {"Reminder/R1": "ListSection/S2", "Reminder/R2": "ListSection/S2"}
+    )
+
+    raw.modify.assert_called_once()
+    payload = raw.modify.call_args.kwargs
+    assert payload["atomic"] is True
+    update, *guards = payload["operations"]
+    assert update.record.recordName == LIST.id
+    assert update.record.recordChangeTag == "t1"
+    assert len(guards) == 3
+    assert {
+        (op.record.recordName, op.record.recordType, op.record.recordChangeTag)
+        for op in guards
+    } == {
+        ("Reminder/R1", "Reminder", "foo-1"),
+        ("Reminder/R2", "Reminder", "foo-2"),
+        ("ListSection/S2", "ListSection", "foo-3"),
+    }
+    for guard in guards:
+        assert guard.operationType == "update"
+        assert guard.record.model_dump(mode="json", exclude_none=True)["fields"] == {}
+
+
+@pytest.mark.parametrize("name", ["Reminder/R2", "ListSection/S2"])
+def test_assign_requires_member_change_tag(
+    service: RemindersService, raw: MagicMock, name: str
+) -> None:
+    """A live member without a change tag cannot be guarded."""
+    raw.lookup.side_effect = answer(
+        list_response(), **{name.split("/")[1]: member_record(name, tag=None)}
+    )
+
+    with pytest.raises(RemindersApiError, match=rf"{name} has no change tag"):
+        service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
+    raw.upload_asset.assert_not_called()
+    raw.modify.assert_not_called()
 
 
 def test_assign_nothing_writes_nothing(
@@ -271,6 +328,36 @@ def test_conflict_merges_latest_asset(
     raw.modify.side_effect = [conflict(), CKModifyResponse(records=[])]
     service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
     assert uploaded(raw) == {"R1": "S1", "phone": "S9", "R2": "S2"}
+
+
+@pytest.mark.parametrize("code", ["CONFLICT", "SERVER_RECORD_CHANGED"])
+def test_assign_revalidates_after_concurrent_move(
+    service: RemindersService, raw: MagicMock, code: str
+) -> None:
+    """A moved reminder rejects the atomic update even if the list is unchanged."""
+    listing = list_response()
+
+    def after_move(
+        *, operations: list[CKModifyOperation], atomic: bool = False, **_: object
+    ) -> CKModifyResponse:
+        raw.lookup.side_effect = answer(
+            listing, R2=member_record("Reminder/R2", "List/L2", tag="foo-moved")
+        )
+        if atomic and any(
+            op.record.recordName == "Reminder/R2"
+            and op.record.recordChangeTag == "foo-tag"
+            for op in operations
+        ):
+            raise conflict(code)
+        return CKModifyResponse(records=[])
+
+    raw.modify.side_effect = after_move
+    with pytest.raises(LookupError, match="Not in List/L1: Reminder/R2"):
+        service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
+
+    raw.upload_asset.assert_called_once()
+    raw.modify.assert_called_once()
+    assert raw.lookup.call_count == 3
 
 
 @pytest.mark.parametrize(
