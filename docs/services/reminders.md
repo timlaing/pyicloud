@@ -427,7 +427,10 @@ print(reminders.section_memberships(groceries))
 
 `assign_sections()` changes only the reminders you pass and keeps every other
 membership. Pass `None` as the section ID to remove a reminder from its section.
-If the list changes underneath the write, it reads the list again and retries.
+Large assignments are validated up front and written in separate atomic batches
+to stay within CloudKit's request limit. Each batch revalidates and merges into
+the latest list asset on conflict. If a later batch fails, earlier batches stay
+committed.
 It raises `LookupError` if a reminder being filed, or its section, is not in the
 list. `section_memberships()` leaves out reminders that have since been moved or
 deleted.

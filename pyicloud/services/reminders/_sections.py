@@ -91,6 +91,27 @@ def _member_guard(record: CKRecord) -> CKModifyOperation:
     )
 
 
+def _assignment_batches(
+    changes: Mapping[str, str | None],
+) -> Iterable[tuple[dict[str, str | None], set[str]]]:
+    """Group assignments and their guards, reserving one operation for the list."""
+    batch: dict[str, str | None] = {}
+    filed: set[str] = set()
+    for member, group in changes.items():
+        if group is not None:
+            names = {
+                _as_record_name(member, "Reminder"),
+                _as_record_name(group, "ListSection"),
+            }
+            if 1 + len(filed) + len(names - filed) > _LOOKUP_BATCH:
+                yield batch, filed
+                batch, filed = {}, set()
+            filed.update(names)
+        batch[member] = group
+    if batch:
+        yield batch, filed
+
+
 class RemindersSectionsAPI:
     """Section reads and writes for one Reminders zone."""
 
@@ -315,8 +336,10 @@ class RemindersSectionsAPI:
         """Move reminders into sections; a ``None`` section removes one.
 
         Each reminder being filed, and its section, must belong to the list.
-        On a conflict the members are revalidated and the change is merged
-        into the latest asset, preserving concurrent edits to other reminders.
+        Large assignments are validated before writing, then applied in
+        independently atomic batches. A later failure does not roll back prior
+        batches. On conflict, the batch is revalidated and merged into the
+        latest asset.
         """
         if not assignments:
             return
@@ -326,21 +349,35 @@ class RemindersSectionsAPI:
             )
             for reminder, section in assignments.items()
         }
-        filed = {
-            _as_record_name(name, prefix)
-            for member, group in changes.items()
-            if group is not None
-            for name, prefix in ((member, "Reminder"), (group, "ListSection"))
-        }
+        batches = list(_assignment_batches(changes))
+        # A single batch already validates every member before writing.
+        if len(batches) > 1:
+            self._validated_members(
+                list_id, {name for _, filed in batches for name in filed}
+            )
+        for batch, filed in batches:
+            self._assign_batch(list_id, batch, filed)
+
+    def _validated_members(self, list_id: str, filed: set[str]) -> list[CKRecord]:
+        """Return the requested members or fail if any are outside the list."""
+        present = self._in_list(list_id, filed)
+        missing = filed - present.keys()
+        if missing:
+            raise LookupError(
+                f"Not in {_as_record_name(list_id, 'List')}: "
+                f"{', '.join(sorted(missing))}"
+            )
+        return [present[name] for name in sorted(filed)]
+
+    def _assign_batch(
+        self, list_id: str, changes: Mapping[str, str | None], filed: set[str]
+    ) -> None:
+        """Read, merge, and atomically write one batch, retrying conflicts."""
         for attempt in range(1, _WRITE_ATTEMPTS + 1):
-            present = self._in_list(list_id, filed)
-            missing = filed - present.keys()
-            if missing:
-                raise LookupError(
-                    f"Not in {_as_record_name(list_id, 'List')}: "
-                    f"{', '.join(sorted(missing))}"
-                )
-            guards = [_member_guard(member) for member in present.values()]
+            guards = [
+                _member_guard(member)
+                for member in self._validated_members(list_id, filed)
+            ]
             record = self._list_record(list_id)
             document = self._document(record)
             entries = [

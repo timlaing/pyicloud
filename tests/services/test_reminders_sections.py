@@ -287,6 +287,54 @@ def test_assign_atomically_guards_validated_records(
         assert guard.record.model_dump(mode="json", exclude_none=True)["fields"] == {}
 
 
+@pytest.mark.parametrize(("count", "operation_counts"), [(198, [200]), (199, [200, 3])])
+def test_assign_batches_within_modify_limit(
+    service: RemindersService,
+    raw: MagicMock,
+    count: int,
+    operation_counts: list[int],
+) -> None:
+    """Batches count the list update and deduplicate the shared section guard."""
+    assignments = {f"foo{i:03d}": "S2" for i in range(count)}
+    committed = document(foo="S1")
+
+    def commit(**_: object) -> CKModifyResponse:
+        nonlocal committed
+        committed = raw.upload_asset.call_args.kwargs["data"]
+        return CKModifyResponse(records=[])
+
+    raw.download_asset_bytes.side_effect = lambda _: committed
+    raw.modify.side_effect = commit
+
+    service.assign_sections(LIST, {**assignments, "foo": None})
+
+    requests = [call.kwargs for call in raw.modify.call_args_list]
+    assert [len(request["operations"]) for request in requests] == operation_counts
+    for request in requests:
+        assert request["atomic"] is True
+        names = [op.record.recordName for op in request["operations"]]
+        assert names.count(LIST.id) == names.count("ListSection/S2") == 1
+        assert "Reminder/foo" not in names
+    assert raw.download_asset_bytes.call_count == len(operation_counts)
+    assert uploaded(raw) == assignments
+
+
+@pytest.mark.parametrize("missing", ["Reminder/foo198", "ListSection/S3"])
+def test_assign_validates_later_batches_before_uploading(
+    service: RemindersService, raw: MagicMock, missing: str
+) -> None:
+    """An invalid member in a later batch prevents all writes."""
+    assignments = {f"foo{i:03d}": "S2" for i in range(199)}
+    assignments["foo198"] = "S3"
+    raw.lookup.side_effect = answer(list_response(), **{missing.split("/")[1]: None})
+
+    with pytest.raises(LookupError, match=rf"Not in List/L1: {missing}"):
+        service.assign_sections(LIST, assignments)
+
+    raw.upload_asset.assert_not_called()
+    raw.modify.assert_not_called()
+
+
 @pytest.mark.parametrize("name", ["Reminder/R2", "ListSection/S2"])
 def test_assign_requires_member_change_tag(
     service: RemindersService, raw: MagicMock, name: str
