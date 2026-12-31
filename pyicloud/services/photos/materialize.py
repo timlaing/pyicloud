@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import plistlib
 import secrets
+import stat
 import struct
 from typing import Any, cast
 from xml.etree import ElementTree
@@ -146,6 +147,58 @@ def set_exif_datetime_if_missing(
         LOGGER.debug("Failed to write %s after EXIF update", path)
 
 
+def _missing_xmp_fields(record: Any, metadata: PhotoXmpMetadata) -> bool:
+    """A missing decoded value is safe only when the source was absent."""
+    fields = {
+        "captionEnc": metadata.title,
+        "extendedDescEnc": metadata.description,
+        "keywordsEnc": metadata.keywords,
+        "adjustmentSimpleDataEnc": metadata.orientation,
+        "assetDate": metadata.create_date,
+        "locationEnc": metadata.gps_latitude,
+    }
+    if any(
+        value is None and record_field_value(record, key) is not None
+        for key, value in fields.items()
+    ):
+        return True
+    return (
+        record_field_value(record, "locationEnc") is not None
+        and metadata.gps_longitude is None
+    )
+
+
+def verified_xmp_sidecar(path: Path, asset_record: Any) -> bool:
+    """Require the current export without parsing arbitrary local XML."""
+    sidecar = path.with_name(f"{path.name}.xmp")
+    try:
+        metadata = build_xmp_metadata(asset_record)
+        if metadata is None or _missing_xmp_fields(asset_record, metadata):
+            return False
+        expected = _xmp_bytes(metadata)
+        # Serialization alone can leave invalid XML control characters.
+        ElementTree.fromstring(expected)
+        before = sidecar.lstat()
+        if not stat.S_ISREG(before.st_mode) or before.st_size != len(expected):
+            return False
+        with sidecar.open("rb") as handle:
+            if handle.read(len(expected) + 1) != expected:
+                return False
+        after = sidecar.lstat()
+        return (
+            os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
+        )
+    except (OSError, ValueError, OverflowError, ElementTree.ParseError):
+        return False
+
+
+def _xmp_bytes(metadata: PhotoXmpMetadata) -> bytes:
+    data: bytes = ElementTree.tostring(
+        _render_xmp_xml(metadata), encoding="utf-8", xml_declaration=True
+    )
+    return data
+
+
 def write_xmp_sidecar(
     *,
     path: Path,
@@ -162,9 +215,7 @@ def write_xmp_sidecar(
     if dry_run or sidecar_path.exists() or sidecar_path.is_symlink():
         return
 
-    data = ElementTree.tostring(
-        _render_xmp_xml(metadata), encoding="utf-8", xml_declaration=True
-    )
+    data = _xmp_bytes(metadata)
     fd, temporary = _create_temporary_xmp(path.parent)
     try:
         _write_exclusive_fd(fd, data)

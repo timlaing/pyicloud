@@ -10,10 +10,22 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Changed
 
+- Check Photos zone ownership before cleanup and reject ambiguous sync tokens.
+
+- Require matching Photos removal evidence across two complete private library scans before local cleanup.
+
 - `icloud drive download` preserves existing local files by default. Use
   `--overwrite` to replace a regular file after successful verification.
 
 ### Fixed
+
+- Photos sync rechecks inventory stability before deletion and preserves files when zone identity, checksums or requested metadata cannot be verified.
+
+- Photos sync and watch count complete assets for `--until-found` so a current still cannot hide a missing Live Photo video.
+
+- Photos sync retries incomplete album scans and skips local and remote deletion when album counts disagree.
+
+- Photos sync keeps the iCloud copy when a requested XMP sidecar cannot be verified.
 
 - Treat successful Drive download responses as opaque file data instead of
   parsing JSON file contents as iCloud service errors or prematurely consuming
@@ -30,6 +42,21 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   and Photos downloads, reject contradictory ranges and known file lengths,
   clamp resumed ranges to the remaining bytes, and return `total_size` so
   clients can verify full-file assembly.
+- Protect Photos sync archives across deletion-policy changes and account
+  mismatches. Reject incompatible deletion options, validate download lengths
+  and local digests, defer deletion for incomplete originals or unknown
+  capture dates, and require explicit remote deletion before local cleanup.
+- Preserve occupied paths, stage EXIF edits before publication, serialize sync
+  writers and invalidate incomplete inventory cursors. Report conditional
+  deletion actions in dry runs and migrate legacy manifests conservatively.
+- Reserve case and Unicode-equivalent Photos paths across sync targets, persist
+  archive protection in the destination-wide registry, and verify a quarantined
+  file before local removal. Revalidate archive ownership and bytes after
+  persisting deletion protection.
+- Recheck downloads without revision fingerprints, and retry missing metadata
+  without completing the cursor. Preserve media when XMP creation fails, honor
+  changes to the EXIF policy, and report filesystems without safe hard-link
+  publication support.
 
 ## [2026.12.6] - 2026-12-29
 

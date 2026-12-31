@@ -36,9 +36,14 @@ Current scope:
   smart albums `Library` and `Favorites`
 - Shared Albums / shared streams continue to use the shared-stream module
   under the `shared` library key
-- Shared Library album-scoped browsing and mixed `Both Libraries` semantics are
-  still narrower than the private-library path and continue to rely on further
-  captures
+- Custom albums in the private library list only the personal-library assets
+  exposed by the private CloudKit album index, even if the native Photos app
+  shows Shared Library assets in the same album. This matches the tested
+  Personal Library view on iCloud.com, where custom albums are unsupported
+  in the Shared Library and Both Libraries views. Mixed-library album
+  enumeration is not supported. Use the Shared Library scope independently to
+  browse and download shared assets; do not treat a private album sync as a
+  complete backup of a mixed-library album.
 
 Support matrix:
 
@@ -111,6 +116,96 @@ originals or adjustment sidecars indicated by the master record. The
 `recorded_asset_date` and `recorded_added_date` properties return `None` when
 their timestamps are unavailable.
 
+### Safe sync and retention
+
+Sync requires a unique live zone for the requested owner. Duplicate matching
+zones cannot supply a sync token. Private cleanup keeps local files when
+account-bound owner discovery is unavailable or a record contradicts it.
+Changing the observed owner resets removal confirmation.
+
+Private `--auto-delete` requires two consecutive complete, unfiltered cleanup
+runs with the same deleted asset revision. The first reports
+`awaiting-second-scan`. Previews never advance this count. Recently Deleted,
+the zone change feed and a fresh lookup must agree. Hidden assets and masters
+still referenced by another active asset are protected. A full change scan can
+take time on large libraries. If the record expires before confirmation, the
+local copy stays in place.
+
+Both deletion options are off by default. Keep them off for an independent
+backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
+
+- Remote retention waits for a complete scan and rechecks the library token
+  before each removal. A changed token, including one caused by an earlier
+  removal, defers remaining candidates until another run. A missing token also
+  blocks removal. Look for `unstable-inventory` in the sync result.
+- Sync tracks both the resource fingerprint and file checksum. A conflicting
+  checksum blocks remote retention. Older manifests are rescanned and saved
+  bytes are compared with a fresh download when a checksum first appears.
+- Remote retention requires a known capture date, a nonempty download of the
+  declared size and verification of the saved bytes. It is restricted to the
+  private library, original renditions and complete Live Photos. Assets with
+  alternate originals or adjustment sidecars, and runs using EXIF rewriting,
+  are retained remotely, including when companion or alternate-resource
+  metadata indicates a component whose download is unavailable. CloudKit
+  fingerprints are used as resource revision metadata. Without a fingerprint,
+  an existing resource is compared to the downloaded bytes during inventory
+  processing. The fingerprint algorithm has not been established, so size
+  checks and local digests cannot independently prove server-side authenticity.
+  Retention requires hard-link publication support and a filesystem that can
+  flush the archive and directory entries.
+- The manifest binds to the account and records both downloaded and local
+  SHA-256 digests. The destination-wide path registry
+  (`.pyicloud-state/paths.sqlite3`) records ownership, file identity and
+  persistent archive protection. Case and Unicode-equivalent paths are
+  reserved conservatively even on case-sensitive filesystems. Previously
+  archived assets remain protected from automatic local cleanup, including
+  across sync targets, policy changes and ambiguous deletion responses.
+- Local cleanup requires an unfiltered private-library inventory and explicit
+  remote deletion confirmed by a fresh lookup and a change page matching the requested
+  zone, including its owner and type. Hidden, absent or unresolved records alone do not
+  authorize cleanup. Edited, replaced and unverified local files are
+  preserved. Cleanup detaches a candidate into a temporary quarantine name,
+  verifies its identity and content, then removes only a matching file. If an
+  interruption or competing writer prevents restoration, look for
+  `.pyicloud-quarantine-*` files in the original directory before retrying.
+  Do not delete these files without checking their contents.
+- Existing files are never replaced during sync. Modified or conflicting
+  files are preserved and new copies receive alternate names. Existing XMP
+  sidecars are also preserved. With `--xmp-sidecar`, remote retention requires
+  a regular sidecar matching the current XML export byte for byte. Edited or
+  stale sidecars and unreadable source metadata block deletion (`unverified-xmp`). Back up your edits and move
+  the sidecar aside to allow regeneration on the next run. EXIF edits are
+  staged before publication. A failed sidecar write leaves the media and
+  manifest in place so a later run can retry the metadata without duplicating
+  the download. Keep the unmodified originals for archival use.
+- If an album yields a different number of distinct assets than its reported
+  count, sync reports `incomplete-album-scan`, keeps downloaded files, skips
+  cleanup and retries on the next run. Remote retention buffers the asset
+  listing in memory before processing it. The first run after upgrading
+  rechecks older cursors without discarding verified media.
+- Preview results show `would-delete` actions. Remote actions are conditional
+  on verification at execution time. Preview does not download media, record
+  completion or create SQLite journal files. If state contains pending WAL
+  changes, wait for the writer to close or recover the state with a
+  non-destructive sync before retrying the preview.
+- Existing state databases are migrated automatically. Legacy files without
+  verified provenance or a destination ownership claim remain protected from
+  automatic cleanup and may be downloaded again under alternate names during
+  retention. Back up files and state together before upgrading.
+
+Use a separate destination per account and target. Moving a destination
+changes its state key. The previous database will not automatically be
+selected at the new location. Sync writers using the same destination are
+serialized by a local SQLite lock database in `.pyicloud-state`. Preserve
+the entire state directory, including the path registry, even when using
+`--state-dir` elsewhere. Do not remove the lock while sync is running.
+
+These safeguards coordinate Pyicloud writers, not arbitrary external programs.
+Do not modify, move or remove archive files while retention is running. An
+independent backup and verification of the full library are still essential.
+The client cannot guarantee server-side deletion semantics or atomicity across
+a local filesystem and iCloud.
+
 ## Migrating from `icloud_photos_downloader`
 
 If you currently use `icloudpd`, the equivalent workflow in `pyicloud` is:
@@ -122,30 +217,31 @@ If you currently use `icloudpd`, the equivalent workflow in `pyicloud` is:
 - For private-library downloader workflows, `sync` and `watch` are the intended
   replacement path. Shared streams remain a separate surface.
 
-The `--dry-run` and `--only-print-filenames` options read existing sync state
-through a non-mutating snapshot. If SQLite has pending WAL changes, wait for
-the writer to close before retrying.
+Three options need special attention when migrating.
+
+- `icloudpd --recent N` selects the latest N assets. PyiCloud's `--recent N`
+  selects assets added within the past N **days**.
+- `--until-found N` counts consecutive assets with all requested media already
+  current. A Live Photo counts once. Repairing either component resets the
+  count. Use a full scan to find gaps beyond the stopping point.
+- `icloudpd --skip-live-photos` omits the video companion. PyiCloud's
+  `--skip-live-photos` omits the entire pair. Use `--skip-videos` to keep
+  the still image if you also want to exclude standalone videos.
 
 Common option mappings:
 
 - `icloudpd --directory DIR` -> `icloud photos sync --directory DIR`
-- `icloudpd --recent N` -> `icloud photos sync --recent N`
-- `icloudpd --until-found N` -> `icloud photos sync --until-found N`
 - `icloudpd --album NAME` -> `icloud photos sync --album NAME`
 - `icloudpd --folder-structure FORMAT` -> `icloud photos sync --folder-structure FORMAT`
 - `icloudpd --size SIZE` -> `icloud photos sync --size SIZE`
 - `icloudpd --live-photo-size SIZE` -> `icloud photos sync --live-photo-size SIZE`
 - `icloudpd --skip-videos` -> `icloud photos sync --skip-videos`
-- `icloudpd --skip-live-photos` -> `icloud photos sync --skip-live-photos`
 - `icloudpd --align-raw MODE` -> `icloud photos sync --align-raw MODE`
 - `icloudpd --xmp-sidecar` -> `icloud photos sync --xmp-sidecar`
 - `icloudpd --set-exif-datetime` -> `icloud photos sync --set-exif-datetime`
 - `icloudpd --auto-delete` -> `icloud photos sync --auto-delete`
 - `icloudpd --only-print-filenames` -> `icloud photos sync --only-print-filenames`
 - `icloudpd --watch-with-interval SECONDS` -> `icloud photos watch --interval SECONDS`
-
-Existing XMP sidecars are preserved, including those previously generated by
-PyiCloud. New sidecars are published without overwriting an occupied path.
 
 Unlike `icloudpd`, authentication and session management stay under
 `icloud auth ...`; the Photos commands do not reimplement separate auth flags.

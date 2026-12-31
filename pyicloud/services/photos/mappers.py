@@ -227,6 +227,9 @@ def build_photo_resource(
         size=size,
         type=resource_type,
         checksum=checksum,
+        file_checksum=token.get("fileChecksum")
+        if isinstance(token, dict)
+        else getattr(token, "fileChecksum", None),
         width=width,
         height=height,
     )

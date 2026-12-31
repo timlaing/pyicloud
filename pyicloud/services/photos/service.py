@@ -43,6 +43,7 @@ from pyicloud.exceptions import (
 from pyicloud.services.base import BaseService
 from pyicloud.session import PyiCloudSession
 
+from ._zone_identity import bound_zone, zone_cursor
 from .client import PhotosCloudKitClient
 from .constants import (
     PRIMARY_ZONE,
@@ -573,16 +574,47 @@ class BasePhotoLibrary(ABC):
                         modified=record.modified.timestamp if record.modified else None,
                     )
 
+    def confirms_asset_removed(self, asset_id: str) -> bool:
+        """Check authoritative record deletion before removing a local copy."""
+        if self._client is None:
+            return False
+        response = self._client.lookup(
+            record_names=[asset_id], zone_id=CKZoneIDReq(**self.zone_id)
+        )
+        if len(response.records) != 1:
+            return False
+        record = response.records[0]
+        if not isinstance(record, (CKRecord, CKTombstoneRecord)):
+            return False
+        if record.recordName != asset_id or record.zoneID is None:
+            return False
+        expected = CKZoneIDReq(**self.zone_id)
+        if record.zoneID.model_dump(exclude_none=True) != expected.model_dump(
+            exclude_none=True
+        ):
+            return False
+        if isinstance(record, CKTombstoneRecord):
+            return True
+        return record.recordType == "CPLAsset" and (
+            record.deleted is True
+            or record_field_value(record, "isDeleted") == 1
+            or record_field_value(record, "isExpunged") == 1
+        )
+
     def sync_cursor(self) -> str:
         """Return the current sync cursor, resolving it if not yet known."""
         if self._current_sync_token:
             return self._current_sync_token
         if self._client is not None and _can_use_typed_cloudkit(self.service.session):
             zones = self._client.zones_list()
-            for zone in zones.zones:
-                if zone.zoneID.zoneName == self.zone_id["zoneName"]:
-                    self._current_sync_token = zone.syncToken
-                    break
+            rows = [
+                {
+                    "zoneID": zone.zoneID.model_dump(exclude_none=True),
+                    "syncToken": zone.syncToken,
+                    "deleted": zone.deleted,
+                }
+                for zone in zones.zones
+            ]
         else:
             endpoint = self.service.service_endpoint
             params = urlencode(self.service.params)
@@ -592,11 +624,8 @@ class BasePhotoLibrary(ABC):
                 json={},
                 headers={CONTENT_TYPE: CONTENT_TYPE_TEXT},
             ).json()
-            for zone in response.get("zones", []):
-                zone_id = zone.get("zoneID", {})
-                if zone_id.get("zoneName") == self.zone_id["zoneName"]:
-                    self._current_sync_token = zone.get("syncToken")
-                    break
+            rows = response.get("zones", [])
+        self._current_sync_token = zone_cursor(bound_zone(self), rows)
         if not self._current_sync_token:
             raise PhotosServiceException("No sync token available for photo library")
         return self._current_sync_token
@@ -1885,6 +1914,7 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
         offset = len(self) - 1 if self._direction == DirectionEnum.DESCENDING else 0
         seen: set[str] = set()
         while True:
+            previous_count = len(seen)
             num_results = 0
             for photo in self._get_photos_at(offset, self._direction, self.page_size):
                 num_results += 1
@@ -1894,7 +1924,7 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
                 yield photo
             # An empty page must always end pagination: with page_size=1 the
             # half-page threshold is 0, which would otherwise never stop.
-            if num_results < max(1, self.page_size // 2):
+            if len(seen) == previous_count or num_results < max(1, self.page_size // 2):
                 break
             if self._direction == DirectionEnum.DESCENDING:
                 offset -= num_results
@@ -3537,7 +3567,12 @@ class PhotosService(BaseService):
             zone_dict = zone.zoneID.model_dump(exclude_none=True)
             zone_name = zone.zoneID.zoneName
             if zone_name == PRIMARY_ZONE["zoneName"]:
-                self._get_root_library().current_sync_token = zone.syncToken
+                self._get_root_library().current_sync_token = (
+                    zone.syncToken
+                    if len(primary) == 1
+                    and zone.zoneID.zoneType in (None, PRIMARY_ZONE["zoneType"])
+                    else None
+                )
                 continue
             key = zone_name
             scope = (
@@ -3605,7 +3640,9 @@ class PhotosService(BaseService):
             zone_id = zone.get("zoneID", {})
             zone_name = zone_id.get("zoneName")
             if zone_name == PRIMARY_ZONE["zoneName"]:
-                self._get_root_library().current_sync_token = zone.get("syncToken")
+                self._get_root_library().current_sync_token = zone_cursor(
+                    PRIMARY_ZONE, response["zones"]
+                )
                 continue
             key = zone_name
             scope = (

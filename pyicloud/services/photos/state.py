@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
@@ -10,6 +11,8 @@ from types import TracebackType
 from typing import Protocol, runtime_checkable
 
 from .exceptions import PhotosServiceException
+
+SYNC_STATE_DIRECTORY = ".pyicloud-state"
 
 
 @dataclass(slots=True)
@@ -22,6 +25,12 @@ class SyncedPhotoResource:
     size: int | None = None
     checksum: str | None = None
     downloaded_at: str | None = None
+    local_digest: str | None = None
+    archived: bool = False
+    edited: bool = False
+    file_identity: str | None = None
+    source_digest: str | None = None
+    file_checksum: str | None = None
 
 
 @runtime_checkable
@@ -38,6 +47,9 @@ class PhotoSyncState(Protocol):
         tb: TracebackType | None,
     ) -> None:
         """Close the backend if needed."""
+
+    def bind_owner(self, owner: str | None) -> bool:
+        """Bind an identified account, returning false on a mismatch."""
 
     def get_sync_cursor(self) -> str | None:
         """Return the last successful sync cursor for this target."""
@@ -95,6 +107,7 @@ class SQLitePhotoSyncState:
             self._conn = sqlite3.connect(self.db_path)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(
             """
@@ -110,10 +123,50 @@ class SQLitePhotoSyncState:
                 size INTEGER,
                 checksum TEXT,
                 downloaded_at TEXT,
+                local_digest TEXT,
+                archived INTEGER NOT NULL DEFAULT 0,
+                edited INTEGER NOT NULL DEFAULT 0,
+                file_identity TEXT,
+                source_digest TEXT,
                 PRIMARY KEY (asset_id, resource_key)
             );
             """
         )
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(synced_resources)")
+        }
+        if "local_digest" not in columns:
+            self._conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                ALTER TABLE synced_resources ADD COLUMN local_digest TEXT;
+                ALTER TABLE synced_resources
+                    ADD COLUMN archived INTEGER NOT NULL DEFAULT 1;
+                ALTER TABLE synced_resources
+                    ADD COLUMN edited INTEGER NOT NULL DEFAULT 0;
+                DELETE FROM sync_meta
+                WHERE key IN ('sync_cursor', 'verified_sync_cursor');
+                COMMIT;
+                """
+            )
+        if "file_identity" not in columns:
+            self._conn.execute(
+                "ALTER TABLE synced_resources ADD COLUMN file_identity TEXT"
+            )
+        if "file_checksum" not in columns:
+            self._conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                ALTER TABLE synced_resources ADD COLUMN file_checksum TEXT;
+                DELETE FROM sync_meta WHERE key = 'verified_sync_cursor';
+                COMMIT;
+                """
+            )
+        if "source_digest" not in columns:
+            self._conn.execute(
+                "ALTER TABLE synced_resources ADD COLUMN source_digest TEXT"
+            )
         self._conn.commit()
 
     def _preview_signature(self) -> tuple[int, ...]:
@@ -175,12 +228,35 @@ class SQLitePhotoSyncState:
         assert self._conn is not None
         return self._conn
 
+    def bind_owner(self, owner: str | None) -> bool:
+        """Bind state to an account without accepting a different owner."""
+        row = self.conn.execute(
+            "SELECT value FROM sync_meta WHERE key = 'owner'"
+        ).fetchone()
+        if row is not None:
+            return bool(owner == row["value"])
+        # Ownerless rows predate account attribution. They cannot establish
+        # ownership or prove that existing file bytes were downloaded.
+        self.conn.execute(
+            "UPDATE synced_resources SET archived = 1, local_digest = NULL, "
+            "file_identity = NULL, source_digest = NULL"
+        )
+        self.conn.execute(
+            "DELETE FROM sync_meta WHERE key IN ('sync_cursor', 'verified_sync_cursor')"
+        )
+        self.conn.execute(
+            "INSERT INTO sync_meta(key, value) VALUES('owner', ?)", (owner,)
+        )
+        self.conn.commit()
+        return True
+
     def get_sync_cursor(self) -> str | None:
         """Return the last successful sync cursor for this target."""
 
+        # Earlier cursors may describe a partial scan. Keep the media claims.
         row = self.conn.execute(
             "SELECT value FROM sync_meta WHERE key = ?",
-            ("sync_cursor",),
+            ("verified_sync_cursor",),
         ).fetchone()
         return None if row is None else row["value"]
 
@@ -188,7 +264,11 @@ class SQLitePhotoSyncState:
         """Persist the last successful sync cursor for this target."""
 
         if value is None:
-            self.conn.execute("DELETE FROM sync_meta WHERE key = ?", ("sync_cursor",))
+            self.conn.execute(
+                "DELETE FROM sync_meta "
+                "WHERE key IN ('sync_cursor', 'verified_sync_cursor',"
+                " 'cleanup_evidence')"
+            )
         else:
             self.conn.execute(
                 """
@@ -196,7 +276,7 @@ class SQLitePhotoSyncState:
                 VALUES(?, ?)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """,
-                ("sync_cursor", value),
+                ("verified_sync_cursor", value),
             )
         self.conn.commit()
 
@@ -207,7 +287,9 @@ class SQLitePhotoSyncState:
 
         row = self.conn.execute(
             """
-            SELECT asset_id, resource_key, relative_path, size, checksum, downloaded_at
+            SELECT asset_id, resource_key, relative_path, size, checksum, downloaded_at,
+                local_digest, archived, edited, file_identity, source_digest,
+                file_checksum
             FROM synced_resources
             WHERE asset_id = ? AND resource_key = ?
             """,
@@ -222,6 +304,12 @@ class SQLitePhotoSyncState:
             size=row["size"],
             checksum=row["checksum"],
             downloaded_at=row["downloaded_at"],
+            local_digest=row["local_digest"],
+            archived=bool(row["archived"]),
+            edited=bool(row["edited"]),
+            file_identity=row["file_identity"],
+            source_digest=row["source_digest"],
+            file_checksum=row["file_checksum"],
         )
 
     def upsert_resource(self, resource: SyncedPhotoResource) -> None:
@@ -230,14 +318,22 @@ class SQLitePhotoSyncState:
         self.conn.execute(
             """
             INSERT INTO synced_resources(
-                asset_id, resource_key, relative_path, size, checksum, downloaded_at
+                asset_id, resource_key, relative_path, size, checksum, downloaded_at,
+                local_digest, archived, edited, file_identity, source_digest,
+                file_checksum
             )
-            VALUES(?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(asset_id, resource_key) DO UPDATE SET
                 relative_path = excluded.relative_path,
                 size = excluded.size,
                 checksum = excluded.checksum,
-                downloaded_at = excluded.downloaded_at
+                downloaded_at = excluded.downloaded_at,
+                local_digest = excluded.local_digest,
+                archived = MAX(synced_resources.archived, excluded.archived),
+                edited = excluded.edited,
+                file_identity = excluded.file_identity,
+                source_digest = excluded.source_digest,
+                file_checksum = excluded.file_checksum
             """,
             (
                 resource.asset_id,
@@ -246,6 +342,12 @@ class SQLitePhotoSyncState:
                 resource.size,
                 resource.checksum,
                 resource.downloaded_at,
+                resource.local_digest,
+                resource.archived,
+                resource.edited,
+                resource.file_identity,
+                resource.source_digest,
+                resource.file_checksum,
             ),
         )
         self.conn.commit()
@@ -267,7 +369,9 @@ class SQLitePhotoSyncState:
 
         rows = self.conn.execute(
             """
-            SELECT asset_id, resource_key, relative_path, size, checksum, downloaded_at
+            SELECT asset_id, resource_key, relative_path, size, checksum, downloaded_at,
+                local_digest, archived, edited, file_identity, source_digest,
+                file_checksum
             FROM synced_resources
             ORDER BY relative_path
             """
@@ -280,6 +384,12 @@ class SQLitePhotoSyncState:
                 size=row["size"],
                 checksum=row["checksum"],
                 downloaded_at=row["downloaded_at"],
+                local_digest=row["local_digest"],
+                archived=bool(row["archived"]),
+                edited=bool(row["edited"]),
+                file_identity=row["file_identity"],
+                source_digest=row["source_digest"],
+                file_checksum=row["file_checksum"],
             )
 
     def resource_count(self) -> int:
@@ -296,6 +406,7 @@ class MemoryPhotoSyncState:
 
     def __init__(self) -> None:
         self._cursor: str | None = None
+        self._owner: str | None = None
         self._resources: dict[tuple[str, str], SyncedPhotoResource] = {}
 
     def __enter__(self) -> MemoryPhotoSyncState:
@@ -308,6 +419,13 @@ class MemoryPhotoSyncState:
         tb: TracebackType | None,
     ) -> None:
         return None
+
+    def bind_owner(self, owner: str | None) -> bool:
+        """Bind the preview state to an account."""
+        if self._owner is not None:
+            return self._owner == owner
+        self._owner = owner
+        return True
 
     def get_sync_cursor(self) -> str | None:
         """Return the stored preview cursor, if any."""
@@ -358,3 +476,25 @@ def create_photo_sync_state(
     if ephemeral:
         return MemoryPhotoSyncState()
     return SQLitePhotoSyncState(db_path, preview=preview)
+
+
+@contextmanager
+def lock_photo_destination(directory: Path) -> Generator[None, None, None]:
+    """Serialize cooperating sync writers, including different state targets.
+
+    SQLite releases the lock on process exit. The empty lock database remains
+    on disk; deleting it during another sync would defeat coordination.
+    """
+    root = directory.resolve() / SYNC_STATE_DIRECTORY
+    root.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(root / "writer.sqlite3", timeout=0)
+    try:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            raise PhotosServiceException(
+                "Another sync holds the destination lock."
+            ) from exc
+        yield
+    finally:
+        conn.close()

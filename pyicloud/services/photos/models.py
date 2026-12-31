@@ -31,6 +31,7 @@ class PhotoResource:
     checksum: str | None = None
     width: int | None = None
     height: int | None = None
+    file_checksum: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a compatibility dict for legacy callers/tests."""

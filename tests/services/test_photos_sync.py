@@ -11,16 +11,20 @@ from datetime import datetime, timedelta, timezone
 import errno
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import struct
 import tempfile
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 
+from pyicloud.common.cloudkit import CKRecord
 from pyicloud.services.photos import (
+    PhotoAsset,
     PhotoResource,
+    PhotosService,
     PhotosServiceException,
     PhotoSyncOptions,
     run_photo_sync,
@@ -33,6 +37,7 @@ from pyicloud.services.photos.state import (
     SQLitePhotoSyncState,
     SyncedPhotoResource,
     create_photo_sync_state,
+    lock_photo_destination,
 )
 
 TEST_BASE = Path(tempfile.gettempdir()) / "python-test-results"
@@ -81,6 +86,18 @@ class DummyAlbum:
         return iter(self._assets)
 
 
+@pytest.fixture(autouse=True)
+def fixture_removals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Supply authoritative revisions for the synthetic inventory."""
+
+    def evidence(library: Any, missing: set[str], _active: set[str]) -> dict[str, str]:
+        return {
+            name: "revision" for name in missing if library.confirms_asset_removed(name)
+        }
+
+    monkeypatch.setattr(sync_module, "removal_evidence", evidence)
+
+
 class DummyLibrary:
     """Library fixture for sync tests."""
 
@@ -92,6 +109,10 @@ class DummyLibrary:
     def sync_cursor(self) -> str:
         """Return the library's sync cursor."""
         return self._cursor
+
+    def confirms_asset_removed(self, asset_id: str) -> bool:
+        """Treat the fixture inventory as an authoritative source of removals."""
+        return all(asset.id != asset_id for asset in self.all.photos)
 
     def recently_added(self) -> DummyAlbum:
         """Return every photo in the library."""
@@ -105,6 +126,7 @@ class DummyService:
         self.all = album
         self.albums = DummyAlbumContainer([album])
         self.libraries = {"root": DummyLibrary(album, cursor=cursor)}
+        self.params = {"dsid": "test-account"}
         self._cursor = cursor
 
     def sync_cursor(self) -> str:
@@ -130,6 +152,7 @@ class DummyAsset:
         payloads: dict[str, bytes] | None = None,
     ) -> None:
         self.id = asset_id
+        self.master_id = asset_id
         self.filename = filename
         self.item_type = item_type
         self.is_live_photo = is_live_photo
@@ -146,16 +169,22 @@ class DummyAsset:
         self.deleted = False
         self._asset_record = asset_record or {"fields": {"assetDate": {"value": 0}}}
         self._payloads = payloads or {}
-        self.resources = resources or {
-            "original": PhotoResource(
-                key="original",
-                filename=filename,
-                url=f"https://example.com/{asset_id}/original",
-                size=len(f"{asset_id}:original".encode()),
-                type="public.jpeg",
-                checksum=f"checksum-{asset_id}",
-            )
-        }
+        self.resources = (
+            resources
+            if resources is not None
+            else {
+                "original": PhotoResource(
+                    key="original",
+                    filename=filename,
+                    url=f"https://example.com/{asset_id}/original",
+                    size=len(
+                        self._payloads.get("original", f"{asset_id}:original".encode())
+                    ),
+                    type="public.jpeg",
+                    checksum=f"checksum-{asset_id}",
+                )
+            }
+        )
 
     def download(self, version: str = "original", **kwargs: Any) -> bytes:
         """Record the download and return the requested version's payload."""
@@ -342,6 +371,15 @@ def test_run_photo_sync_auto_delete_removes_stale_files() -> None:
             first_service,
             PhotoSyncOptions(directory=output_dir, state_dir=state_dir),
         )
+        assert (
+            run_photo_sync(
+                second_service,
+                PhotoSyncOptions(
+                    directory=output_dir, state_dir=state_dir, auto_delete=True
+                ),
+            ).deleted_count
+            == 0
+        )
         result = run_photo_sync(
             second_service,
             PhotoSyncOptions(
@@ -391,6 +429,12 @@ def test_run_photo_sync_auto_delete_ignores_unsafe_stale_paths() -> None:
                 )
             )
 
+        run_photo_sync(
+            service,
+            PhotoSyncOptions(
+                directory=output_dir, state_dir=state_dir, auto_delete=True
+            ),
+        )
         result = run_photo_sync(
             service,
             PhotoSyncOptions(
@@ -405,7 +449,7 @@ def test_run_photo_sync_auto_delete_ignores_unsafe_stale_paths() -> None:
         assert result.skipped_count == 1
         assert result.items[0].reason == "unsafe-path"
         with SQLitePhotoSyncState(Path(result.state_path)) as state:
-            assert state.get_resource("asset-stale", "original") is None
+            assert state.get_resource("asset-stale", "original") is not None
     finally:
         for path in sorted(temp_dir.rglob("*"), reverse=True):
             if path.is_file():
@@ -494,14 +538,25 @@ def test_run_photo_sync_auto_delete_continues_when_unlink_fails() -> None:
             PhotoSyncOptions(directory=output_dir, state_dir=state_dir),
         )
 
-        original_unlink = Path.unlink
+        original_replace = os.replace
+        assert (
+            run_photo_sync(
+                second_service,
+                PhotoSyncOptions(
+                    directory=output_dir, state_dir=state_dir, auto_delete=True
+                ),
+            ).deleted_count
+            == 0
+        )
 
-        def flaky_unlink(path_obj: Path, *args: Any, **kwargs: Any) -> None:
-            if path_obj.name == "old-1.jpg":
+        def flaky_replace(source: Path, destination: Path) -> None:
+            if source.name == "old-1.jpg":
                 raise OSError("locked")
-            return original_unlink(path_obj, *args, **kwargs)
+            original_replace(source, destination)
 
-        with patch.object(Path, "unlink", autospec=True, side_effect=flaky_unlink):
+        with patch(
+            "pyicloud.services.photos.sync.os.replace", side_effect=flaky_replace
+        ):
             result = run_photo_sync(
                 second_service,
                 PhotoSyncOptions(
@@ -703,14 +758,14 @@ def test_run_photo_sync_live_photos_respect_video_flags() -> None:
                 key="original",
                 filename="live.jpg",
                 url="https://example.com/live/original",
-                size=10,
+                size=len(b"asset-live:original"),
                 type="public.jpeg",
             ),
             "original_video": PhotoResource(
                 key="original_video",
                 filename="live.mov",
                 url="https://example.com/live/video",
-                size=20,
+                size=len(b"asset-live:original_video"),
                 type="com.apple.quicktime-movie",
             ),
         },
@@ -820,7 +875,8 @@ def test_run_photo_sync_short_circuit_validates_tracked_file_size() -> None:
         assert first.downloaded_count == 1
         assert second.short_circuited is False
         assert second.downloaded_count == 1
-        assert (output_dir / "photo.jpg").read_bytes() == payload
+        assert (output_dir / "photo.jpg").read_bytes() == b"bad"
+        assert (output_dir / second.items[0].path).read_bytes() == payload
     finally:
         for path in sorted(temp_dir.rglob("*"), reverse=True):
             if path.is_file():
@@ -841,14 +897,14 @@ def test_run_photo_sync_align_raw_prefers_requested_representation() -> None:
                 key="original",
                 filename="IMG_0001.JPG",
                 url="https://example.com/raw/jpeg",
-                size=10,
+                size=len(b"asset-raw:original"),
                 type="public.jpeg",
             ),
             "alternative": PhotoResource(
                 key="alternative",
                 filename="IMG_0001.CR2",
                 url="https://example.com/raw/cr2",
-                size=11,
+                size=len(b"asset-raw:alternative"),
                 type="com.canon.cr2-raw-image",
             ),
         },
@@ -1274,7 +1330,7 @@ def _review_temp() -> Generator[Path, None, None]:
         yield folder
     finally:
         for path in sorted(folder.rglob("*"), reverse=True):
-            if path.is_file():
+            if path.is_symlink() or path.is_file():
                 path.unlink()
             elif path.is_dir():
                 path.rmdir()
@@ -1288,6 +1344,317 @@ def _sync_case(
     return run_photo_sync(service, PhotoSyncOptions(directory=directory, **settings))
 
 
+@pytest.mark.parametrize("days", [0, 365])
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_conflicting_deletion_policies(days: int, dry_run: bool) -> None:
+    """Reject both deletion modes before disk creation."""
+    with _review_temp() as folder:
+        destination = Path(folder) / "output"
+        with pytest.raises(PhotosServiceException, match="cannot be combined"):
+            _sync_case(
+                destination,
+                [],
+                auto_delete=True,
+                keep_icloud_recent_days=days,
+                dry_run=dry_run,
+            )
+        assert not destination.exists()
+
+
+@pytest.mark.parametrize("payload", [b"", b"x", b"01234567890"])
+def test_invalid_download_keeps_remote(payload: bytes) -> None:
+    """Incorrect sizes cannot publish a file or authorize retention."""
+    with _review_temp() as folder:
+        destination = Path(folder)
+        asset = DummyAsset("a", "a.jpg", payloads={"original": payload})
+        asset.resources["original"].size = 10
+        result = _sync_case(destination, [asset], keep_icloud_recent_days=0)
+        assert not asset.deleted
+        assert result.downloaded_count == 0
+        assert not (destination / "a.jpg").exists()
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            assert state.resource_count() == 0
+            assert state.get_sync_cursor() is None
+
+
+def test_unknown_size_blocks_retention() -> None:
+    """Missing size allows export but cannot establish a full original."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        asset.resources["original"].size = None
+        result = _sync_case(Path(folder), [asset], keep_icloud_recent_days=0)
+        assert result.downloaded_count == 1
+        assert not asset.deleted
+
+
+def test_edited_local_file_is_preserved_and_retention_deferred() -> None:
+    """Local content identity cannot be inferred from length."""
+    with _review_temp() as folder:
+        destination = Path(folder)
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(destination, [asset])
+        path = destination / "a.jpg"
+        path.write_bytes(b"Z" * 10)
+        result = _sync_case(destination, [asset], keep_icloud_recent_days=0)
+        assert not result.short_circuited
+        assert not asset.deleted
+        assert path.read_bytes() == b"Z" * 10
+        assert (destination / result.items[0].path).read_bytes() == b"a:original"
+
+
+@pytest.mark.parametrize("kind", ["thumb", "medium", "alternative", "sidecar", "live"])
+def test_incomplete_original_selection_blocks_retention(kind: str) -> None:
+    """Preview-only and partial compound assets are not complete archives."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg", is_live_photo=kind == "live")
+        if kind != "live":
+            resource = PhotoResource(
+                key=kind,
+                filename=f"{kind}.jpg",
+                url="https://example.invalid",
+                size=len(f"a:{kind}"),
+                type="public.jpeg",
+            )
+            if kind in {"thumb", "medium"}:
+                asset.resources = {kind: resource}
+            else:
+                asset.resources[kind] = resource
+        result = _sync_case(Path(folder), [asset], keep_icloud_recent_days=0)
+        assert result.downloaded_count == 1
+        assert not asset.deleted
+
+
+def test_occupied_and_relocated_paths_are_preserved() -> None:
+    """An unmanaged path remains untouched and the suffix is reused."""
+    with _review_temp() as folder:
+        destination = Path(folder) / "before"
+        destination.mkdir()
+        (destination / "a.jpg").write_bytes(b"local only")
+        asset = DummyAsset("a", "a.jpg")
+        result = _sync_case(destination, [asset])
+        saved = result.items[0].path
+        assert saved != "a.jpg"
+        assert (destination / "a.jpg").read_bytes() == b"local only"
+        assert _sync_case(destination, [asset], "2").downloaded_count == 0
+        moved = destination.with_name("after")
+        destination.rename(moved)
+        (moved / saved).write_bytes(b"local edit")
+        result = _sync_case(moved, [asset])
+        assert (moved / saved).read_bytes() == b"local edit"
+        assert (moved / result.items[0].path).read_bytes() == b"a:original"
+
+
+def test_incomplete_inventory_preserves_tracked_files_and_recovers() -> None:
+    """Missing resource metadata proves neither removal nor completion."""
+    with _review_temp() as folder:
+        destination = Path(folder)
+        a, b = DummyAsset("a", "a.jpg"), DummyAsset("b", "b.jpg")
+        _sync_case(destination, [a])
+        a_resources, b_resources = a.resources, b.resources
+        a.resources = {}
+        b.resources = {}
+        result = _sync_case(destination, [a, b], "2", auto_delete=True)
+        assert result.deleted_count == 0
+        assert (destination / "a.jpg").exists()
+        a.resources, b.resources = a_resources, b_resources
+        result = _sync_case(destination, [a, b], "2")
+        assert not result.short_circuited
+        assert (destination / "b.jpg").exists()
+
+
+def test_early_stop_does_not_save_complete_cursor() -> None:
+    """A subsequent full pass recovers skipped assets even at the same cursor."""
+    with _review_temp() as folder:
+        destination = Path(folder)
+        a, b = DummyAsset("a", "a.jpg"), DummyAsset("b", "b.jpg")
+        _sync_case(destination, [a])
+        _sync_case(destination, [a, b], "2", until_found=1)
+        result = _sync_case(destination, [a, b], "2")
+        assert not result.short_circuited
+        assert (destination / "b.jpg").exists()
+
+
+@pytest.mark.parametrize("delete_result", [True, False])
+def test_archive_protection_survives_policy_switch(delete_result: bool) -> None:
+    """Persist protection before deletion, even when confirmation is lost."""
+    with _review_temp() as folder:
+        destination = Path(folder)
+        a = DummyAsset("a", "a.jpg")
+        with patch.object(a, "delete", return_value=delete_result) as delete:
+            _sync_case(destination, [a], keep_icloud_recent_days=0)
+            delete.assert_called_once()
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
+        result = _sync_case(destination, [], "2", auto_delete=True)
+        assert result.deleted_count == 0
+        assert (destination / "a.jpg").exists()
+
+
+def test_exif_failure_never_publishes_invalid_file() -> None:
+    """A truncated staging file must not replace the previously saved original."""
+    with _review_temp() as folder:
+        destination = Path(folder)
+        a = DummyAsset("a", "a.jpg", payloads={"original": MINIMAL_JPEG})
+        _sync_case(destination, [a])
+
+        def fail_after_truncation(path: Path, _data: bytes) -> int:
+            with path.open("wb"):
+                raise OSError("write failed")
+
+        with patch.object(Path, "write_bytes", fail_after_truncation):
+            result = _sync_case(
+                destination, [a], "2", set_exif_datetime=True, keep_icloud_recent_days=0
+            )
+        assert not a.deleted
+        assert result.downloaded_count == 0
+        assert (destination / "a.jpg").read_bytes() == MINIMAL_JPEG
+        assert not list(destination.glob(".pyicloud-sync-*"))
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            assert state.get_sync_cursor() is None
+
+
+def test_account_mismatch_rejects_cleanup() -> None:
+    """A second account cannot adopt the first account's manifest."""
+    with _review_temp() as folder:
+        destination = Path(folder)
+        _sync_case(destination, [DummyAsset("a", "a.jpg")])
+        second = DummyService(DummyAlbum("All Photos", []), cursor="2")
+        second.params["dsid"] = "other-account"
+        with pytest.raises(PhotosServiceException, match="another account"):
+            run_photo_sync(
+                second, PhotoSyncOptions(directory=destination, auto_delete=True)
+            )
+        assert (destination / "a.jpg").exists()
+
+
+def test_preview_plans_destruction_without_mutation() -> None:
+    """Both local and remote removal preview paths are side-effect free."""
+    with _review_temp() as folder:
+        destination = Path(folder)
+        asset = DummyAsset("a", "a.jpg")
+        original = _sync_case(destination, [asset])
+        state_path = Path(original.state_path)
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
+        before = {
+            path: path.read_bytes() for path in destination.rglob("*") if path.is_file()
+        }
+        remote = _sync_case(
+            destination, [asset], "2", dry_run=True, keep_icloud_recent_days=0
+        )
+        local = _sync_case(destination, [], "2", dry_run=True, auto_delete=True)
+        assert any(
+            item.action == "would-delete" and item.resource_key == "remote"
+            for item in remote.items
+        )
+        assert any(
+            item.action == "would-delete" and item.resource_key == "original"
+            for item in local.items
+        )
+        assert not asset.deleted
+        assert (destination / "a.jpg").exists()
+        assert state_path in before
+        assert {
+            path: path.read_bytes() for path in destination.rglob("*") if path.is_file()
+        } == before
+
+
+def test_concurrent_publication_does_not_overwrite_existing_file() -> None:
+    """An entry that appears after path selection survives atomic publication."""
+    with _review_temp() as folder:
+        destination = Path(folder)
+        path = destination / "a.jpg"
+        path.write_bytes(b"other writer")
+        with pytest.raises(FileExistsError):
+            sync_module._atomic_write_bytes(path, b"photo")
+        assert path.read_bytes() == b"other writer"
+
+
+def test_remote_removal_must_be_confirmed() -> None:
+    """An omitted asset with no authoritative deletion evidence survives."""
+    with _review_temp() as folder:
+        destination = Path(folder)
+        _sync_case(destination, [DummyAsset("a", "a.jpg")])
+        with patch.object(DummyLibrary, "confirms_asset_removed", return_value=False):
+            result = _sync_case(destination, [], "2", auto_delete=True)
+        assert result.deleted_count == 0
+        assert (destination / "a.jpg").exists()
+
+
+def test_missing_capture_date_does_not_authorize_retention() -> None:
+    """Use the real record parser, whose display date falls back to the epoch."""
+    with _review_temp() as destination:
+        master = cast(
+            CKRecord,
+            {
+                "recordName": "master",
+                "fields": {
+                    "resOriginalRes": {
+                        "value": {"downloadURL": "https://example.invalid", "size": 4}
+                    },
+                    "resOriginalFileType": {"value": "public.jpeg"},
+                },
+            },
+        )
+        asset = PhotoAsset(
+            cast(PhotosService, None),
+            master,
+            cast(CKRecord, {"recordName": "a", "fields": {}}),
+        )
+        assert asset.asset_date.timestamp() == 0
+        with (
+            patch.object(asset, "download", return_value=b"data"),
+            patch.object(asset, "delete", return_value=True) as delete,
+        ):
+            result = _sync_case(destination, [asset], keep_icloud_recent_days=365)
+            assert result.downloaded_count == 1
+            delete.assert_not_called()
+
+
+def test_legacy_manifest_recovery_does_not_adopt_unverified_bytes() -> None:
+    """Migration invalidates a legacy cursor and preserves its archived files."""
+    with _review_temp() as destination:
+        options = PhotoSyncOptions(directory=destination)
+        state_path = options.state_path()
+        state_path.parent.mkdir()
+        (destination / "a.jpg").write_bytes(b"old archive")
+        conn = sqlite3.connect(state_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE sync_meta (key TEXT PRIMARY KEY, value TEXT);
+                INSERT INTO sync_meta VALUES('sync_cursor', 'cursor');
+                CREATE TABLE synced_resources (
+                    asset_id TEXT, resource_key TEXT, relative_path TEXT,
+                    size INTEGER, checksum TEXT, downloaded_at TEXT,
+                    PRIMARY KEY(asset_id, resource_key)
+                );
+                INSERT INTO synced_resources
+                    VALUES('a','original','a.jpg',11,NULL,NULL);
+                """
+            )
+        finally:
+            conn.close()
+        assert _sync_case(destination, [], auto_delete=True).deleted_count == 0
+        result = _sync_case(destination, [], auto_delete=True)
+        assert result.deleted_count == 0
+        assert (destination / "a.jpg").read_bytes() == b"old archive"
+        with SQLitePhotoSyncState(state_path) as state:
+            row = state.get_resource("a", "original")
+            assert row is not None
+            assert row.archived
+            assert row.local_digest is None
+
+
+def test_destination_lock_rejects_overlapping_writer() -> None:
+    """A second writer cannot race cleanup or archive protection."""
+    assets = [DummyAsset("a", "a.jpg")]
+    with (
+        _review_temp() as destination,
+        lock_photo_destination(destination),
+        pytest.raises(PhotosServiceException, match="destination lock"),
+    ):
+        _sync_case(destination, assets)
+
+
 def test_existing_xmp_sidecar_is_preserved() -> None:
     """A sidecar with user edits is not replaced on later syncs."""
     with _review_temp() as destination:
@@ -1298,6 +1665,57 @@ def test_existing_xmp_sidecar_is_preserved() -> None:
         sidecar.write_bytes(b"user metadata")
         _sync_case(destination, [asset], "2", xmp_sidecar=True)
         assert sidecar.read_bytes() == b"user metadata"
+
+
+def test_cleanup_preserves_changed_tracked_file() -> None:
+    """Even a confirmed removal cannot delete a user-modified file."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(destination, [asset])
+        path = destination / "a.jpg"
+        path.write_bytes(b"0123456789")
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
+        assert path.read_bytes() == b"0123456789"
+
+
+def test_reused_original_without_fingerprint_is_rechecked() -> None:
+    """When the revision fingerprint is unknown, compare the remote bytes again."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        asset.resources["original"].checksum = None
+        _sync_case(destination, [asset])
+        with patch.object(asset, "download", return_value=b"0123456789"):
+            result = _sync_case(destination, [asset], "2", keep_icloud_recent_days=0)
+            assert result.downloaded_count == 1
+            assert not asset.deleted
+            assert (destination / result.items[0].path).read_bytes() == b"0123456789"
+            assert (destination / "a.jpg").read_bytes() == b"a:original"
+            _sync_case(destination, [asset], "3", keep_icloud_recent_days=0)
+        assert asset.deleted
+
+
+def test_retention_requires_durable_directory_entries() -> None:
+    """When the directory cannot be flushed, do not request remote deletion."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(destination, [asset])
+        with patch("pyicloud.services.photos.sync.os.fsync", side_effect=OSError):
+            result = _sync_case(destination, [asset], keep_icloud_recent_days=0)
+        assert not asset.deleted
+        assert result.deleted_count == 0
+        assert (destination / "a.jpg").read_bytes() == b"a:original"
+
+
+def test_missing_account_blocks_destructive_sync() -> None:
+    """Unknown ownership is insufficient for either deletion policy."""
+    with _review_temp() as destination:
+        service = DummyService(DummyAlbum("All Photos", []), cursor="1")
+        service.params.clear()
+        with pytest.raises(PhotosServiceException, match="identified account"):
+            run_photo_sync(
+                service, PhotoSyncOptions(directory=destination, auto_delete=True)
+            )
 
 
 def test_sidecar_creation_race_preserves_other_writer() -> None:
@@ -1398,13 +1816,21 @@ def test_xmp_sidecar_unrelated_link_error_propagates() -> None:
         def fail_link(_source: Any, _target: Any) -> None:
             raise OSError(errno.ENOSPC, "No space left on device")
 
-        with (
-            patch(
-                "pyicloud.services.photos.materialize.os.link", side_effect=fail_link
-            ),
-            pytest.raises(OSError, match="No space left"),
+        with patch(
+            "pyicloud.services.photos.materialize.os.link", side_effect=fail_link
         ):
-            _sync_case(destination, [asset], "2", xmp_sidecar=True)
+            with pytest.raises(OSError, match="No space left"):
+                materialize_module.write_xmp_sidecar(
+                    path=destination / "a.jpg",
+                    asset_record=asset._asset_record,
+                    dry_run=False,
+                )
+            result = _sync_case(
+                destination, [asset], "2", xmp_sidecar=True, keep_icloud_recent_days=0
+            )
+        assert any(item.reason == "local-metadata-failed" for item in result.items)
+        assert not asset.deleted
+        assert (destination / "a.jpg").read_bytes() == b"a:original"
         assert not (destination / "a.jpg.xmp").exists()
         assert not list(destination.glob(".pyicloud-xmp-*"))
 
@@ -1468,3 +1894,780 @@ def test_xmp_sidecar_publish_survives_removed_staging_file() -> None:
 
         assert "pyicloud photos-cloudkit" in (destination / "a.jpg.xmp").read_text()
         assert not list(destination.glob(".pyicloud-xmp-*"))
+
+
+def test_archive_protection_across_manifests() -> None:
+    """A second manifest cannot take over a path claimed by another target."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        first = destination / "state-a"
+        second = destination / "state-b"
+        _sync_case(destination, [asset], state_dir=first)
+        (destination / "a.jpg").unlink()
+        archive = _sync_case(
+            destination, [asset], state_dir=second, keep_icloud_recent_days=0
+        )
+        assert asset.deleted
+        archived = destination / archive.items[0].path
+        assert archived.name != "a.jpg"
+        assert archived.read_bytes() == b"a:original"
+        assert (
+            _sync_case(
+                destination, [], "2", state_dir=first, auto_delete=True
+            ).deleted_count
+            == 0
+        )
+        _sync_case(destination, [], "2", state_dir=first, auto_delete=True)
+        assert archived.read_bytes() == b"a:original"
+
+
+@pytest.mark.parametrize(
+    "names", [("IMG.JPG", "img.jpg"), ("café.jpg", "cafe\u0301.jpg")]
+)
+def test_path_aliases_cannot_claim_archives(names: tuple[str, str]) -> None:
+    """Case and Unicode aliases must never reuse another resource's claim."""
+    with _review_temp() as destination:
+        first = DummyAsset("a", names[0], payloads={"original": b"same"})
+        second = DummyAsset("b", names[1], payloads={"original": b"same"})
+        preview = _sync_case(destination, [first, second], dry_run=True)
+        assert preview.items[0].path == names[0]
+        assert preview.items[1].path != names[1]
+        _sync_case(destination, [first])
+        (destination / names[0]).unlink()
+        result = _sync_case(destination, [second], "2", keep_icloud_recent_days=0)
+        archived = destination / result.items[0].path
+        assert second.deleted
+        assert result.items[0].path != names[1]
+        assert _sync_case(destination, [], "3", auto_delete=True).deleted_count == 0
+        _sync_case(destination, [], "3", auto_delete=True)
+        assert archived.read_bytes() == b"same"
+
+
+@pytest.mark.parametrize(
+    "field", ["resOriginalAltFingerprint", "resSidecarFingerprint"]
+)
+def test_compound_fingerprint_blocks_remote_retention(field: str) -> None:
+    """An unavailable component can still be established by the fingerprint."""
+    with _review_temp() as destination:
+        master = CKRecord.model_validate({
+            "recordName": "master",
+            "recordType": "CPLMaster",
+            "fields": {
+                "resOriginalRes": {
+                    "type": "ASSETID",
+                    "value": {"downloadURL": "https://example.invalid", "size": 4},
+                },
+                "itemType": {"type": "STRING", "value": "public.jpeg"},
+                field: {"type": "STRING", "value": "fingerprint"},
+            },
+        })
+        raw = CKRecord.model_validate({
+            "recordName": "a",
+            "recordType": "CPLAsset",
+            "fields": {"assetDate": {"type": "TIMESTAMP", "value": 1000}},
+        })
+        asset = PhotoAsset(cast(PhotosService, None), master, raw)
+        assert asset.has_unarchived_components
+        with (
+            patch.object(asset, "download", return_value=b"data"),
+            patch.object(asset, "delete") as delete,
+        ):
+            _sync_case(destination, [asset], keep_icloud_recent_days=0)
+            delete.assert_not_called()
+
+
+def test_live_companion_without_file_type_is_archived() -> None:
+    """A companion token, not just its type, identifies a Live Photo."""
+    with _review_temp() as destination:
+        master = CKRecord.model_validate({
+            "recordName": "master",
+            "recordType": "CPLMaster",
+            "fields": {
+                "itemType": {"type": "STRING", "value": "public.jpeg"},
+                "resOriginalRes": {
+                    "type": "ASSETID",
+                    "value": {
+                        "downloadURL": "https://example.invalid/photo",
+                        "size": 4,
+                    },
+                },
+                "resOriginalVidComplRes": {
+                    "type": "ASSETID",
+                    "value": {
+                        "downloadURL": "https://example.invalid/video",
+                        "size": 5,
+                    },
+                },
+            },
+        })
+        raw = CKRecord.model_validate({
+            "recordName": "a",
+            "recordType": "CPLAsset",
+            "fields": {"assetDate": {"type": "TIMESTAMP", "value": 1000}},
+        })
+        asset = PhotoAsset(cast(PhotosService, None), master, raw)
+        assert asset.is_live_photo
+        assert asset.resources["original_video"].filename.endswith(".MOV")
+        with (
+            patch.object(asset, "download", side_effect=[b"data", b"video"]),
+            patch.object(asset, "delete", return_value=True) as delete,
+        ):
+            result = _sync_case(destination, [asset], keep_icloud_recent_days=0)
+        assert result.downloaded_count == 2
+        delete.assert_called_once()
+
+
+def test_cleanup_replacement_after_verification_preserved() -> None:
+    """A different file arriving between verification and rename is never deleted."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(destination, [asset])
+        path = destination / "a.jpg"
+        replace_file = os.replace
+
+        def race(source: Path, target: Path) -> None:
+            if source == path.resolve():
+                source.unlink()
+                source.write_bytes(b"replacement")
+            replace_file(source, target)
+
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
+        with patch("pyicloud.services.photos.sync.os.replace", side_effect=race):
+            result = _sync_case(destination, [], "2", auto_delete=True)
+        assert result.deleted_count == 0
+        assert path.read_bytes() == b"replacement"
+
+
+def test_cleanup_quarantine_preserves_both_concurrent_files() -> None:
+    """Restoration cannot overwrite a second concurrent arrival."""
+    with _review_temp() as destination:
+        _sync_case(destination, [DummyAsset("a", "a.jpg")])
+        path = destination / "a.jpg"
+        replace_file = os.replace
+
+        def race(source: Path, target: Path) -> None:
+            source.unlink()
+            source.write_bytes(b"first replacement")
+            replace_file(source, target)
+            source.write_bytes(b"second replacement")
+
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
+        with patch("pyicloud.services.photos.sync.os.replace", side_effect=race):
+            result = _sync_case(destination, [], "2", auto_delete=True)
+        assert result.deleted_count == 0
+        assert path.read_bytes() == b"second replacement"
+        assert [p.read_bytes() for p in destination.glob(".pyicloud-quarantine-*")] == [
+            b"first replacement"
+        ]
+
+
+def test_identical_replacement_is_not_owned() -> None:
+    """Equal content alone cannot authorize deleting another writer's file."""
+    with _review_temp() as destination:
+        _sync_case(destination, [DummyAsset("a", "a.jpg")])
+        path = destination / "a.jpg"
+        path.rename(destination / "saved.jpg")
+        path.write_bytes(b"a:original")
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
+        assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
+        assert path.read_bytes() == b"a:original"
+
+
+def test_retention_revalidates_after_protection_is_persisted() -> None:
+    """An edit during the archive-state commit must prevent the remote request."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(destination, [asset])
+        upsert = SQLitePhotoSyncState.upsert_resource
+
+        def edit_after_protection(
+            state: SQLitePhotoSyncState, resource: SyncedPhotoResource
+        ) -> None:
+            upsert(state, resource)
+            if resource.archived and resource.resource_key == "original":
+                (destination / "a.jpg").write_bytes(b"replacement")
+
+        with patch.object(
+            SQLitePhotoSyncState, "upsert_resource", edit_after_protection
+        ):
+            result = _sync_case(destination, [asset], "2", keep_icloud_recent_days=0)
+        assert not asset.deleted
+        assert result.deleted_count == 0
+
+
+def test_unknown_fingerprint_changed_bytes_are_downloaded_without_retention() -> None:
+    """A changed cursor with a same-size revision must materialize the new bytes."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        asset.resources["original"].checksum = None
+        _sync_case(destination, [asset])
+        with patch.object(asset, "download", return_value=b"0123456789"):
+            result = _sync_case(destination, [asset], "2")
+            assert result.downloaded_count == 1
+            assert (destination / result.items[0].path).read_bytes() == b"0123456789"
+            assert _sync_case(destination, [asset], "3").downloaded_count == 0
+
+
+def test_exif_policy_disabled_bypasses_same_cursor() -> None:
+    """Switching to untouched originals must not short-circuit an edited file."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg", payloads={"original": MINIMAL_JPEG})
+        _sync_case(destination, [asset], set_exif_datetime=True)
+        result = _sync_case(destination, [asset])
+        assert not result.short_circuited
+        assert result.downloaded_count == 1
+        assert (destination / result.items[0].path).read_bytes() == MINIMAL_JPEG
+
+
+def test_recent_undated_asset_is_retried_at_same_cursor() -> None:
+    """Missing date metadata cannot mark a filtered pass complete."""
+    with _review_temp() as destination:
+        a, b = DummyAsset("a", "a.jpg"), DummyAsset("b", "b.jpg")
+        b.asset_date = b.added_date = None
+        result = _sync_case(destination, [a, b], recent=1)
+        assert any(item.reason == "unknown-added-date" for item in result.items)
+        b.asset_date = b.added_date = datetime.now(timezone.utc)
+        result = _sync_case(destination, [a, b], recent=1)
+        assert not result.short_circuited
+        assert (destination / "b.jpg").exists()
+
+
+def test_sidecar_failure_does_not_repeat_media_download() -> None:
+    """The media claim must be committed independently of optional metadata."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        with patch(
+            "pyicloud.services.photos.sync.write_xmp_sidecar", side_effect=OSError
+        ):
+            result = _sync_case(
+                destination, [asset], xmp_sidecar=True, keep_icloud_recent_days=0
+            )
+            assert result.downloaded_count == 1
+            assert not asset.deleted
+            assert any(item.reason == "local-metadata-failed" for item in result.items)
+            assert (
+                _sync_case(destination, [asset], xmp_sidecar=True).downloaded_count == 0
+            )
+        result = _sync_case(destination, [asset], xmp_sidecar=True)
+        assert result.downloaded_count == 0
+        assert (destination / "a.jpg.xmp").exists()
+        assert asset.downloaded_versions == ["original"]
+
+
+def test_unsupported_hard_link_reports_destination_requirement() -> None:
+    """A filesystem without safe publication support must fail explicitly."""
+    assets = [DummyAsset("a", "a.jpg")]
+    with _review_temp() as destination:
+        with (
+            patch(
+                "pyicloud.services.photos.sync.os.link",
+                side_effect=OSError(errno.ENOTSUP, "not supported"),
+            ),
+            pytest.raises(PhotosServiceException, match="hard-link support"),
+        ):
+            _sync_case(destination, assets)
+        assert not list(destination.glob(".pyicloud-sync-*"))
+        assert not (destination / "a.jpg").exists()
+
+
+def test_missing_resource_metadata_reported() -> None:
+    """An asset with no download metadata must be visible in the result."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg", resources={})
+        result = _sync_case(destination, [asset])
+        assert result.skipped_count == 1
+        assert result.items[0].reason == "missing-resource-metadata"
+
+
+def test_unknown_revision_failed_download_keeps_pass_incomplete() -> None:
+    """An unconfirmed remote revision cannot be recorded as verified."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        asset.resources["original"].checksum = None
+        _sync_case(destination, [asset])
+        with patch.object(asset, "download", return_value=b""):
+            result = _sync_case(destination, [asset], "2")
+        assert any(item.reason == "unverified-remote-revision" for item in result.items)
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            assert state.get_sync_cursor() is None
+        assert (destination / "a.jpg").read_bytes() == b"a:original"
+
+
+def test_retention_legacy_claim_is_not_adopted() -> None:
+    """Migration must not grant deletion authority to a pre-registry manifest."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(destination, [asset])
+        registry = destination / ".pyicloud-state" / "paths.sqlite3"
+        registry.unlink()
+        result = _sync_case(destination, [asset], "2", keep_icloud_recent_days=0)
+        assert not asset.deleted
+        assert result.downloaded_count == 1
+        assert result.items[0].path != "a.jpg"
+        assert (destination / "a.jpg").read_bytes() == b"a:original"
+        _sync_case(destination, [asset], "3", keep_icloud_recent_days=0)
+        assert asset.deleted
+
+
+def test_exif_without_fingerprint_does_not_repeat_download_publication() -> None:
+    """Track the original digest separately from the transformed JPEG digest."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg", payloads={"original": MINIMAL_JPEG})
+        asset.resources["original"].checksum = None
+        _sync_case(destination, [asset], set_exif_datetime=True)
+        result = _sync_case(destination, [asset], "2", set_exif_datetime=True)
+        assert result.downloaded_count == 0
+        assert len(list(destination.glob("*.jpg"))) == 1
+
+
+def test_durable_archive_flushes_new_destination_ancestors() -> None:
+    """Nested directory creation must be durable before requesting deletion."""
+    with _review_temp() as folder:
+        destination = folder / "first" / "second" / "third"
+        asset = DummyAsset("a", "a.jpg")
+        paths: set[Path] = set()
+        open_file = os.open
+
+        def observe(path: Path, flags: int, *args: Any, **kwargs: Any) -> int:
+            if isinstance(path, Path):
+                paths.add(path)
+            return open_file(path, flags, *args, **kwargs)
+
+        with patch("pyicloud.services.photos.sync.os.open", side_effect=observe):
+            _sync_case(destination, [asset], keep_icloud_recent_days=0)
+        assert asset.deleted
+        assert {
+            folder.resolve(),
+            destination.parent.parent.resolve(),
+            destination.parent.resolve(),
+            destination.resolve(),
+        } <= paths
+
+
+def test_redirected_registry_is_rejected() -> None:
+    """Do not write a destination's shared registry into another directory."""
+    assets = [DummyAsset("a", "a.jpg")]
+    with _review_temp() as folder:
+        destination = folder / "destination"
+        destination.mkdir()
+        (destination / ".pyicloud-state").symlink_to(folder)
+        try:
+            with pytest.raises(PhotosServiceException, match="redirected destination"):
+                _sync_case(destination, assets)
+        finally:
+            (destination / ".pyicloud-state").unlink()
+
+
+def test_publication_replacement_cannot_authorize_remote_deletion() -> None:
+    """The recorded identity must come from the staged file, not its final path."""
+    with _review_temp() as destination:
+        asset = DummyAsset("a", "a.jpg")
+        link = os.link
+
+        def race(source: str, target: Path) -> None:
+            link(source, target)
+            target.unlink()
+            target.write_bytes(b"a:original")
+
+        with patch("pyicloud.services.photos.sync.os.link", side_effect=race):
+            result = _sync_case(destination, [asset], keep_icloud_recent_days=0)
+        assert not asset.deleted
+        assert result.deleted_count == 0
+        assert (destination / "a.jpg").read_bytes() == b"a:original"
+
+
+def test_staged_digest_uses_bounded_reads() -> None:
+    """Ordinary media staging must not read the entire staged file into memory."""
+    with _review_temp() as destination:
+        data = b"data" * (1024 * 1024)
+        with patch.object(Path, "read_bytes", side_effect=AssertionError):
+            result = _sync_case(
+                destination, [DummyAsset("a", "a.jpg", payloads={"original": data})]
+            )
+        assert result.downloaded_count == 1
+        assert (destination / "a.jpg").read_bytes() == data
+
+
+def test_ambiguous_primary_media_type_with_companion_is_not_deleted() -> None:
+    """A primary movie classification cannot hide an original video companion."""
+    with _review_temp() as destination:
+        master = CKRecord.model_validate({
+            "recordName": "master",
+            "recordType": "CPLMaster",
+            "fields": {
+                "resOriginalRes": {
+                    "type": "ASSETID",
+                    "value": {"downloadURL": "https://example.invalid", "size": 4},
+                },
+                "resOriginalVidComplFingerprint": {
+                    "type": "STRING",
+                    "value": "companion",
+                },
+            },
+        })
+        raw = CKRecord.model_validate({
+            "recordName": "a",
+            "recordType": "CPLAsset",
+            "fields": {"assetDate": {"type": "TIMESTAMP", "value": 1000}},
+        })
+        asset = PhotoAsset(cast(PhotosService, None), master, raw)
+        assert asset.has_live_photo_components
+        with (
+            patch.object(asset, "download", return_value=b"data"),
+            patch.object(asset, "delete") as delete,
+        ):
+            _sync_case(destination, [asset], keep_icloud_recent_days=0)
+            delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind", ["empty", "directory", "link", "edited", "missing", "invalid"]
+)
+def test_retention_requires_verified_xmp(kind: str) -> None:
+    """Keep the original if the requested metadata cannot be verified."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        sidecar = folder / "a.jpg.xmp"
+        _sync_case(folder, [asset], xmp_sidecar=True)
+        data = sidecar.read_bytes()
+        sidecar.unlink()
+        if kind == "directory":
+            sidecar.mkdir()
+        elif kind == "link":
+            sidecar.symlink_to(folder / "absent")
+        elif kind == "edited":
+            sidecar.write_bytes(data.replace(b"pyicloud", b"modified"))
+        elif kind == "empty":
+            sidecar.touch()
+        elif kind == "invalid":
+            sidecar.write_bytes(b"<broken")
+        else:
+            del asset._asset_record
+        result = _sync_case(
+            folder, [asset], "2", xmp_sidecar=True, keep_icloud_recent_days=0
+        )
+        assert not asset.deleted
+        assert any(item.reason == "unverified-xmp" for item in result.items)
+        assert asset.downloaded_versions == ["original"]
+
+
+def test_retention_accepts_regenerated_xmp() -> None:
+    """A missing export can be repaired without downloading media again."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(folder, [asset], xmp_sidecar=True)
+        (folder / "a.jpg.xmp").unlink()
+        _sync_case(folder, [asset], "2", xmp_sidecar=True, keep_icloud_recent_days=0)
+        assert asset.deleted
+        assert asset.downloaded_versions == ["original"]
+
+
+def test_invalid_generated_xmp_blocks_retention() -> None:
+    """A byte match alone cannot validate a caption containing a control character."""
+    with _review_temp() as folder:
+        asset = DummyAsset(
+            "a", "a.jpg", asset_record={"fields": {"captionEnc": {"value": "YQFi"}}}
+        )
+        result = _sync_case(
+            folder, [asset], xmp_sidecar=True, keep_icloud_recent_days=0
+        )
+        assert b"a\x01b" in (folder / "a.jpg.xmp").read_bytes()
+        assert not asset.deleted
+        assert any(item.reason == "unverified-xmp" for item in result.items)
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_partial_album_retries_same_cursor(mock_photo_album: Any, repeat: bool) -> None:
+    """An empty or repeated page must not seal a partial inventory."""
+    assets = [DummyAsset(str(i), f"{i}.jpg") for i in range(5)]
+    mock_photo_album._page_size = 4
+    service = DummyService(mock_photo_album, cursor="same")
+    with (
+        _review_temp() as folder,
+        patch.object(mock_photo_album, "_get_len", return_value=5),
+    ):
+        options = PhotoSyncOptions(directory=folder)
+        with patch.object(
+            mock_photo_album,
+            "_get_photos_at",
+            side_effect=[assets[:2], assets[:2] if repeat else []],
+        ) as pages:
+            first = run_photo_sync(service, options)
+            assert pages.call_count == 2
+            assert first.downloaded_count == 2
+            assert any(item.reason == "incomplete-album-scan" for item in first.items)
+        with patch.object(
+            mock_photo_album, "_get_photos_at", side_effect=[assets[:4], assets[4:]]
+        ):
+            second = run_photo_sync(service, options)
+            assert not second.short_circuited
+            assert second.downloaded_count == 3
+            assert run_photo_sync(service, options).short_circuited
+        assert all(asset.downloaded_versions == ["original"] for asset in assets)
+
+
+@pytest.mark.parametrize("expected", [0, 3])
+def test_partial_album_blocks_deletion(mock_photo_album: Any, expected: int) -> None:
+    """A count disagreement in either direction prevents both forms of deletion."""
+    asset = DummyAsset("a", "a.jpg")
+    service = DummyService(mock_photo_album, cursor="next")
+    with (
+        _review_temp() as folder,
+        patch.object(mock_photo_album, "_get_len", return_value=expected),
+        patch.object(mock_photo_album, "_get_photos_at", return_value=[asset]),
+        patch.object(
+            service.libraries["root"], "confirms_asset_removed", return_value=True
+        ) as confirm,
+    ):
+        _sync_case(folder, [DummyAsset("old", "old.jpg")])
+        run_photo_sync(service, PhotoSyncOptions(directory=folder, auto_delete=True))
+        confirm.assert_not_called()
+        assert (folder / "old.jpg").exists()
+        result = run_photo_sync(
+            service, PhotoSyncOptions(directory=folder, keep_icloud_recent_days=0)
+        )
+        assert not asset.deleted
+        assert any(item.reason == "incomplete-album-scan" for item in result.items)
+
+
+def test_legacy_cursor_rechecks_inventory_once() -> None:
+    """An old completion marker cannot conceal a missing photo after upgrade."""
+    with _review_temp() as folder:
+        first = DummyAsset("a", "a.jpg")
+        result = _sync_case(folder, [first])
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            state.conn.execute(
+                "UPDATE sync_meta SET key = 'sync_cursor' "
+                "WHERE key = 'verified_sync_cursor'"
+            )
+            state.conn.commit()
+        assets = [first, DummyAsset("b", "b.jpg")]
+        assert _sync_case(folder, assets).downloaded_count == 1
+        assert first.downloaded_versions == ["original"]
+        assert _sync_case(folder, assets).short_circuited
+
+
+def test_overlapping_albums_checked_individually(mock_photo_album: Any) -> None:
+    """Membership in a second album counts even if the file was already seen."""
+    asset = DummyAsset("a", "a.jpg")
+    service = DummyService(DummyAlbum("First", [asset]), cursor="same")
+    service.libraries["root"].albums.append(mock_photo_album)
+    with (
+        _review_temp() as folder,
+        patch.object(mock_photo_album, "_get_len", side_effect=[2, 1]),
+        patch.object(mock_photo_album, "_get_photos_at", return_value=[asset]),
+    ):
+        options = PhotoSyncOptions(directory=folder, albums=("First", "Test Album"))
+        first = run_photo_sync(service, options)
+        assert first.downloaded_count == 1
+        assert any(item.reason == "incomplete-album-scan" for item in first.items)
+        assert not run_photo_sync(service, options).short_circuited
+        assert run_photo_sync(service, options).short_circuited
+        assert asset.downloaded_versions == ["original"]
+
+
+def _live_sync_asset() -> DummyAsset:
+    asset = DummyAsset("live", "live.jpg", is_live_photo=True)
+    asset.resources["original_video"] = PhotoResource(
+        key="original_video",
+        filename="live.mov",
+        url="https://example.invalid/live.mov",
+        size=len(b"live:original_video"),
+        type="com.apple.quicktime-movie",
+        checksum="video",
+    )
+    return asset
+
+
+@pytest.mark.parametrize("missing", ["live.mov", "live.jpg"])
+def test_until_found_repairs_live_pair_before_stopping(missing: str) -> None:
+    """Neither half of a repaired pair can trigger an early stop."""
+    with _review_temp() as folder:
+        live = _live_sync_asset()
+        _sync_case(folder, [live])
+        (folder / missing).unlink()
+        later = DummyAsset("later", "later.jpg")
+        result = _sync_case(folder, [live, later], until_found=1)
+        assert result.downloaded_count == 2
+        assert (folder / missing).is_file()
+        assert later.downloaded_versions == ["original"]
+
+
+def test_until_found_counts_live_pair_once() -> None:
+    """Two files from one asset cannot satisfy a two-asset threshold."""
+    with _review_temp() as folder:
+        live = _live_sync_asset()
+        second = DummyAsset("second", "second.jpg")
+        later = DummyAsset("later", "later.jpg")
+        _sync_case(folder, [live, second])
+        result = _sync_case(folder, [live, second, later], until_found=2)
+        assert result.skipped_count == 3
+        assert not later.downloaded_versions
+
+
+def test_until_found_resets_on_incomplete_live_selection() -> None:
+    """Missing companion metadata interrupts a streak even with a current still."""
+    with _review_temp() as folder:
+        first = DummyAsset("first", "first.jpg")
+        live = _live_sync_asset()
+        second = DummyAsset("second", "second.jpg")
+        later = DummyAsset("later", "later.jpg")
+        _sync_case(folder, [first, live, second])
+        del live.resources["original_video"]
+        _sync_case(folder, [first, live, second, later], until_found=2)
+        assert later.downloaded_versions == ["original"]
+
+
+def test_until_found_respects_skipped_video() -> None:
+    """An intentionally excluded companion is not required for early stopping."""
+    with _review_temp() as folder:
+        live = _live_sync_asset()
+        later = DummyAsset("later", "later.jpg")
+        _sync_case(folder, [live], skip_videos=True)
+        _sync_case(folder, [live, later], skip_videos=True, until_found=1)
+        assert live.downloaded_versions == ["original"]
+        assert not later.downloaded_versions
+
+
+def test_retention_waits_for_stable_inventory() -> None:
+    """A later download can invalidate an earlier deletion candidate."""
+    with _review_temp() as folder:
+        first = DummyAsset("a", "first.jpg")
+        second = DummyAsset("b", "second.jpg")
+        service = DummyService(DummyAlbum("all", [first, second]), cursor="start")
+
+        def changed(version: str) -> bytes:
+            assert not first.deleted
+            service.libraries["root"]._cursor = "changed"
+            return f"b:{version}".encode()
+
+        with patch.object(second, "download", side_effect=changed):
+            result = run_photo_sync(
+                service, PhotoSyncOptions(folder, keep_icloud_recent_days=0)
+            )
+        assert not first.deleted and not second.deleted
+        assert result.downloaded_count == 2
+        assert any(item.reason == "unstable-inventory" for item in result.items)
+
+
+def test_cleanup_rechecks_cursor_after_lookup() -> None:
+    """A changed inventory invalidates a positive removal response."""
+    with _review_temp() as folder:
+        _sync_case(folder, [DummyAsset("a", "a.jpg")])
+        service = DummyService(DummyAlbum("all", []), cursor="start")
+        library = service.libraries["root"]
+
+        def changed(_: str) -> bool:
+            library._cursor = "changed"
+            return True
+
+        with patch.object(library, "confirms_asset_removed", side_effect=changed):
+            result = run_photo_sync(service, PhotoSyncOptions(folder, auto_delete=True))
+        assert result.deleted_count == 0
+        assert (folder / "a.jpg").is_file()
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "captionEnc",
+        "extendedDescEnc",
+        "keywordsEnc",
+        "locationEnc",
+        "adjustmentSimpleDataEnc",
+    ],
+)
+def test_unreadable_xmp_source_prevents_retention(field: str) -> None:
+    """Discarded metadata must not become evidence of a complete archive."""
+    with _review_temp() as folder:
+        asset = DummyAsset(
+            "a",
+            "a.jpg",
+            asset_record={"recordName": "a", "fields": {field: {"value": b"\xff"}}},
+        )
+        _sync_case(folder, [asset], xmp_sidecar=True, keep_icloud_recent_days=0)
+        assert not asset.deleted
+
+
+def test_conflicting_token_prevents_retention() -> None:
+    """An unchanged fingerprint cannot override a changed token checksum."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        resource = asset.resources["original"]
+        resource.file_checksum = resource.checksum
+        _sync_case(folder, [asset])
+        resource.file_checksum = "different"
+        asset._payloads["original"] = b"b:original"
+        result = _sync_case(folder, [asset], "second", keep_icloud_recent_days=0)
+        assert not asset.deleted
+        assert (folder / "a.jpg").read_bytes() == b"a:original"
+        assert not any(item.reason == "already-current" for item in result.items)
+        _sync_case(folder, [asset], "third", keep_icloud_recent_days=0)
+        assert not asset.deleted
+
+
+def test_migrate_file_checksum_without_duplicate() -> None:
+    """Upgrade an old manifest only after comparing the remote bytes again."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(folder, [asset])
+        path = PhotoSyncOptions(folder).state_path()
+        with sqlite3.connect(path) as db:
+            db.execute("ALTER TABLE synced_resources DROP COLUMN file_checksum")
+        db.close()
+        resource = asset.resources["original"]
+        resource.file_checksum = resource.checksum
+        result = _sync_case(folder, [asset])
+        assert not result.short_circuited
+        assert asset.downloaded_versions == ["original", "original"]
+        assert result.downloaded_count == 0
+        with SQLitePhotoSyncState(path) as state:
+            assert next(state.iter_resources()).file_checksum == resource.checksum
+        _sync_case(folder, [asset], "next", keep_icloud_recent_days=0)
+        assert asset.deleted
+        assert len(asset.downloaded_versions) == 2
+
+
+@pytest.mark.parametrize("change", ["token", "file", "sidecar", "missing"])
+def test_retention_last_check(change: str) -> None:
+    """Do not delete if evidence changes during the final request."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        service = DummyService(DummyAlbum("all", [asset]), cursor="start")
+
+        def cursor() -> str:
+            if cursor_mock.call_count == 3:
+                if change == "token":
+                    return "changed"
+                if change == "missing":
+                    (folder / "a.jpg").unlink()
+                else:
+                    name = "a.jpg" if change == "file" else "a.jpg.xmp"
+                    (folder / name).write_bytes(b"edited")
+            return "start"
+
+        with patch.object(
+            service.libraries["root"], "sync_cursor", side_effect=cursor
+        ) as cursor_mock:
+            result = run_photo_sync(
+                service,
+                PhotoSyncOptions(folder, xmp_sidecar=True, keep_icloud_recent_days=0),
+            )
+        assert not asset.deleted
+        assert result.items[-1].reason in {"archive-changed", "unstable-inventory"}
+
+
+def test_cleanup_requires_consecutive_revisions() -> None:
+    """A preview, changed revision or reappearance cannot count as confirmation."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(folder, [asset])
+        with patch.object(sync_module, "removal_evidence", return_value={"a": "old"}):
+            assert not _sync_case(
+                folder, [], "2", auto_delete=True, dry_run=True
+            ).deleted_count
+            assert not _sync_case(folder, [], "2", auto_delete=True).deleted_count
+        assert not _sync_case(folder, [], "2", auto_delete=True).deleted_count
+        _sync_case(folder, [asset], "3", auto_delete=True)
+        assert not _sync_case(folder, [], "4", auto_delete=True).deleted_count
+        assert _sync_case(folder, [], "4", auto_delete=True).deleted_count == 1
