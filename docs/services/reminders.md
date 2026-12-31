@@ -224,9 +224,10 @@ for hashtag_id, hashtag in batch.hashtags.items():
 `sync_changes()` returns a `ReminderChangesResult` from the private Reminders
 zone. Omit `since` to read the feed without a starting cursor, or use
 `sync_cursor()` to obtain a starting cursor if you only want future changes.
-On a successful sync, `batch.cursor` is the last token returned by the feed.
-If no new token was returned, the method keeps the supplied cursor or calls
-`sync_cursor()` if none was supplied.
+On a successful sync, `batch.cursor` is the last nonempty token returned by the
+feed. If the feed supplies no usable token, the method keeps a nonempty `since`
+or raises `RemindersApiError` if `since` was omitted or empty. It does not fetch
+a new cursor after reading the feed, since that cursor could skip unseen changes.
 
 `batch.changes` contains `ReminderChangeEvent` objects in feed order. Updated
 reminders include a `reminder` payload. Soft-deleted records can also carry a

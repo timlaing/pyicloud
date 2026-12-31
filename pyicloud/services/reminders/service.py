@@ -242,6 +242,10 @@ class RemindersService(BaseService):
     ) -> ReminderChangesResult:
         """Fetch a complete delta batch and its cursor from the private zone.
 
+        Use the last nonempty token from the feed, or keep a nonempty ``since``
+        if the feed supplies none. Raise ``RemindersApiError`` if neither is
+        available rather than fetching a cursor that might skip unseen changes.
+
         Opt in to receive changed hashtag records keyed by ID. If the batch
         exceeds ``max_changes`` reminder events, raise ``ValueError`` without
         returning a partial result or a cursor. The limit must be positive.

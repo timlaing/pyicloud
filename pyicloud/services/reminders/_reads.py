@@ -434,9 +434,10 @@ class RemindersReadAPI:
                         )
                     changes.append(change)
             cursor = zone.syncToken or cursor
-        return ReminderChangesResult(
-            cursor=cursor or self.sync_cursor(), changes=changes, hashtags=hashtags
-        )
+        if not cursor:
+            # A cursor queried after the feed could skip changes made in between.
+            raise RemindersApiError("Unable to obtain sync token for Reminders zone")
+        return ReminderChangesResult(cursor=cursor, changes=changes, hashtags=hashtags)
 
     def _batch_change(
         self,

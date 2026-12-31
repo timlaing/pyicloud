@@ -198,12 +198,13 @@ def test_iter_changes_still_streams_only_reminder_records(
     assert raw.changes.call_args.kwargs["zone_req"].desiredRecordTypes == ["Reminder"]
 
 
-def test_sync_changes_uses_previous_cursor_when_no_zones_are_returned(
-    sync_service: tuple[RemindersService, MagicMock],
+@pytest.mark.parametrize("has_page", [False, True])
+def test_sync_changes_keeps_previous_cursor_when_the_feed_has_no_token(
+    sync_service: tuple[RemindersService, MagicMock], has_page: bool
 ) -> None:
-    """An empty response does not require a separate cursor request."""
+    """An existing cursor predates the feed read and is safe to keep."""
     service, raw = sync_service
-    raw.changes.return_value = CKZoneChangesResponse()
+    raw.changes.return_value = _page(cursor="") if has_page else CKZoneChangesResponse()
 
     assert service.sync_changes(since="foo").cursor == "foo"
     raw.current_sync_token.assert_not_called()
@@ -221,16 +222,26 @@ def test_sync_changes_keeps_latest_nonempty_page_token(
 
 
 @pytest.mark.parametrize("since", [None, ""])
-def test_sync_changes_fetches_a_cursor_when_none_is_available(
-    sync_service: tuple[RemindersService, MagicMock], since: str | None
+@pytest.mark.parametrize("has_page", [False, True])
+def test_sync_changes_rejects_missing_cursor_without_fetching_a_later_one(
+    sync_service: tuple[RemindersService, MagicMock], since: str | None, has_page: bool
 ) -> None:
-    """Without a starting or page token, consult the cursor API."""
+    """A cursor from after the feed read could skip an intervening write."""
     service, raw = sync_service
-    raw.changes.return_value = CKZoneChangesResponse()
-    raw.current_sync_token.return_value = "foo"
+    response = _page(cursor="") if has_page else CKZoneChangesResponse()
 
-    assert service.sync_changes(since=since).cursor == "foo"
-    raw.current_sync_token.assert_called_once()
+    def read_feed(**_kwargs: object) -> CKZoneChangesResponse:
+        # Simulate a write after taking the feed snapshot but before returning it.
+        raw.current_sync_token.return_value = "foo-after-write"
+        return response
+
+    raw.changes.side_effect = read_feed
+
+    with pytest.raises(RemindersApiError, match="Unable to obtain sync token"):
+        service.sync_changes(since=since)
+
+    raw.changes.assert_called_once()
+    raw.current_sync_token.assert_not_called()
 
 
 @pytest.mark.parametrize("limit", [-1, 0, True, False, 1.5, 1.0, "1"])
