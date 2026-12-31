@@ -88,18 +88,20 @@ def list_response(
     )
 
 
-def member_record(name: str, list_id: str = "List/L1", deleted: int = 0) -> CKRecord:
+def member_record(
+    name: str, list_id: str | None = "List/L1", deleted: int = 0
+) -> CKRecord:
     """Build the part of a reminder or section that places it in a list."""
+    fields: dict[str, object] = {"Deleted": {"type": "INT64", "value": deleted}}
+    if list_id is not None:
+        fields["List"] = {
+            "type": "REFERENCE",
+            "value": {"recordName": list_id, "action": "VALIDATE"},
+        }
     return CKRecord.model_validate({
         "recordType": name.split("/")[0],
         "recordName": name,
-        "fields": {
-            "List": {
-                "type": "REFERENCE",
-                "value": {"recordName": list_id, "action": "VALIDATE"},
-            },
-            "Deleted": {"type": "INT64", "value": deleted},
-        },
+        "fields": fields,
     })
 
 
@@ -392,6 +394,21 @@ def test_moved_and_deleted_reminders_are_left_out(
         R3=member_record("Reminder/R3", deleted=1),
         R4=None,
     )
+    assert service.section_memberships(LIST) == {"Reminder/R1": "ListSection/S1"}
+
+
+def test_memberships_omit_sections_no_longer_in_the_list(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """Live reminders can still point to deleted, moved, or missing sections."""
+    raw.download_asset_bytes.return_value = document(R1="S1", R2="S2", R3="S3", R4="S4")
+    raw.lookup.side_effect = answer(
+        list_response(),
+        S2=member_record("ListSection/S2", list_id=None, deleted=1),
+        S3=member_record("ListSection/S3", "List/L2"),
+        S4=None,
+    )
+
     assert service.section_memberships(LIST) == {"Reminder/R1": "ListSection/S1"}
 
 

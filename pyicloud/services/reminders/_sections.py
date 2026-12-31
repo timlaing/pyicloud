@@ -249,8 +249,8 @@ class RemindersSectionsAPI:
     def memberships(self, list_id: str) -> dict[str, str]:
         """Map each sectioned reminder ID in ``list_id`` to its section ID.
 
-        Moving or deleting a reminder leaves its entry in the list's asset, so
-        entries for reminders no longer in the list are left out.
+        The list's asset can retain stale entries. Omit memberships whose
+        reminder or section is missing, deleted, or outside the list.
         """
         document = self._document(self._list_record(list_id))
         sectioned = {
@@ -260,8 +260,12 @@ class RemindersSectionsAPI:
             for entry in document["memberships"]
             if entry.get("groupID")
         }
-        present = self._in_list(list_id, sectioned)
-        return {name: group for name, group in sectioned.items() if name in present}
+        present = self._in_list(list_id, (*sectioned, *sectioned.values()))
+        return {
+            name: group
+            for name, group in sectioned.items()
+            if name in present and group in present
+        }
 
     def _in_list(self, list_id: str, record_names: Iterable[str]) -> set[str]:
         """Return which of ``record_names`` are live records of ``list_id``."""
