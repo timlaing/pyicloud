@@ -6,13 +6,15 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
-## [2026.12.7] - 2026-12-31
+## [Unreleased]
 
 ### Added
 
 - `RemindersService.get_details()` uses batched lookups to return a
   `ReminderDetails` result with one reminder and its linked alarms, triggers,
   hashtags, attachments, and recurrence rules.
+
+## [2026.12.7] - 2026-12-31
 
 ### Changed
 
