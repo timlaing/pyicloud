@@ -2079,6 +2079,7 @@ class TestMutationErrorHandling:
 # Built at import time: ZoneInfo caches them, and tests may not read tzdata.
 MONTREAL = ZoneInfo("America/Montreal")
 PARIS = ZoneInfo("Europe/Paris")
+UTC_ZONE = ZoneInfo("UTC")
 
 
 class TestDateAlarms:
@@ -2331,6 +2332,8 @@ class TestDateAlarms:
         monkeypatch: pytest.MonkeyPatch,
         reminder: Reminder,
         pairs: list[AlarmWithTrigger],
+        *,
+        ensure_alarm: bool = False,
     ) -> tuple[MagicMock, MagicMock]:
         svc, raw = self._service()
         raw.lookup.return_value = CKLookupResponse(records=[])
@@ -2345,11 +2348,12 @@ class TestDateAlarms:
         )
         alarms_for = MagicMock(return_value=pairs)
         monkeypatch.setattr(RemindersReadAPI, "alarms_for", alarms_for)
-        svc.update(reminder)
+        svc.update(reminder, ensure_alarm=ensure_alarm)
         return raw, alarms_for
 
+    @pytest.mark.parametrize("ensure_alarm", [False, True])
     def test_update_moves_date_alarms_with_the_due_date(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, ensure_alarm: bool
     ) -> None:
         """A new timed due date moves the alarm and its due-date revision."""
         pair = self._alarm_pair(day=2)
@@ -2359,7 +2363,8 @@ class TestDateAlarms:
                 alarm_uid="LOC",
                 reminder_id="Reminder/REM-1",
                 trigger_id="LOC-TR",
-            )
+            ),
+            trigger=LocationTrigger(id="AlarmTrigger/LOC-TR", alarm_id="Alarm/LOC"),
         )
         reminder = Reminder(
             id="REM-1",
@@ -2371,11 +2376,15 @@ class TestDateAlarms:
             record_change_tag="tag",
         )
 
-        raw, _ = self._update_with_alarms(monkeypatch, reminder, [pair, location])
+        raw, _ = self._update_with_alarms(
+            monkeypatch, reminder, [pair, location], ensure_alarm=ensure_alarm
+        )
 
+        raw.modify.assert_called_once()
         kwargs = raw.modify.call_args.kwargs
         reminder_op, alarm_op, trigger_op = kwargs["operations"]
         assert kwargs["atomic"] is True
+        assert all(op.operationType == "update" for op in kwargs["operations"])
         assert "AlarmIDs" not in reminder_op.record.fields
         tokens = json.loads(reminder_op.record.fields["ResolutionTokenMap"].value)
         due_token = tokens["map"]["dueDate"]
@@ -2403,11 +2412,13 @@ class TestDateAlarms:
         ("due_date", "all_day"),
         [(None, False), (datetime(2026, 4, 1, tzinfo=timezone.utc), True)],
     )
+    @pytest.mark.parametrize("ensure_alarm", [False, True])
     def test_update_deletes_date_alarms_without_a_timed_due_date(
         self,
         monkeypatch: pytest.MonkeyPatch,
         due_date: datetime | None,
         all_day: bool,
+        ensure_alarm: bool,
     ) -> None:
         """Clearing the due date, or making it all-day, deletes its alarms."""
         pair = self._alarm_pair()
@@ -2421,9 +2432,15 @@ class TestDateAlarms:
             record_change_tag="tag",
         )
 
-        raw, _ = self._update_with_alarms(monkeypatch, reminder, [pair])
+        raw, _ = self._update_with_alarms(
+            monkeypatch, reminder, [pair], ensure_alarm=ensure_alarm
+        )
 
-        reminder_op, trigger_op, alarm_op = raw.modify.call_args.kwargs["operations"]
+        raw.modify.assert_called_once()
+        kwargs = raw.modify.call_args.kwargs
+        reminder_op, trigger_op, alarm_op = kwargs["operations"]
+        assert kwargs["atomic"] is True
+        assert all(op.operationType == "update" for op in kwargs["operations"])
         assert reminder_op.record.fields["AlarmIDs"].value == ["LOC"]
         tokens = json.loads(reminder_op.record.fields["ResolutionTokenMap"].value)
         assert "alarmIDs" in tokens["map"]
@@ -2443,6 +2460,227 @@ class TestDateAlarms:
 
         alarms_for.assert_not_called()
         assert len(raw.modify.call_args.kwargs["operations"]) == 1
+
+    @pytest.mark.parametrize("with_location", [False, True])
+    def test_update_ensures_date_alarm_atomically(self, with_location: bool) -> None:
+        """A timed due date and new date alarm are written together."""
+        svc, raw = self._service()
+        old_tokens = {
+            field: {"counter": counter, "modificationTime": 1.0, "replicaID": "foo"}
+            for field, counter in {"dueDate": 3, "alarmIDs": 2, "list": 1}.items()
+        }
+        current = CKLookupResponse(
+            records=[
+                _ck_record(
+                    "Reminder",
+                    "Reminder/REM-1",
+                    {
+                        "ResolutionTokenMap": {
+                            "type": "STRING",
+                            "value": json.dumps({"map": old_tokens}),
+                        }
+                    },
+                )
+            ]
+        )
+        if with_location:
+            raw.lookup.side_effect = [
+                CKLookupResponse(
+                    records=[
+                        _ck_record(
+                            "Alarm",
+                            "Alarm/LOC",
+                            {"TriggerID": {"type": "STRING", "value": "LOC-TR"}},
+                        )
+                    ]
+                ),
+                CKLookupResponse(
+                    records=[
+                        _ck_record(
+                            "AlarmTrigger",
+                            "AlarmTrigger/LOC-TR",
+                            {"Type": {"type": "STRING", "value": "Location"}},
+                        )
+                    ]
+                ),
+                current,
+            ]
+        else:
+            raw.lookup.return_value = current
+        raw.modify.return_value = CKModifyResponse(
+            records=[_ck_record("Reminder", "Reminder/REM-1", {}, recordChangeTag="r2")]
+        )
+        reminder = Reminder(
+            id="REM-1",
+            list_id="List/FOO",
+            title="foo",
+            scope="private",
+            time_zone="America/Montreal" if with_location else None,
+            alarm_ids=["Alarm/LOC"] if with_location else [],
+            record_change_tag="r1",
+        )
+        reminder.due_date = datetime(2026, 4, 1, 9, 30, tzinfo=MONTREAL)
+
+        svc.update(reminder, ensure_alarm=True)
+
+        raw.modify.assert_called_once()
+        kwargs = raw.modify.call_args.kwargs
+        reminder_op, alarm_op, trigger_op = kwargs["operations"]
+        assert kwargs["atomic"] is True
+        assert [op.operationType for op in kwargs["operations"]] == [
+            "update",
+            "create",
+            "create",
+        ]
+        assert reminder_op.record.recordChangeTag == "r1"
+        fields = reminder_op.record.fields
+        assert fields["DueDate"].value == reminder.due_date.astimezone(timezone.utc)
+        assert fields["TimeZone"].value == reminder.time_zone == "America/Montreal"
+        alarm_name = alarm_op.record.recordName
+        alarm_uuid = alarm_name.removeprefix("Alarm/")
+        expected_ids = ["LOC", alarm_uuid] if with_location else [alarm_uuid]
+        assert fields["AlarmIDs"].value == reminder.alarm_ids == expected_ids
+        assert reminder.record_change_tag == "r2"
+        tokens = json.loads(fields["ResolutionTokenMap"].value)["map"]
+        assert tokens["alarmIDs"]["counter"] == 3
+        assert tokens["list"] == old_tokens["list"]
+        due_token = tokens["dueDate"]
+        assert due_token["counter"] == 4
+        assert alarm_op.record.fields["DueDateResolutionTokenAsNonce"].value == (
+            due_token["counter"] * 100_000_000_000 + due_token["modificationTime"]
+        )
+        assert alarm_op.record.parent.recordName == reminder_op.record.recordName
+        assert trigger_op.record.parent.recordName == alarm_name
+        assert trigger_op.record.fields["Type"].value == "Date"
+        assert (
+            decode_date_components(trigger_op.record.fields["DateComponentsData"].value)
+            == self.EXPECTED
+        )
+        expected_reads = (
+            [["Alarm/LOC"], ["AlarmTrigger/LOC-TR"]] if with_location else []
+        )
+        assert [c.kwargs["record_names"] for c in raw.lookup.call_args_list] == [
+            *expected_reads,
+            ["Reminder/REM-1"],
+        ]
+
+    @pytest.mark.parametrize(
+        ("due_date", "all_day", "ensure_alarm", "expected_zone"),
+        [
+            (datetime(2026, 4, 1, tzinfo=timezone.utc), False, False, None),
+            (datetime(2026, 4, 1, tzinfo=timezone.utc), False, True, UTC_ZONE.key),
+            (None, False, True, None),
+            (datetime(2026, 4, 1), True, True, None),
+        ],
+    )
+    def test_update_creates_only_when_ensuring_a_timed_due_date(
+        self,
+        due_date: datetime | None,
+        all_day: bool,
+        ensure_alarm: bool,
+        expected_zone: str | None,
+    ) -> None:
+        """Only an opt-in timed update can create a missing date alarm."""
+        svc, raw = self._service()
+        raw.lookup.return_value = CKLookupResponse(records=[])
+        reminder = Reminder(
+            id="REM-1",
+            list_id="List/FOO",
+            title="foo",
+            scope="private",
+            due_date=due_date,
+            all_day=all_day,
+        )
+
+        if ensure_alarm:
+            svc.update(reminder, ensure_alarm=True)
+        else:
+            svc.update(reminder)
+
+        raw.modify.assert_called_once()
+        kwargs = raw.modify.call_args.kwargs
+        ops = kwargs["operations"]
+        assert ops[0].record.fields["TimeZone"].value == expected_zone
+        assert reminder.time_zone == expected_zone
+        if expected_zone:
+            assert len(ops) == 3
+            assert kwargs["atomic"] is True
+            components = decode_date_components(
+                ops[2].record.fields["DateComponentsData"].value
+            )
+            assert components is not None
+            assert components.time_zone == expected_zone
+        else:
+            assert len(ops) == 1
+            assert "AlarmIDs" not in ops[0].record.fields
+            assert reminder.alarm_ids == []
+
+    @pytest.mark.parametrize(
+        ("due_date", "time_zone", "message"),
+        [
+            (
+                datetime.fromisoformat("2026-04-01T09:30:00-04:00"),
+                None,
+                "IANA time zone",
+            ),
+            (datetime(2026, 4, 1, 9, 30), "foo", "Unknown time zone"),
+        ],
+    )
+    def test_update_ensure_alarm_validates_before_writing(
+        self, due_date: datetime, time_zone: str | None, message: str
+    ) -> None:
+        """An unusable time zone leaves the caller's model unchanged."""
+        svc, raw = self._service()
+        reminder = Reminder(
+            id="REM-1",
+            list_id="List/FOO",
+            title="foo",
+            scope="private",
+            due_date=due_date,
+            time_zone=time_zone,
+            record_change_tag="r1",
+        )
+        before = reminder.model_copy(deep=True)
+
+        with (
+            patch(
+                "pyicloud.services.reminders._writes.ZoneInfo",
+                side_effect=ZoneInfoNotFoundError(time_zone),
+            ),
+            pytest.raises(ValueError, match=message),
+        ):
+            svc.update(reminder, ensure_alarm=True)
+
+        raw.lookup.assert_not_called()
+        raw.modify.assert_not_called()
+        assert reminder == before
+
+    def test_update_ensure_alarm_failure_preserves_local_state(self) -> None:
+        """A rejected atomic batch doesn't link the alarm on the caller's model."""
+        svc, raw = self._service()
+        raw.lookup.return_value = CKLookupResponse(records=[])
+        raw.modify.return_value = CKModifyResponse(
+            records=[
+                CKErrorItem(
+                    serverErrorCode="BAD_REQUEST", recordName="AlarmTrigger/FOO"
+                )
+            ]
+        )
+        reminder = Reminder(
+            id="REM-1",
+            list_id="List/FOO",
+            title="foo",
+            scope="private",
+            due_date=datetime(2026, 4, 1, 9, 30, tzinfo=MONTREAL),
+            record_change_tag="r1",
+        )
+        before = reminder.model_copy(deep=True)
+
+        with pytest.raises(RemindersApiError, match="AlarmTrigger/FOO"):
+            svc.update(reminder, ensure_alarm=True)
+
+        raw.modify.assert_called_once()
+        assert reminder == before
 
 
 class TestAdditionalWriteApis:

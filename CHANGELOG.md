@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
+## [Unreleased]
+
+### Added
+
+- Opt in to creating a missing date alarm in the same atomic write as a timed
+  due-date update with `RemindersService.update(..., ensure_alarm=True)`.
+
 ## [2026.12.7] - 2026-12-31
 
 ### Changed
