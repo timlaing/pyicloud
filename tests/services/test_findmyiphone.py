@@ -1913,7 +1913,9 @@ def test_monitor_callback_stops_its_own_thread() -> None:
         monitor.join(0.5)
         assert not monitor.is_alive()
         assert calls == [False]
+        assert monitor in manager._stopping
         assert manager.stopped()
+        assert monitor not in manager._stopping
         manager.resume()
         assert manager._thread is None
         manager.start()
@@ -2026,3 +2028,25 @@ def test_refresh_without_interval_does_not_create_a_thread() -> None:
         manager.refresh()
 
     assert manager.monitor._thread is None
+
+
+@pytest.mark.parametrize("operation", ["stop", "stopped", "is_running"])
+def test_prune_detached_monitors_preserves_active_callbacks(operation: str) -> None:
+    """Prune finished monitors while retaining any callbacks still executing."""
+    manager = MonitoringThreadManager(interval=30, callback=lambda locate: None)
+    finished = MonitoringThread(interval=30, callback=lambda locate: None)
+    active = MagicMock(spec=MonitoringThread)
+    active.is_alive.return_value = True
+    caller = MonitoringThread(interval=30, callback=lambda locate: None)
+    manager._stopping = {finished, active, caller}
+    # A synthetic callback must be considered alive until it returns.
+    with (
+        patch.object(caller, "is_alive", return_value=True),
+        patch.object(threading, "current_thread", return_value=caller),
+    ):
+        getattr(manager, operation)()
+        assert manager._stopping == {active, caller}
+    active.stop.assert_not_called()
+    if operation == "stop":
+        active.request_stop.assert_called_once_with()
+        assert caller._stop_event.is_set()

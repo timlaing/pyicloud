@@ -114,16 +114,18 @@ class MonitoringThreadManager:
         """Start the monitor; the caller holds ``_thread_lock``."""
         if self._thread is not None and not self._thread.stopped():
             return
-        # A callback may stop its own monitor without an external join. Retain
-        # only threads that still need to finish before starting a replacement.
-        with self._stopping_lock:
-            self._stopping = {thread for thread in self._stopping if thread.is_alive()}
+        self._prune_stopped()
         self._thread = MonitoringThread(
             interval=interval,
             callback=self._callback,
             locate=self._locate,
         )
         self._thread.start()
+
+    def _prune_stopped(self) -> None:
+        """Release detached monitors only after their callbacks have finished."""
+        with self._stopping_lock:
+            self._stopping = {thread for thread in self._stopping if thread.is_alive()}
 
     def pause(self) -> None:
         """Stop and join the monitor for an internal refresh.
@@ -179,6 +181,7 @@ class MonitoringThreadManager:
             # could otherwise wait on each other.
             for item in stopping:
                 item.request_stop()
+            self._prune_stopped()
             return
         # Join outside both locks so the monitor callback can still take them.
         while stopping:
@@ -195,15 +198,12 @@ class MonitoringThreadManager:
             return True
 
         with self._thread_lock:
+            self._prune_stopped()
             return self._thread is None or self._thread.stopped()
 
     def is_running(self) -> bool:
         """Check if the monitor thread is currently running."""
-        if self._interval is None:
-            return False
-
-        with self._thread_lock:
-            return self._thread is not None and not self._thread.stopped()
+        return not self.stopped()
 
     @property
     def interval(self) -> float | None:
