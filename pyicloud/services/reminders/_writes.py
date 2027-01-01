@@ -1353,6 +1353,90 @@ class RemindersWriteAPI:
             ),
         }
 
+    @staticmethod
+    def _plan_new_date_alarm(
+        reminder: Reminder,
+        date_alarms: Sequence[AlarmWithTrigger],
+        *,
+        ensure_alarm: bool,
+        timed: bool,
+    ) -> tuple[tuple[str, datetime] | None, str | None]:
+        """Plan an opt-in date alarm and any time zone to persist with it."""
+        # Ordinary updates leave floating UTC due dates alone. When creating
+        # an alarm, persist the same zone used to encode its date components.
+        filled_zone = _filled_time_zone(reminder)
+        if not (ensure_alarm and timed and not date_alarms):
+            return None, filled_zone
+        new_alarm_time = reminder_date_alarm_time(reminder)
+        new_alarm = (str(uuid.uuid4()).upper(), new_alarm_time)
+        if not reminder.time_zone:
+            filled_zone = cast(ZoneInfo, new_alarm_time.tzinfo).key
+        return new_alarm, filled_zone
+
+    @staticmethod
+    def _updated_alarm_ids(
+        reminder: Reminder,
+        date_alarms: Sequence[AlarmWithTrigger],
+        new_alarm: tuple[str, datetime] | None,
+        alarm_time: datetime | None,
+    ) -> list[str] | None:
+        """Return updated ``AlarmIDs`` when alarms are added or removed."""
+        if new_alarm is not None:
+            alarm_ids = [_as_raw_id(x, "Alarm") for x in reminder.alarm_ids]
+            alarm_ids.append(new_alarm[0])
+            return alarm_ids
+        if date_alarms and alarm_time is None:
+            dropped = {_as_raw_id(pair.alarm.id, "Alarm") for pair in date_alarms}
+            return [
+                raw_id
+                for raw_id in (_as_raw_id(x, "Alarm") for x in reminder.alarm_ids)
+                if raw_id not in dropped
+            ]
+        return None
+
+    def _submit_reminder_update(
+        self,
+        reminder: Reminder,
+        reminder_record_name: str,
+        fields: dict[str, Any],
+        date_alarms: Sequence[AlarmWithTrigger],
+        *,
+        alarm_time: datetime | None,
+        new_alarm: tuple[str, datetime] | None,
+        nonce: float,
+    ) -> None:
+        """Submit a reminder update with any associated date-alarm writes."""
+        if date_alarms:
+            self._update_with_date_alarms(
+                reminder,
+                fields,
+                date_alarms,
+                alarm_time=alarm_time,
+                nonce=nonce,
+            )
+        elif new_alarm is not None:
+            alarm_uuid, new_alarm_time = new_alarm
+            self._submit_reminder_update_with_alarms(
+                reminder,
+                fields,
+                self._date_alarm_operations(
+                    reminder_record_name=reminder_record_name,
+                    alarm_uuid=alarm_uuid,
+                    trigger_uuid=str(uuid.uuid4()).upper(),
+                    alarm_time=new_alarm_time,
+                    nonce=nonce,
+                ),
+            )
+        else:
+            self._submit_single_record_update(
+                operation_name="Update reminder",
+                record_name=reminder_record_name,
+                record_type="Reminder",
+                record_change_tag=reminder.record_change_tag,
+                fields=fields,
+                model_obj=reminder,
+            )
+
     def update(
         self,
         reminder: Reminder,
@@ -1375,16 +1459,10 @@ class RemindersWriteAPI:
                 "Reminder text could not be decoded; refusing to overwrite it"
             )
 
-        # Ordinary updates leave floating UTC due dates alone. When creating
-        # an alarm, persist the same zone used to encode its date components.
-        filled_zone = _filled_time_zone(reminder)
         timed = reminder.due_date is not None and not reminder.all_day
-        new_alarm: tuple[str, datetime] | None = None
-        if ensure_alarm and timed and not date_alarms:
-            new_alarm_time = reminder_date_alarm_time(reminder)
-            new_alarm = (str(uuid.uuid4()).upper(), new_alarm_time)
-            if not reminder.time_zone:
-                filled_zone = cast(ZoneInfo, new_alarm_time.tzinfo).key
+        new_alarm, filled_zone = self._plan_new_date_alarm(
+            reminder, date_alarms, ensure_alarm=ensure_alarm, timed=timed
+        )
 
         reminder_record_name = self._reminder_record_name(reminder.id)
         current_fields = self._lookup_current_fields(reminder_record_name)
@@ -1426,17 +1504,9 @@ class RemindersWriteAPI:
             if date_alarms and timed
             else None
         )
-        alarm_ids: list[str] | None = None
-        if new_alarm is not None:
-            alarm_ids = [_as_raw_id(x, "Alarm") for x in reminder.alarm_ids]
-            alarm_ids.append(new_alarm[0])
-        elif date_alarms and alarm_time is None:
-            dropped = {_as_raw_id(pair.alarm.id, "Alarm") for pair in date_alarms}
-            alarm_ids = [
-                raw_id
-                for raw_id in (_as_raw_id(x, "Alarm") for x in reminder.alarm_ids)
-                if raw_id not in dropped
-            ]
+        alarm_ids = self._updated_alarm_ids(
+            reminder, date_alarms, new_alarm, alarm_time
+        )
         if alarm_ids is not None:
             fields["AlarmIDs"] = {"type": "STRING_LIST", "value": alarm_ids}
             fields_mod.append("alarmIDs")
@@ -1448,36 +1518,15 @@ class RemindersWriteAPI:
         )
         fields["ResolutionTokenMap"] = {"type": "STRING", "value": token_map}
 
-        if date_alarms:
-            self._update_with_date_alarms(
-                reminder,
-                fields,
-                date_alarms,
-                alarm_time=alarm_time,
-                nonce=_due_date_nonce(token_map),
-            )
-        elif new_alarm is not None:
-            alarm_uuid, new_alarm_time = new_alarm
-            self._submit_reminder_update_with_alarms(
-                reminder,
-                fields,
-                self._date_alarm_operations(
-                    reminder_record_name=reminder_record_name,
-                    alarm_uuid=alarm_uuid,
-                    trigger_uuid=str(uuid.uuid4()).upper(),
-                    alarm_time=new_alarm_time,
-                    nonce=_due_date_nonce(token_map),
-                ),
-            )
-        else:
-            self._submit_single_record_update(
-                operation_name="Update reminder",
-                record_name=reminder_record_name,
-                record_type="Reminder",
-                record_change_tag=reminder.record_change_tag,
-                fields=fields,
-                model_obj=reminder,
-            )
+        self._submit_reminder_update(
+            reminder,
+            reminder_record_name,
+            fields,
+            date_alarms,
+            alarm_time=alarm_time,
+            new_alarm=new_alarm,
+            nonce=_due_date_nonce(token_map),
+        )
         if alarm_ids is not None:
             reminder.alarm_ids = alarm_ids
         if filled_zone is not None:
