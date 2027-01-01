@@ -73,9 +73,10 @@ def _record(
     tag: str | None = "foo-old",
     is_group: bool = False,
     deleted: bool = False,
+    share: dict[str, object] | None = None,
     token_map: str | int = json.dumps({"map": PRIOR_TOKENS, "meta": "foo"}),
 ) -> CKRecord:
-    return CKRecord.model_validate({
+    payload: dict[str, object] = {
         "recordName": name,
         "recordType": record_type,
         "recordChangeTag": tag,
@@ -89,7 +90,10 @@ def _record(
             "Deleted": _wire_field(int(deleted)),
             "ResolutionTokenMap": _wire_field(token_map),
         },
-    })
+    }
+    if share is not None:
+        payload["share"] = share
+    return CKRecord.model_validate(payload)
 
 
 def _ack(*, operations: list[CKModifyOperation], zone_id: object) -> CKModifyResponse:
@@ -361,6 +365,18 @@ def _action(service: RemindersService, action: str) -> CallableListWrite:
     if action == "update":
         return lambda target: service.update_list(target, title="foo-renamed")
     return service.delete_list
+
+
+@pytest.mark.parametrize("action", ["update", "delete"])
+def test_reject_owner_shared_private_list(action: str) -> None:
+    """Owner-shared lists in the private database carry share metadata and fail."""
+    owner_shared = _record(share={"recordName": "cloudkit.share/foo"})
+    target = RemindersList(id=LIST_ID, title="foo", scope="private")
+    service, raw = _service(owner_shared)
+    write = _action(service, action)
+    with pytest.raises(ValueError, match=f"Cannot {action} a shared list"):
+        write(target)
+    raw.modify.assert_not_called()
 
 
 @pytest.mark.parametrize("action", ["update", "delete"])

@@ -153,7 +153,7 @@ def list_edit_fields(
 
 
 def _lookup_list(
-    raw: CloudKitRemindersClient, record_name: str, zone: CKZoneIDReq
+    raw: CloudKitRemindersClient, record_name: str, zone: CKZoneIDReq, action: str
 ) -> CKRecord:
     response = raw.lookup(record_names=[record_name], zone_id=zone)
     _raise_record_errors(
@@ -170,6 +170,8 @@ def _lookup_list(
             and item.recordName == record_name
             and item.recordType == "List"
         ):
+            if item.share is not None:
+                raise ValueError(f"Cannot {action} a shared list")
             if item.fields.get_value("IsGroup"):
                 raise ValueError("Cannot mutate a list group")
             return item
@@ -301,7 +303,7 @@ class RemindersListAPI:
             zoneType="REGULAR_CUSTOM_ZONE",
         )
         return zone, _lookup_list(
-            self._get_raw(), _as_record_name(target.id, "List"), zone
+            self._get_raw(), _as_record_name(target.id, "List"), zone, action
         )
 
     def _conditional_update(
