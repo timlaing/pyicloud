@@ -245,6 +245,7 @@ def _render_photo_sync_result(
                 ("Skipped", payload["skipped_count"]),
                 ("Deleted", payload["deleted_count"]),
                 ("Listed", payload["listed_count"]),
+                ("Exported", payload.get("exported_count", 0)),
             ],
         )
     )

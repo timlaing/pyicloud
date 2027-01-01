@@ -171,8 +171,7 @@ Invalid combinations are rejected before authentication or state access.
   authorize cleanup. Cleanup checks every tracked resource of an asset before
   moving any of them. A missing, changed, archived, edited, linked or unverified
   member protects the entire group, including both halves of a Live Photo.
-  Adjacent XMP files also protect the group because their local ownership is
-  not tracked yet. Cleanup stages the whole verified group in a private
+  Adjacent XMP files also protect the group; sidecar removal is not automated. Cleanup stages the whole verified group in a private
   directory under `.pyicloud-state/cleanup-pending` and verifies it again
   before removing the manifest claims and permanently deleting the staged
   files. An ordinary move failure restores detached files without replacing
@@ -183,11 +182,12 @@ Invalid combinations are rejected before authentication or state access.
   transaction; do not delete the pending directory to bypass this safeguard.
   Older interrupted versions may have left `.pyicloud-quarantine-*` files in
   the original directory. Preserve those files until inspected as well.
-- Existing files are never replaced during sync. Modified or conflicting
+- Existing media files are never replaced during sync. Modified or conflicting
   files are preserved and new copies receive alternate names. Existing XMP
-  sidecars are also preserved. With `--xmp-sidecar`, remote retention requires
-  a regular sidecar matching the current XML export byte for byte. Edited or
-  stale sidecars and unreadable source metadata block deletion (`unverified-xmp`). Back up your edits and move
+  sidecars are preserved unless they are unchanged, verified owned exports.
+  With `--xmp-sidecar`, remote retention requires a regular sidecar matching
+  the current XML export byte for byte. Unresolved stale or edited sidecars
+  and unreadable source metadata block deletion (`unverified-xmp`). Back up your edits and move
   the sidecar aside to allow regeneration on the next run. EXIF edits are
   staged before publication. A failed sidecar write leaves the media and
   manifest in place so a later run can retry the metadata without duplicating
@@ -219,6 +219,28 @@ Do not modify, move or remove archive files while retention is running. An
 independent backup and verification of the full library are still essential.
 The client cannot guarantee server-side deletion semantics or atomicity across
 a local filesystem and iCloud.
+
+### Metadata sidecar refresh
+
+Sync reports metadata separately from downloaded media. A newly generated sidecar
+is exported, an equal file is current, and a missing or outdated owned sidecar
+is created or refreshed. Preview reports the proposed metadata work without
+writing files. An outdated sidecar is replaced only if its recorded account,
+zone, asset, rendition, path, byte digest and exact file identity still match.
+Older untracked exports and locally edited or replaced files are never adopted
+or overwritten merely because their names match. Missing or unreadable source
+metadata and conflicting local sidecars leave sync incomplete, prevent the
+affected asset from counting towards `--until-found`, and do not authorize
+remote deletion. Refresh never widens the original file's permissions.
+
+A refresh uses the destination's journalled file move and exclusive publication.
+If interrupted in an uncertain state, inspect the pending receipt before retrying;
+the writer lock refuses further sync until reconciliation. Filesystems without
+hard links may create new sidecars but cannot refresh an existing one safely.
+An uncertain exclusive creation leaves the unclaimed file for inspection.
+Adjacent sidecars still protect the entire asset group from automatic local cleanup.
+The `exported_count` counts newly created and refreshed metadata files;
+current and conflicting sidecars appear as skipped items, independently of media.
 
 ## Migrating from `icloud_photos_downloader`
 

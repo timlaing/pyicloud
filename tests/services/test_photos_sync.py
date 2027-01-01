@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import struct
 import tempfile
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -32,6 +33,7 @@ from pyicloud.services.photos import (
 )
 from pyicloud.services.photos import materialize as materialize_module
 from pyicloud.services.photos import sync as sync_module
+from pyicloud.services.photos._xmp_export import XmpExporter, XmpOutcome, xmp_scope
 from pyicloud.services.photos.state import (
     MemoryPhotoSyncState,
     SQLitePhotoSyncState,
@@ -105,6 +107,7 @@ class DummyLibrary:
         self.all = album
         self.albums = DummyAlbumContainer([album])
         self._cursor = cursor
+        self.zone_id = {"zoneName": "PrimarySync", "ownerRecordName": "test-owner"}
 
     def sync_cursor(self) -> str:
         """Return the library's sync cursor."""
@@ -1069,42 +1072,6 @@ def test_jpeg_has_exif_datetime_reads_big_endian_ifd_offsets() -> None:
     jpeg_bytes = b"\xff\xd8" + segment + b"\xff\xd9"
 
     assert materialize_module._jpeg_has_exif_datetime(jpeg_bytes) is True
-
-
-def test_apply_local_metadata_skips_mutations_for_preview_modes() -> None:
-    """Dry-run and filename-only previews must not mutate existing local files."""
-
-    asset = DummyAsset("asset-preview", "photo.jpg")
-    for options in (
-        PhotoSyncOptions(
-            directory=Path("/tmp"),
-            dry_run=True,
-            set_exif_datetime=True,
-            xmp_sidecar=True,
-        ),
-        PhotoSyncOptions(
-            directory=Path("/tmp"),
-            only_print_filenames=True,
-            set_exif_datetime=True,
-            xmp_sidecar=True,
-        ),
-    ):
-        with (
-            patch(
-                "pyicloud.services.photos.sync.set_exif_datetime_if_missing"
-            ) as set_exif,
-            patch("pyicloud.services.photos.sync.write_xmp_sidecar") as xmp,
-        ):
-            sync_module._apply_local_metadata(
-                asset=asset,
-                _resource=asset.resources["original"],
-                resource_key="original",
-                target_path=Path("/tmp/photo.jpg"),
-                options=options,
-            )
-
-        set_exif.assert_not_called()
-        xmp.assert_not_called()
 
 
 def test_run_photo_sync_keep_icloud_recent_days_deletes_old_remote_assets() -> None:
@@ -2203,7 +2170,8 @@ def test_sidecar_failure_does_not_repeat_media_download() -> None:
     with _review_temp() as destination:
         asset = DummyAsset("a", "a.jpg")
         with patch(
-            "pyicloud.services.photos.sync.write_xmp_sidecar", side_effect=OSError
+            "pyicloud.services.photos._xmp_export.XmpExporter.export",
+            side_effect=OSError,
         ):
             result = _sync_case(
                 destination, [asset], xmp_sidecar=True, keep_icloud_recent_days=0
@@ -2437,7 +2405,7 @@ def test_invalid_generated_xmp_blocks_retention() -> None:
         result = _sync_case(
             folder, [asset], xmp_sidecar=True, keep_icloud_recent_days=0
         )
-        assert b"a\x01b" in (folder / "a.jpg.xmp").read_bytes()
+        assert not (folder / "a.jpg.xmp").exists()
         assert not asset.deleted
         assert any(item.reason == "unverified-xmp" for item in result.items)
 
@@ -2868,3 +2836,221 @@ def test_cleanup_group_uncertain_commit_preserves_receipt(fail_at: str) -> None:
         assert len(list(pending.glob("*/receipt.json"))) == 1
         with pytest.raises(PhotosServiceException, match="manual recovery"):
             _sync_case(folder, [], "3", auto_delete=True)
+
+
+def test_owned_xmp_refresh_and_early_stop() -> None:
+    """Preview is read-only and a refreshed sidecar cannot stop an asset scan."""
+    with _review_temp() as folder:
+        first = DummyAsset("a", "a.jpg")
+        second = DummyAsset("b", "b.jpg")
+        result = _sync_case(folder, [first], xmp_sidecar=True)
+        assert result.exported_count == 1
+        sidecar = folder / "a.jpg.xmp"
+        old = sidecar.read_bytes()
+        first._asset_record = {"fields": {"assetDate": {"value": 1000}}}
+        preview = _sync_case(folder, [first], "2", xmp_sidecar=True, dry_run=True)
+        assert any(item.reason == "would-refresh-xmp" for item in preview.items)
+        assert sidecar.read_bytes() == old
+        result = _sync_case(
+            folder, [first, second], "2", xmp_sidecar=True, until_found=1
+        )
+        assert result.downloaded_count == 1 and result.exported_count == 2
+        assert any(item.reason == "xmp-refreshed" for item in result.items)
+        assert sidecar.read_bytes() != old
+        assert first.downloaded_versions == ["original"]
+        assert (folder / "b.jpg").exists()
+        assert _sync_case(folder, [first], "3", xmp_sidecar=True).exported_count == 0
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["changed", "replaced", "untracked", "hard-link", "other-owner", "unreadable"],
+)
+def test_xmp_refresh_protects_unverified_sidecars(kind: str) -> None:
+    """Only our unchanged, exact file in the same scope may be refreshed."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        sidecar = folder / "a.jpg.xmp"
+        service = DummyService(DummyAlbum("All Photos", [asset]), cursor="1")
+        if kind == "untracked":
+            sidecar.write_bytes(b"legacy")
+        else:
+            run_photo_sync(service, PhotoSyncOptions(folder, xmp_sidecar=True))
+        before = sidecar.read_bytes()
+        if kind == "changed":
+            sidecar.write_bytes(b"local edit")
+        elif kind == "replaced":
+            sidecar.unlink()
+            sidecar.write_bytes(before)
+        elif kind == "hard-link":
+            os.link(sidecar, folder / "alias")
+        elif kind == "other-owner":
+            service.libraries["root"].zone_id["ownerRecordName"] = "different"
+        before = sidecar.read_bytes()
+        asset._asset_record = {"fields": {"assetDate": {"value": 1000}}}
+        if kind == "unreadable":
+            asset._asset_record["recordName"] = "a"
+            asset._asset_record["fields"]["captionEnc"] = {"value": b"\xff"}
+        result = run_photo_sync(service, PhotoSyncOptions(folder, xmp_sidecar=True))
+        assert not result.exported_count
+        assert sidecar.read_bytes() == before
+        with create_photo_sync_state(Path(result.state_path)) as state:
+            assert state.get_sync_cursor() is None
+        assert any(
+            item.reason in {"xmp-conflict", "missing-metadata"} for item in result.items
+        )
+
+
+def test_xmp_refresh_racing_publication_retains_old_file() -> None:
+    """Never overwrite a competing arrival or purge the original on uncertainty."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(folder, [asset], xmp_sidecar=True)
+        sidecar = folder / "a.jpg.xmp"
+        before = sidecar.read_bytes()
+        asset._asset_record = {"fields": {"assetDate": {"value": 1000}}}
+        real_link = os.link
+
+        def racing_link(source: Any, target: Any, **kwargs: Any) -> None:
+            if Path(target) == sidecar.resolve():
+                Path(target).write_bytes(b"competing arrival")
+                raise FileExistsError
+            real_link(source, target, **kwargs)
+
+        with (
+            patch(
+                "pyicloud.services.photos._xmp_export.os.link", side_effect=racing_link
+            ),
+            pytest.raises(PhotosServiceException, match="uncertain"),
+        ):
+            _sync_case(folder, [asset], "2", xmp_sidecar=True)
+        assert sidecar.read_bytes() == b"competing arrival"
+        pending = folder / ".pyicloud-state" / "cleanup-pending"
+        assert any(path.read_bytes() == before for path in pending.glob("*/media-0"))
+        with pytest.raises(PhotosServiceException):
+            _sync_case(folder, [asset], "3", xmp_sidecar=True)
+
+
+def test_xmp_export_scope_and_adjusted_orientation() -> None:
+    """An unidentified account or shared zone cannot claim sidecar ownership."""
+
+    assert xmp_scope(None, SimpleNamespace()) is None
+    assert (
+        xmp_scope(
+            "account",
+            SimpleNamespace(scope="shared-library", zone_id={"zoneName": "shared"}),
+        )
+        is None
+    )
+    with (
+        _review_temp() as folder,
+        create_photo_sync_state(folder / "claims.sqlite3") as registry,
+    ):
+        exporter = XmpExporter(folder, registry, None, sync_module._safe_target_path)
+        path = folder.resolve() / "a.jpg"
+        record = {"fields": {"assetDate": {"value": 0}}}
+        assert (
+            exporter.export(path, "a", "adjusted", record, preview=True)
+            == XmpOutcome.WOULD_CREATE
+        )
+        assert (
+            exporter.export(path, "a", "adjusted", record, preview=False)
+            == XmpOutcome.CREATED
+        )
+        assert not list(registry.iter_resources())
+        assert (
+            exporter.export(path, "a", "adjusted", record, preview=False)
+            == XmpOutcome.CURRENT
+        )
+        record["fields"]["assetDate"]["value"] = 1000
+        assert (
+            exporter.export(path, "a", "adjusted", record, preview=False)
+            == XmpOutcome.CONFLICT
+        )
+
+
+def test_xmp_refresh_rollback_and_unavailable_hard_links() -> None:
+    """Do not detach an old file without hard-link support or after a failed move."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(folder, [asset], xmp_sidecar=True)
+        sidecar = folder / "a.jpg.xmp"
+        before = sidecar.read_bytes()
+        asset._asset_record = {"fields": {"assetDate": {"value": 1000}}}
+        with patch(
+            "pyicloud.services.photos._xmp_export.os.link",
+            side_effect=_reject_hard_link,
+        ):
+            result = _sync_case(folder, [asset], "2", xmp_sidecar=True)
+            assert any(item.reason == "local-metadata-failed" for item in result.items)
+        assert sidecar.read_bytes() == before
+        with patch(
+            "pyicloud.services.photos._cleanup_group.os.replace", side_effect=OSError
+        ):
+            result = _sync_case(folder, [asset], "3", xmp_sidecar=True)
+            assert any(item.reason == "xmp-conflict" for item in result.items)
+        assert sidecar.read_bytes() == before
+        assert _sync_case(folder, [asset], "4", xmp_sidecar=True).exported_count == 1
+
+
+def test_xmp_new_sidecar_redirect_and_publication_identity() -> None:
+    """A redirected or replaced file is not a successful export."""
+
+    with (
+        _review_temp() as folder,
+        create_photo_sync_state(folder / "claims.sqlite3") as registry,
+    ):
+        path = folder.resolve() / "a.jpg"
+        exporter = XmpExporter(folder, registry, "scope", sync_module._safe_target_path)
+        record = {"fields": {"assetDate": {"value": 0}}}
+        sidecar = folder / "a.jpg.xmp"
+        sidecar.symlink_to(folder / "outside")
+        assert (
+            exporter.export(path, "a", "original", record, preview=False)
+            == XmpOutcome.CONFLICT
+        )
+        sidecar.unlink()
+        with (
+            patch(
+                "pyicloud.services.photos._xmp_export._fingerprint", return_value=None
+            ),
+            pytest.raises(OSError, match="metadata changed"),
+        ):
+            exporter.export(path, "a", "original", record, preview=False)
+        assert sidecar.exists() and not list(registry.iter_resources())
+
+
+def test_xmp_refresh_does_not_widen_permissions() -> None:
+    """A later permissive umask cannot expose a previously private sidecar."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        before = os.umask(0o077)
+        try:
+            _sync_case(folder, [asset], xmp_sidecar=True)
+            sidecar = folder / "a.jpg.xmp"
+            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+            os.umask(0o022)
+            asset._asset_record = {"fields": {"assetDate": {"value": 1000}}}
+            result = _sync_case(folder, [asset], "2", xmp_sidecar=True)
+            assert result.exported_count == 1
+            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+        finally:
+            os.umask(before)
+
+
+def test_xmp_preview_reserves_sidecar_paths() -> None:
+    """Preview and publication must not allocate a sidecar name to later media."""
+    with _review_temp() as folder:
+        assets = [DummyAsset("a", "a.jpg"), DummyAsset("b", "a.jpg.xmp")]
+        preview = _sync_case(folder, assets, xmp_sidecar=True, dry_run=True)
+        assert not list(folder.iterdir())
+        names = [item.path for item in preview.items if item.action == "listed"]
+        assert len(names) == len(set(names))
+        result = _sync_case(folder, assets, xmp_sidecar=True)
+        actual = [
+            item.path
+            for item in result.items
+            if item.action in {"downloaded", "exported"}
+        ]
+        assert actual == names
+        assert (folder / "a.jpg.xmp").read_bytes() != b"b:original"

@@ -19,6 +19,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Refresh verified Photos metadata sidecars without overwriting local edits, and report incomplete metadata exports.
+
 - Preserve whole Photos asset groups during local cleanup and keep a durable receipt for interrupted moves.
 
 - Reject incompatible Photos cleanup options before authentication instead of silently disabling deletion. Use dry runs to preview removals.
