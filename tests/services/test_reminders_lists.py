@@ -263,10 +263,11 @@ def test_invalid_colors(color: str) -> None:
 def test_create_requires_string_title_and_sorting_style() -> None:
     """Untyped callers cannot omit a required field by passing None."""
     service, raw = _service()
+    missing = cast(str, None)
     with pytest.raises(ValueError, match="title"):
-        service.create_list(cast(str, None))
+        service.create_list(missing)
     with pytest.raises(ValueError, match="sorting style"):
-        service.create_list("foo", sorting_style=cast(str, None))
+        service.create_list("foo", sorting_style=missing)
     raw.modify.assert_not_called()
 
 
@@ -353,10 +354,12 @@ def test_refuse_shared_and_local_groups(action: str) -> None:
     """Do not send writes or lookups for known shared lists or local groups."""
     service, raw = _service()
     write = _action(service, action)
+    shared_list = RemindersList(id=LIST_ID, title="foo", scope="shared")
+    group_list = RemindersList(id=LIST_ID, title="foo", is_group=True)
     with pytest.raises(ValueError, match=f"Cannot {action} a shared list"):
-        write(RemindersList(id=LIST_ID, title="foo", scope="shared"))
+        write(shared_list)
     with pytest.raises(ValueError, match="list group"):
-        write(RemindersList(id=LIST_ID, title="foo", is_group=True))
+        write(group_list)
     raw.lookup.assert_not_called()
     raw.modify.assert_not_called()
 
@@ -404,8 +407,10 @@ def test_reject_unsuitable_server_records(
 ) -> None:
     """Check live server state, including lookup errors and missing tags."""
     service, raw = _service(record)
+    write = _action(service, action)
+    target = RemindersList(id=LIST_ID, title="foo")
     with pytest.raises(error, match=message):
-        _action(service, action)(RemindersList(id=LIST_ID, title="foo"))
+        write(target)
     raw.lookup.assert_called_once()
     raw.modify.assert_not_called()
 
