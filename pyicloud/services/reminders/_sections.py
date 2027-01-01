@@ -19,6 +19,7 @@ import uuid
 from pyicloud.common.cloudkit import (
     CKModifyOperation,
     CKRecord,
+    CKTombstoneRecord,
     CKWriteParent,
     CKWriteRecord,
     CKZoneChangesZoneReq,
@@ -68,7 +69,7 @@ def _has_asset_counter(token_map: str | None) -> bool:
         return False
     try:
         document: object = json.loads(token_map)
-    except ValueError:
+    except (ValueError, TypeError):
         return False
     if not isinstance(document, dict):
         return False
@@ -94,19 +95,25 @@ def _member_guard(record: CKRecord) -> CKModifyOperation:
 def _assignment_batches(
     changes: Mapping[str, str | None],
 ) -> Iterable[tuple[dict[str, str | None], set[str]]]:
-    """Group assignments and their guards, reserving one operation for the list."""
+    """Group assignments and their guards, bounding both batch size and ops."""
     batch: dict[str, str | None] = {}
     filed: set[str] = set()
     for member, group in changes.items():
-        if group is not None:
-            names = {
+        names = (
+            {
                 _as_record_name(member, "Reminder"),
                 _as_record_name(group, "ListSection"),
             }
-            if 1 + len(filed) + len(names - filed) > _LOOKUP_BATCH:
-                yield batch, filed
-                batch, filed = {}, set()
-            filed.update(names)
+            if group is not None
+            else set()
+        )
+        if (
+            len(batch) >= _LOOKUP_BATCH
+            or 1 + len(filed) + len(names - filed) > _LOOKUP_BATCH
+        ):
+            yield batch, filed
+            batch, filed = {}, set()
+        filed.update(names)
         batch[member] = group
     if batch:
         yield batch, filed
@@ -159,17 +166,23 @@ class RemindersSectionsAPI:
         list_record_name: str,
     ) -> None:
         """Apply one change-feed entry to the sections found so far."""
-        name = getattr(record, "recordName", None)
-        if not isinstance(name, str):
+        if isinstance(record, CKTombstoneRecord):
+            record_type: object = getattr(record, "recordType", None)
+            if record_type is None or record_type == "ListSection":
+                found.pop(record.recordName, None)
             return
-        found.pop(name, None)
         if not isinstance(record, CKRecord) or record.recordType != "ListSection":
             return
+        name = record.recordName
         fields = record.fields
         parent = fields.get_value("List")
-        if parent is None or parent.recordName != list_record_name:
-            return
-        if fields.get_value("Deleted"):
+        if (
+            record.deleted
+            or fields.get_value("Deleted")
+            or parent is None
+            or parent.recordName != list_record_name
+        ):
+            found.pop(name, None)
             return
         canonical = fields.get_value("CanonicalName")
         created = fields.get_value("CreationDate")

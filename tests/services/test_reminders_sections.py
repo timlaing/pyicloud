@@ -6,7 +6,7 @@ from collections.abc import Callable
 import hashlib
 import json
 import logging
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -17,12 +17,14 @@ from pyicloud.common.cloudkit import (
     CKModifyOperation,
     CKModifyResponse,
     CKRecord,
+    CKTombstoneRecord,
     CKZoneChangesResponse,
     CKZoneChangesZone,
     CKZoneID,
 )
 from pyicloud.common.cloudkit.models import CKAssetToken
 from pyicloud.services.reminders import RemindersService
+from pyicloud.services.reminders._sections import _has_asset_counter
 from pyicloud.services.reminders._writes import RemindersWriteAPI
 from pyicloud.services.reminders.exceptions import RemindersApiError
 from pyicloud.services.reminders.models import RemindersList
@@ -50,7 +52,9 @@ def section_record(name: str, list_id: str = "List/L1", **extra: int) -> CKRecor
     })
 
 
-def page(records: list[CKRecord], more: bool = False) -> CKZoneChangesResponse:
+def page(
+    records: list[CKRecord | CKTombstoneRecord], more: bool = False
+) -> CKZoneChangesResponse:
     """Build one change-feed page."""
     return CKZoneChangesResponse(
         zones=[
@@ -220,6 +224,64 @@ def test_sections_by_id_across_lookup_batches(
     assert [section.id for section in found] == names[::-1]
 
 
+def test_sections_ignore_unexpected_record_types_with_same_name(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """Non-ListSection entries with a colliding name do not evict a valid section."""
+    raw.changes.side_effect = [
+        page([section_record("foo")], more=True),
+        page([
+            CKRecord(
+                recordType="Reminder",
+                recordName="ListSection/foo",
+            ),
+            CKTombstoneRecord.model_validate({
+                "recordName": "ListSection/foo",
+                "deleted": True,
+                "recordType": "Reminder",
+            }),
+        ]),
+    ]
+    assert [section.name for section in service.sections(LIST)] == ["foo"]
+
+
+@pytest.mark.parametrize(
+    "evictor",
+    [
+        section_record("foo", deleted=1),
+        CKRecord.model_validate({
+            "recordType": "ListSection",
+            "recordName": "ListSection/foo",
+            "deleted": True,
+            "fields": {
+                "List": {
+                    "type": "REFERENCE",
+                    "value": {"recordName": "List/L1", "action": "VALIDATE"},
+                }
+            },
+        }),
+        section_record("foo", list_id="List/L2"),
+        CKTombstoneRecord(recordName="ListSection/foo", deleted=True),
+        CKTombstoneRecord.model_validate({
+            "recordName": "ListSection/foo",
+            "deleted": True,
+            "recordType": "ListSection",
+        }),
+    ],
+)
+def test_sections_evict_deleted_moved_and_tombstoned_sections(
+    service: RemindersService,
+    raw: MagicMock,
+    evictor: CKRecord | CKTombstoneRecord,
+) -> None:
+    """Later-page deletions, moves, and tombstones evict collected sections."""
+    raw.changes.side_effect = [
+        page([section_record("foo")], more=True),
+        page([evictor]),
+    ]
+    assert not service.sections(LIST)
+
+
 def test_memberships_are_keyed_by_record_name(service: RemindersService) -> None:
     """Membership IDs come back with their record prefixes."""
     assert service.section_memberships(LIST) == {"Reminder/R1": "ListSection/S1"}
@@ -317,6 +379,41 @@ def test_assign_batches_within_modify_limit(
         assert "Reminder/foo" not in names
     assert raw.download_asset_bytes.call_count == len(operation_counts)
     assert uploaded(raw) == assignments
+
+
+def test_assign_batches_removal_only_over_limit(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """Removal-only requests split at _LOOKUP_BATCH and write across batches."""
+    removals = {f"foo{i:03d}": None for i in range(205)}
+    committed = json.dumps({
+        "minimumSupportedVersion": 20230430,
+        "memberships": [
+            {"memberID": member, "groupID": "S1", "modifiedOn": 1.0}
+            for member in removals
+        ],
+    }).encode()
+
+    def commit(**_: object) -> CKModifyResponse:
+        nonlocal committed
+        committed = raw.upload_asset.call_args.kwargs["data"]
+        return CKModifyResponse(records=[])
+
+    raw.download_asset_bytes.side_effect = lambda _: committed
+    raw.modify.side_effect = commit
+
+    service.assign_sections(LIST, removals)
+
+    assert raw.modify.call_count == 2
+    assert raw.download_asset_bytes.call_count == 2
+    assert [
+        len(json.loads(call.kwargs["data"])["memberships"])
+        for call in raw.upload_asset.call_args_list
+    ] == [5, 0]
+    for request in (call.kwargs for call in raw.modify.call_args_list):
+        assert request["atomic"] is True
+        assert [op.record.recordName for op in request["operations"]] == [LIST.id]
+    assert not uploaded(raw)
 
 
 @pytest.mark.parametrize("missing", ["Reminder/foo198", "ListSection/S3"])
@@ -616,6 +713,12 @@ def test_assign_recovers_from_malformed_token_map(
     checksum = "membershipsOfRemindersInSectionsChecksum"
     assert set(tokens) == {checksum}
     assert tokens[checksum]["counter"] == 1
+
+
+@pytest.mark.parametrize("token_map", [123, ["foo"]])
+def test_has_asset_counter_rejects_non_string(token_map: object) -> None:
+    """Non-string token maps fall back to False instead of raising TypeError."""
+    assert _has_asset_counter(cast(Any, token_map)) is False
 
 
 def test_sections_carry_the_list_route(
