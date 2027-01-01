@@ -49,19 +49,45 @@ _LIST_DISCOVERY_PAGE_SIZE = 200
 
 
 def _is_reminder_tombstone(rec: CKTombstoneRecord | CKRecord) -> bool:
-    # CloudKit usually leaves out recordType, even on a mixed-record feed.
-    if "/" in rec.recordName and not rec.recordName.startswith("Reminder/"):
-        return False
     record_type = (
         rec.recordType
         if isinstance(rec, CKRecord)
         else (rec.model_extra or {}).get("recordType")
     )
-    return not isinstance(record_type, str) or record_type == "Reminder"
+    if isinstance(record_type, str):
+        return record_type == "Reminder"
+    # CloudKit usually leaves out recordType, even on a mixed-record feed.
+    return "/" not in rec.recordName or rec.recordName.startswith("Reminder/")
 
 
 def _tombstone_change(record_name: str) -> ReminderChangeEvent:
     return ReminderChangeEvent(type="deleted", reminder_id=record_name, reminder=None)
+
+
+def _validate_max_changes(max_changes: int | None) -> None:
+    if max_changes is not None and (
+        isinstance(max_changes, bool)
+        or not isinstance(max_changes, int)
+        or max_changes < 1
+    ):
+        raise ValueError("max_changes must be a positive integer")
+
+
+def _record_sync_change(
+    change: ReminderChangeEvent | Hashtag | None,
+    *,
+    changes: list[ReminderChangeEvent],
+    hashtags: dict[str, Hashtag],
+    max_changes: int | None,
+) -> None:
+    if isinstance(change, Hashtag):
+        hashtags[change.id] = change
+        return
+    if change is None:
+        return
+    if max_changes is not None and len(changes) >= max_changes:
+        raise ValueError(f"Reminder changes exceed max_changes={max_changes}")
+    changes.append(change)
 
 
 @dataclass
@@ -406,33 +432,27 @@ class RemindersReadAPI:
         max_changes: int | None = None,
     ) -> ReminderChangesResult:
         """Collect all pages or fail without returning a partial cursor."""
-        if max_changes is not None and (
-            isinstance(max_changes, bool)
-            or not isinstance(max_changes, int)
-            or max_changes < 1
-        ):
-            raise ValueError("max_changes must be a positive integer")
+        _validate_max_changes(max_changes)
 
         cursor = since
         changes: list[ReminderChangeEvent] = []
         hashtags: dict[str, Hashtag] = {}
+        desired_record_types = (
+            ["Reminder", "Hashtag"] if include_hashtags else ["Reminder"]
+        )
         for zone in self._iter_zone_change_pages(
-            desired_record_types=["Reminder", "Hashtag"]
-            if include_hashtags
-            else ["Reminder"],
+            desired_record_types=desired_record_types,
             sync_token=since,
             reverse=False,
         ):
             for rec in zone.records:
                 change = self._batch_change(rec, include_hashtags=include_hashtags)
-                if isinstance(change, Hashtag):
-                    hashtags[change.id] = change
-                elif change is not None:
-                    if max_changes is not None and len(changes) >= max_changes:
-                        raise ValueError(
-                            f"Reminder changes exceed max_changes={max_changes}"
-                        )
-                    changes.append(change)
+                _record_sync_change(
+                    change,
+                    changes=changes,
+                    hashtags=hashtags,
+                    max_changes=max_changes,
+                )
             cursor = zone.syncToken or cursor
         if not cursor:
             # A cursor queried after the feed could skip changes made in between.

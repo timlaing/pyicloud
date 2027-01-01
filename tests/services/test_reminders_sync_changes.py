@@ -94,9 +94,11 @@ def test_sync_changes_maps_mixed_pages_and_returns_the_last_cursor(
     assert batch.cursor == "foo-2"
     updated, soft_deleted, *tombstones = batch.changes
     assert (updated.type, updated.reminder_id) == ("updated", "Reminder/foo")
-    assert updated.reminder is not None and not updated.reminder.deleted
+    assert updated.reminder is not None
+    assert not updated.reminder.deleted
     assert (soft_deleted.type, soft_deleted.reminder_id) == ("deleted", "Reminder/bar")
-    assert soft_deleted.reminder is not None and soft_deleted.reminder.deleted
+    assert soft_deleted.reminder is not None
+    assert soft_deleted.reminder.deleted
     assert tombstones == [
         ReminderChangeEvent(type="deleted", reminder_id="bar"),
         ReminderChangeEvent(type="deleted", reminder_id="Reminder/baz"),
@@ -152,6 +154,47 @@ def test_sync_changes_only_counts_reminder_tombstones_without_record_type(
     assert batch.changes == [
         ReminderChangeEvent(type="deleted", reminder_id="foo"),
         ReminderChangeEvent(type="deleted", reminder_id="Reminder/bar"),
+    ]
+
+
+def test_sync_changes_trusts_record_type_over_tombstone_name_prefix(
+    sync_service: tuple[RemindersService, MagicMock],
+) -> None:
+    """Present recordType overrides the slash heuristic for both accept and reject."""
+    service, raw = sync_service
+    raw.changes.return_value = _page(
+        CKTombstoneRecord.model_validate({
+            "recordName": "Custom/foo",
+            "recordType": "Reminder",
+            "deleted": True,
+        }),
+        CKRecord.model_validate({
+            "recordName": "Custom/bar",
+            "recordType": "Reminder",
+            "deleted": True,
+        }),
+        CKTombstoneRecord.model_validate({
+            "recordName": "Reminder/ignored",
+            "recordType": "List",
+            "deleted": True,
+        }),
+        CKRecord.model_validate({
+            "recordName": "ignored",
+            "recordType": "List",
+            "deleted": True,
+        }),
+        CKTombstoneRecord(recordName="Reminder/baz", deleted=True),
+        CKTombstoneRecord(recordName="baz", deleted=True),
+        CKTombstoneRecord(recordName="List/ignored", deleted=True),
+    )
+
+    batch = service.sync_changes()
+
+    assert batch.changes == [
+        ReminderChangeEvent(type="deleted", reminder_id="Custom/foo"),
+        ReminderChangeEvent(type="deleted", reminder_id="Custom/bar"),
+        ReminderChangeEvent(type="deleted", reminder_id="Reminder/baz"),
+        ReminderChangeEvent(type="deleted", reminder_id="baz"),
     ]
 
 
