@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, closing
+from collections.abc import Callable, Generator, Iterator, Mapping
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -1039,38 +1039,112 @@ def _download_size(response: Any, expected_size: int | None) -> int:
     return expected_size
 
 
-def check_download_destination(output: Path, *, overwrite: bool) -> None:
+def check_download_destination(
+    output: Path, *, overwrite: bool, service: str = "Drive"
+) -> None:
     """Reject existing destinations unless they are regular files and opted in."""
     try:
         mode = output.lstat().st_mode
     except FileNotFoundError:
         return
     except OSError as exc:
-        raise CLIAbort("Unable to inspect the Drive download destination.") from exc
+        raise CLIAbort(
+            f"Unable to inspect the {service} download destination."
+        ) from exc
     if not stat.S_ISREG(mode):
-        raise CLIAbort("Drive download destination is not a regular file.")
+        raise CLIAbort(f"{service} download destination is not a regular file.")
     if not overwrite:
-        raise CLIAbort("Drive download destination already exists. Use --overwrite.")
+        raise CLIAbort(
+            f"{service} download destination already exists. Use --overwrite."
+        )
 
 
-def _fsync_directory(directory: Path) -> None:
+def _fsync_directory(directory: Path, service: str) -> None:
     """Best-effort flush of the directory entry after publication."""
     logger = logging.getLogger(__name__)
     try:
         fd = os.open(directory, os.O_RDONLY)
     except OSError as exc:
         logger.warning(
-            "Could not open Drive download directory for sync: %s (%s)", directory, exc
+            "Could not open %s download directory for sync: %s (%s)",
+            service,
+            directory,
+            exc,
         )
         return
     try:
         os.fsync(fd)
     except OSError as exc:
         logger.warning(
-            "Could not sync Drive download directory: %s (%s)", directory, exc
+            "Could not sync %s download directory: %s (%s)", service, directory, exc
         )
     finally:
         os.close(fd)
+
+
+def _publish_download(
+    temporary: Path, output: Path, *, overwrite: bool, service: str
+) -> None:
+    """Publish the closed staging file, refusing to clobber by default."""
+    if overwrite:
+        check_download_destination(output, overwrite=True, service=service)
+        os.replace(temporary, output)
+    else:
+        # Linking publishes the complete file without a check-then-clobber race.
+        try:
+            os.link(temporary, output)
+        except FileExistsError as exc:
+            raise CLIAbort(
+                f"{service} download destination already exists. Use --overwrite."
+            ) from exc
+        except OSError as exc:
+            raise CLIAbort(
+                f"Unable to publish the {service} download without overwriting: "
+                f"{exc}. The destination filesystem may not "
+                "support hard links; pass --overwrite to use atomic rename."
+            ) from exc
+    _fsync_directory(output.parent, service)
+
+
+@contextmanager
+def _atomic_download_file(
+    output: Path, *, overwrite: bool, service: str
+) -> Generator[IO[bytes], None, None]:
+    """Stage local bytes and publish only after successful writing and closing."""
+    temporary: Path | None = None
+    try:
+        check_download_destination(output, overwrite=overwrite, service=service)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            mode="wb",
+            prefix=f".pyicloud-{service.lower()}-",
+            dir=output.parent,
+            delete=False,
+        ) as file_out:
+            temporary = Path(file_out.name)
+            yield file_out
+            file_out.flush()
+            os.fsync(file_out.fileno())
+        _publish_download(temporary, output, overwrite=overwrite, service=service)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).warning(
+                    "Could not remove %s download staging file: %s", service, temporary
+                )
+
+
+@contextmanager
+def _download_errors(service: str) -> Generator[None, None, None]:
+    """Normalize transfer and filesystem errors into service-specific CLI errors."""
+    try:
+        yield
+    except RequestException as exc:
+        raise CLIAbort(f"{service} download was interrupted.") from exc
+    except OSError as exc:
+        raise CLIAbort(f"Unable to save the {service} download: {exc}") from exc
 
 
 def write_response_to_path(
@@ -1081,53 +1155,30 @@ def write_response_to_path(
     overwrite: bool = False,
 ) -> None:
     """Close and verify the download before atomically publishing a local file."""
-    temporary: Path | None = None
-    try:
-        with closing(response):
-            size = _download_size(response, expected_size)
-            check_download_destination(output, overwrite=overwrite)
-            output.parent.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile(
-                mode="wb", prefix=".pyicloud-drive-", dir=output.parent, delete=False
-            ) as file_out:
-                temporary = Path(file_out.name)
-                written = _write_to_file(response, file_out, expected_size=size)
-                if written != size:
-                    raise CLIAbort(
-                        f"Incomplete Drive download: expected {size} bytes, "
-                        f"got {written}."
-                    )
-                file_out.flush()
-                os.fsync(file_out.fileno())
-        if overwrite:
-            check_download_destination(output, overwrite=True)
-            os.replace(temporary, output)
-        else:
-            # Linking publishes the complete file without a check-then-clobber race.
-            try:
-                os.link(temporary, output)
-            except FileExistsError:
-                raise
-            except OSError as exc:
-                raise CLIAbort(
-                    "Unable to publish the Drive download without overwriting: "
-                    f"{exc}. The destination filesystem may not "
-                    "support hard links; pass --overwrite to use atomic rename."
-                ) from exc
-        _fsync_directory(output.parent)
-    except FileExistsError as exc:
-        raise CLIAbort(
-            "Drive download destination already exists. Use --overwrite."
-        ) from exc
-    except RequestException as exc:
-        raise CLIAbort("Drive download was interrupted.") from exc
-    except OSError as exc:
-        raise CLIAbort(f"Unable to save the Drive download: {exc}") from exc
-    finally:
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                logging.getLogger(__name__).warning(
-                    "Could not remove Drive download staging file: %s", temporary
-                )
+    with _download_errors("Drive"), ExitStack() as staging, closing(response):
+        size = _download_size(response, expected_size)
+        file_out = staging.enter_context(
+            _atomic_download_file(output, overwrite=overwrite, service="Drive")
+        )
+        written = _write_to_file(response, file_out, expected_size=size)
+        if written != size:
+            raise CLIAbort(
+                f"Incomplete Drive download: expected {size} bytes, got {written}."
+            )
+        # The response closes before the staging context publishes the file.
+
+
+def write_photo_to_path(data: bytes, output: Path, *, overwrite: bool = False) -> None:
+    """Publish downloaded Photos bytes atomically, detecting incomplete writes."""
+    with (
+        _download_errors("Photos"),
+        _atomic_download_file(
+            output, overwrite=overwrite, service="Photos"
+        ) as file_out,
+    ):
+        written = file_out.write(data)
+        if written != len(data):
+            raise CLIAbort(
+                f"Incomplete write to the Photos download staging file: "
+                f"expected {len(data)} bytes, got {written}."
+            )
