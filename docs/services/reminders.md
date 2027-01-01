@@ -208,25 +208,43 @@ _Track incremental changes:_
 ```python
 reminders = api.reminders
 
-# Earlier run: capture and persist a cursor somewhere durable.
-cursor = reminders.sync_cursor()
-# save cursor to disk / database here
-
-# Later run: reload the previously saved cursor from disk / database.
-loaded_cursor = stored_cursor_value
-next_cursor = reminders.sync_cursor()
-for event in reminders.iter_changes(since=loaded_cursor):
+# Use the cursor saved after your last successful sync ("foo" is a placeholder).
+batch = reminders.sync_changes(since="foo", include_hashtags=True)
+for event in batch.changes:
     print(event.type, event.reminder_id)
     if event.reminder is not None:
         print(event.reminder.title)
 
-# After processing, persist next_cursor for the next run.
+for hashtag_id, hashtag in batch.hashtags.items():
+    print(hashtag_id, hashtag.name)
+
+# After processing the batch successfully, persist batch.cursor for the next run.
 ```
 
-`iter_changes(since=...)` yields `ReminderChangeEvent` objects. Updated
-reminders include a hydrated `reminder` payload. Deleted events may still carry
-`event.reminder` for soft-deleted records; only true tombstones guarantee
-`event.reminder is None`, in which case you should rely on `event.reminder_id`.
+`sync_changes()` returns a `ReminderChangesResult` from the private Reminders
+zone. Omit `since` to read the feed without a starting cursor, or use
+`sync_cursor()` to obtain a starting cursor if you only want future changes.
+On a successful sync, `batch.cursor` is the last nonempty token returned by the
+feed. If the feed supplies no usable token, the method keeps a nonempty `since`
+or raises `RemindersApiError` if `since` was omitted or empty. It does not fetch
+a new cursor after reading the feed, since that cursor could skip unseen changes.
+
+`batch.changes` contains `ReminderChangeEvent` objects in feed order. Updated
+reminders include a `reminder` payload. Soft-deleted records can also carry a
+payload; for a tombstone, `event.reminder` is `None` and `event.reminder_id`
+identifies the deleted reminder. The existing `iter_changes(since=...)` API
+still streams reminder events without returning a cursor.
+
+By default `batch.hashtags` is empty. Set `include_hashtags=True` to request
+changed hashtag records keyed by hashtag ID. This is not a complete hashtag
+snapshot; hashtag tombstones are not included.
+
+If supplied, `max_changes` must be positive and counts reminder events only,
+including deletions. Exceeding it raises `ValueError` without returning a
+partial batch or advancing the caller's cursor. Retry from the same `since`
+with a higher limit or without a limit. CloudKit tokens are page-level, so
+truncating a page could skip unread records on the next sync. A successful
+batch has consumed all pages.
 
 _Add date alarms:_
 

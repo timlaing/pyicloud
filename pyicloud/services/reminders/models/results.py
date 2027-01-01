@@ -12,6 +12,7 @@ from .domain import (
     LocationTrigger,
     RecurrenceRule,
     Reminder,
+    ReminderChangeEvent,
     URLAttachment,
     VehicleTrigger,
 )
@@ -34,3 +35,11 @@ class ListRemindersResult(FrozenServiceModel):
     attachments: dict[str, URLAttachment | ImageAttachment]
     hashtags: dict[str, Hashtag]
     recurrence_rules: dict[str, RecurrenceRule]
+
+
+class ReminderChangesResult(FrozenServiceModel):
+    """Complete batch of reminder changes and the cursor for the next sync."""
+
+    cursor: str
+    changes: list[ReminderChangeEvent]
+    hashtags: dict[str, Hashtag]
