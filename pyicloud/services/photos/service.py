@@ -36,6 +36,8 @@ from pyicloud.common.cloudkit import (
 from pyicloud.const import CONTENT_TYPE, CONTENT_TYPE_TEXT
 from pyicloud.exceptions import (
     HTTP_GONE,
+    PyiCloudAuthRequiredException,
+    PyiCloudConnectionException,
     PyiCloudException,
     PyiCloudServiceNotActivatedException,
     PyiCloudServiceUnavailable,
@@ -69,6 +71,7 @@ from .constants import (
 )
 from .exceptions import (
     PhotosApiError,
+    PhotosAuthError,
     PhotosRateLimited,
     PhotosServiceException,
     PhotosSharedAlbumCopyError,
@@ -3524,7 +3527,11 @@ class PhotosService(BaseService):
                 upload_hydration_interval=self._upload_hydration_interval,
                 **settings,
             )
-        except (PyiCloudServiceNotActivatedException, PhotosApiError) as exc:
+        except (
+            PyiCloudServiceNotActivatedException,
+            PyiCloudConnectionException,
+            PhotosApiError,
+        ) as exc:
             LOGGER.warning(
                 "Photos library %s unavailable (%s)", key, type(exc).__name__
             )
@@ -3656,6 +3663,8 @@ class PhotosService(BaseService):
         self._private_primary_binding = None
         try:
             private_zones = self._private_client.zones_list()
+        except (PhotosAuthError, PhotosRateLimited, PyiCloudAuthRequiredException):
+            raise
         except PyiCloudException:  # pylint: disable=broad-exception-caught
             LOGGER.debug("Private CloudKit photos zones unavailable", exc_info=True)
             self._discover_shared_typed_zones(libraries)
@@ -3707,32 +3716,34 @@ class PhotosService(BaseService):
         """Discover shared zones, returning False when discovery needs a retry."""
         try:
             shared_zones = self._shared_client.zones_list()
-            complete = True
-            for zone in shared_zones.zones:
-                if zone.deleted:
-                    continue
-                zone_dict = zone.zoneID.model_dump(exclude_none=True)
-                zone_name = zone.zoneID.zoneName
-                if is_migrated_zone(zone_name):
-                    continue
-                key = f"shared:{zone_name}"
-                if key in libraries:
-                    continue
-                if not self._open_discovered_library(
-                    libraries,
-                    key,
-                    zone_id=zone_dict,
-                    client=self._shared_client,
-                    scope=(
-                        "shared-album"
-                        if _is_shared_album_zone_name(zone_name)
-                        else "shared-library"
-                    ),
-                ):
-                    complete = False
+        except (PhotosAuthError, PhotosRateLimited, PyiCloudAuthRequiredException):
+            raise
         except PyiCloudException:  # pylint: disable=broad-exception-caught
             LOGGER.debug("Shared CloudKit photos zones unavailable", exc_info=True)
             return False
+        complete = True
+        for zone in shared_zones.zones:
+            if zone.deleted:
+                continue
+            zone_dict = zone.zoneID.model_dump(exclude_none=True)
+            zone_name = zone.zoneID.zoneName
+            if is_migrated_zone(zone_name):
+                continue
+            key = f"shared:{zone_name}"
+            if key in libraries:
+                continue
+            if not self._open_discovered_library(
+                libraries,
+                key,
+                zone_id=zone_dict,
+                client=self._shared_client,
+                scope=(
+                    "shared-album"
+                    if _is_shared_album_zone_name(zone_name)
+                    else "shared-library"
+                ),
+            ):
+                complete = False
         return complete
 
     def _discover_legacy_zones(

@@ -56,11 +56,14 @@ manifest or cursor is reused. Persistent resumable download checkpoints are
 not supported for this scope.
 
 CloudKit readiness checks make up to three attempts for active indexing,
-isolated `ATOMIC_ERROR` records and HTTP 502, 503 or 504. Authentication
+isolated `ATOMIC_ERROR` records, missing or ambiguous readiness records, and HTTP
+502, 503 or 504. Authentication
 errors and rate limits receive no additional retries. A preview can proceed
 during active indexing if Apple allows the listing query. Normal library
 access still requires `FINISHED`. An unavailable secondary index is omitted
-from discovery and checked again on the next access.
+from discovery and checked again on the next access. Shared Library previews try the
+other database if a zone inventory is temporarily unavailable; authentication and
+rate-limit errors still propagate.
 
 ## Photos CLI
 

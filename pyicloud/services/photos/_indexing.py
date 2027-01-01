@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import time
 
 from pyicloud.common.cloudkit import CKErrorItem, CKRecord, CKZoneIDReq
+from pyicloud.exceptions import PyiCloudConnectionException
 
 from .client import PhotosCloudKitClient
 from .constants import PRIMARY_ZONE, DirectionEnum, ListTypeEnum
 from .exceptions import PhotosApiError, PhotosServiceException, PhotosZoneNotFoundError
 from .mappers import _master_asset_groups, decode_encrypted_text, record_field_value
 from .queries import check_indexing_state_query, list_query
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +56,7 @@ def indexing_status(
             if exc.status not in {502, 503, 504}:
                 raise
         else:
-            if state not in {"RUNNING", "NOT_FINISHED", "ATOMIC_ERROR"}:
+            if state not in {None, "RUNNING", "NOT_FINISHED", "ATOMIC_ERROR"}:
                 return state, token
         time.sleep(delay)
     return _read_state(client, zone)
@@ -92,16 +96,36 @@ def _shared_route(
         raise PhotosServiceException(
             "Expected root or a shared:SharedSync- library key."
         )
+    failure: PhotosApiError | PyiCloudConnectionException | None = None
     for client in (private, shared):
+        try:
+            inventory = client.zones_list()
+        except (PyiCloudConnectionException, PhotosApiError) as exc:
+            # Authorization, rate limits and definitive client errors are not
+            # evidence that a different database is safe to try.
+            if isinstance(exc, PhotosApiError) and exc.status not in {
+                None,
+                500,
+                502,
+                503,
+                504,
+            }:
+                raise
+            LOGGER.debug("Photos preview zone inventory unavailable", exc_info=True)
+            failure = exc
+            continue
         matches = [
             zone.zoneID
-            for zone in client.zones_list().zones
+            for zone in inventory.zones
             if not zone.deleted and f"shared:{zone.zoneID.zoneName}" == key
         ]
         if len(matches) > 1:
             raise PhotosServiceException(f"Ambiguous Photos library {key}.")
         if matches:
             return client, CKZoneIDReq(**matches[0].model_dump(exclude_none=True))
+    if failure is not None:
+        # A partial inventory cannot prove that the requested library is absent.
+        raise failure
     raise PhotosServiceException(f"No Photos library matched {key}.")
 
 
@@ -109,6 +133,8 @@ def read_preview(
     private: PhotosCloudKitClient, shared: PhotosCloudKitClient, key: str, limit: int
 ) -> PhotoLibraryPreview:
     """Read one page without publishing a zone binding or cursor."""
+    if not isinstance(key, str):
+        raise ValueError("Preview library must be a string.")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
         raise ValueError("Preview limit must be between 1 and 100.")
     if key == "root":

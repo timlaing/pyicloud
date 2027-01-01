@@ -8,7 +8,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from pyicloud.common.cloudkit import CKQueryResponse, CKZoneListResponse
-from pyicloud.exceptions import PyiCloudServiceNotActivatedException
+from pyicloud.exceptions import (
+    PyiCloudConnectionException,
+    PyiCloudServiceNotActivatedException,
+)
 from pyicloud.services.photos import (
     PhotosApiError,
     PhotosAuthError,
@@ -67,6 +70,8 @@ def _page(*, typed: bool = False) -> CKQueryResponse:
     "first",
     [
         _status("RUNNING"),
+        CKQueryResponse(records=[]),
+        CKQueryResponse(records=_status("RUNNING").records * 2),
         PhotosApiError("busy", status=503),
         CKQueryResponse.model_validate({
             "records": [{"serverErrorCode": "ATOMIC_ERROR"}]
@@ -208,10 +213,10 @@ def test_preview_rejects_bad_routes() -> None:
     with (
         patch.object(service.private_client, "zones_list", return_value=_zones()),
         patch.object(service, "_shared_client") as shared,
-        pytest.raises(PhotosServiceException, match="No Photos"),
     ):
         shared.zones_list.return_value = _zones()
-        service.preview_library("shared:SharedSync-A")
+        with pytest.raises(PhotosServiceException, match="No Photos"):
+            service.preview_library("shared:SharedSync-A")
 
 
 def test_preview_rejects_record_errors() -> None:
@@ -220,26 +225,43 @@ def test_preview_rejects_record_errors() -> None:
     error = CKQueryResponse.model_validate({
         "records": [{"serverErrorCode": "UNKNOWN_ITEM"}]
     })
-    with patch.object(
-        service.private_client,
-        "query",
-        side_effect=[error, CKQueryResponse(records=[]), _status("FINISHED"), error],
+    with (
+        patch.object(
+            service.private_client,
+            "query",
+            side_effect=[
+                error,
+                CKQueryResponse(records=[]),
+                error,
+                *[CKQueryResponse(records=[])] * 3,
+                _status("FINISHED"),
+                error,
+            ],
+        ) as query,
+        patch("pyicloud.services.photos._indexing.time.sleep"),
     ):
         for _ in range(2):
             with pytest.raises(PhotosServiceException, match="Cannot preview"):
                 service.preview_library()
+        assert query.call_count == 6
         with pytest.raises(PhotosServiceException, match="record errors"):
             service.preview_library()
 
 
 @pytest.mark.parametrize("private", [True, False])
-def test_sibling_recovery(private: bool) -> None:
+@pytest.mark.parametrize("failure", ["index", "connection"])
+def test_sibling_recovery(private: bool, failure: str) -> None:
     """Unavailable zones do not hide later siblings or poison the cache."""
     service = _service()
     shared = MagicMock()
     zones = _zones("Slow", "Ready")
     shared.zones_list.return_value = _zones() if private else zones
-    responses = [*[_status("RUNNING")] * 3, *[_status("FINISHED")] * 3]
+    unavailable = (
+        [_status("RUNNING")] * 3
+        if failure == "index"
+        else [PyiCloudConnectionException("unavailable")]
+    )
+    responses = [*unavailable, *[_status("FINISHED")] * 3]
     shared.query.side_effect = responses
     with (
         patch.object(service, "_shared_client", shared),
@@ -308,3 +330,98 @@ def test_invalid_root_query_propagates() -> None:
         pytest.raises(PhotosApiError),
     ):
         _ = service.libraries
+
+
+@pytest.mark.parametrize("key", [None, 42, False, []])
+def test_preview_rejects_non_string_library(key: object) -> None:
+    """Invalid caller input fails before any network request."""
+    service = _service()
+    with (
+        patch.object(service.private_client, "query") as query,
+        patch.object(service.private_client, "zones_list") as zones,
+        pytest.raises(ValueError, match="library must be a string"),
+    ):
+        service.preview_library(cast(str, key))
+    query.assert_not_called()
+    zones.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        PyiCloudConnectionException("unavailable"),
+        PhotosApiError("busy", status=503),
+        PhotosApiError("transport"),
+    ],
+)
+def test_preview_falls_back_to_available_database(failure: Exception) -> None:
+    """A failed private listing must not hide a matching shared library."""
+    service = _service()
+    with (
+        patch.object(service.private_client, "zones_list", side_effect=failure),
+        patch.object(service.private_client, "query") as private_query,
+        patch.object(service, "_shared_client") as shared,
+    ):
+        shared.zones_list.return_value = _zones("SharedSync-A")
+        shared.query.side_effect = [_status("FINISHED"), _page()]
+        preview = service.preview_library("shared:SharedSync-A")
+        assert preview.zone_name == "SharedSync-A"
+        assert shared.query.call_args.kwargs["zone_id"].ownerRecordName == "owner"
+        private_query.assert_not_called()
+
+
+def test_preview_does_not_infer_absence_from_partial_inventory() -> None:
+    """Preserve the transport failure when the other database has no match."""
+    service = _service()
+    failure = PyiCloudConnectionException("unavailable")
+    with (
+        patch.object(service.private_client, "zones_list", side_effect=failure),
+        patch.object(service, "_shared_client") as shared,
+    ):
+        shared.zones_list.return_value = _zones()
+        with pytest.raises(PyiCloudConnectionException, match="unavailable"):
+            service.preview_library("shared:SharedSync-A")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        PhotosAuthError("auth"),
+        PhotosRateLimited("slow"),
+        PhotosApiError("invalid", status=400),
+    ],
+)
+def test_preview_provider_errors_are_not_rerouted(failure: Exception) -> None:
+    """Do not conceal an account-wide or permanent failure."""
+    service = _service()
+    with (
+        patch.object(service.private_client, "zones_list", side_effect=failure),
+        patch.object(service, "_shared_client") as shared,
+        pytest.raises(type(failure)),
+    ):
+        service.preview_library("shared:SharedSync-A")
+    shared.zones_list.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure", [PhotosAuthError("auth"), PhotosRateLimited("slow")]
+)
+@pytest.mark.parametrize("source", ["private-list", "shared-list", "shared-query"])
+def test_discovery_propagates_account_failures(failure: Exception, source: str) -> None:
+    """Do not turn authentication or throttling into a partial success."""
+    service = _service()
+    with (
+        patch.object(service.private_client, "query", return_value=_status("FINISHED")),
+        patch.object(service.private_client, "zones_list") as private,
+        patch.object(service, "_shared_client") as shared,
+    ):
+        private.return_value = _zones()
+        shared.zones_list.return_value = _zones("SharedSync-A")
+        if source == "private-list":
+            private.side_effect = failure
+        elif source == "shared-list":
+            shared.zones_list.side_effect = failure
+        else:
+            shared.query.side_effect = failure
+        with pytest.raises(type(failure)):
+            _ = service.libraries
