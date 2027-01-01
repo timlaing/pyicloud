@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
 from typing import Any, NoReturn
 
@@ -38,10 +38,12 @@ from pyicloud.const import CONTENT_TYPE, CONTENT_TYPE_TEXT
 from pyicloud.exceptions import PyiCloudAPIResponseException
 from pyicloud.session import PyiCloudSession
 
+from ._migration import READ_ONLY_MESSAGE, require_writable_zone
 from .exceptions import (
     PhotosApiError,
     PhotosAuthError,
     PhotosRateLimited,
+    PhotosServiceException,
     PhotosZoneNotFoundError,
 )
 from .models import (
@@ -96,7 +98,13 @@ class PhotosCloudKitClient:
         base_params: dict[str, object],
         upload_url: str | None = None,
         photos_upload_url: str | None = None,
+        read_zone: CKZoneIDReq | None = None,
+        read_guard: Callable[[], None] | None = None,
     ) -> None:
+        self._read_zone = read_zone.model_copy(deep=True) if read_zone else None
+        self._read_guard = read_guard
+        self._route_endpoint = base_url.rstrip("/")
+        self._route_account = base_params.get("dsid")
         self._session = session
         self._upload_url = upload_url
         self._photos_upload_url = photos_upload_url
@@ -110,6 +118,46 @@ class PhotosCloudKitClient:
                 base_params=base_params,
                 timeout=self._client.timeout,
             )
+
+    def matches_route(self, endpoint: str, account: str | int, session: object) -> bool:
+        """Check the actual client's immutable request route and account."""
+        return (
+            self._session is session
+            and self._route_endpoint == endpoint
+            and type(self._route_account) is type(account)
+            and self._route_account == account
+        )
+
+    def check_read(
+        self, zone: CKZoneIDReq | None = None, *, require_binding: bool = False
+    ) -> None:
+        """Check the binding and full zone before a scoped read."""
+        if require_binding and (self._read_zone is None or self._read_guard is None):
+            raise PhotosServiceException("Migrated Photos requires its bound client.")
+        if self._read_guard is not None:
+            self._read_guard()
+        if self._read_zone is not None and zone is not None and zone != self._read_zone:
+            raise PhotosServiceException("Migrated Photos read used a different zone.")
+
+    def _check_records(self, records: Iterable[Any]) -> None:
+        self.check_read()
+        expected = self._read_zone
+        if expected is None:
+            return
+        for record in records:
+            observed = getattr(record, "zoneID", None)
+            if observed is not None and (
+                observed.zoneName != expected.zoneName
+                or observed.ownerRecordName not in (None, expected.ownerRecordName)
+                or observed.zoneType not in (None, expected.zoneType)
+            ):
+                raise PhotosServiceException(
+                    "Migrated Photos returned a different zone."
+                )
+
+    def _require_unrestricted(self) -> None:
+        if self._read_zone is not None:
+            raise PhotosServiceException(READ_ONLY_MESSAGE)
 
     @staticmethod
     def _raise_photos_error(exc: Exception) -> NoReturn:
@@ -148,14 +196,17 @@ class PhotosCloudKitClient:
         desired_keys: list[str] | None = None,
     ) -> CKQueryResponse:
         """Run a CloudKit query against a Photos zone."""
+        self.check_read(zone_id)
         try:
-            return self._client.query(
+            response = self._client.query(
                 query=query,
                 zone_id=zone_id,
                 results_limit=results_limit,
                 continuation=continuation,
                 desired_keys=desired_keys,
             )
+            self._check_records(response.records)
+            return response
         except (
             CloudKitApiError,
             CloudKitAuthError,
@@ -170,6 +221,8 @@ class PhotosCloudKitClient:
         zone_req: CKZoneChangesZoneReq,
     ) -> Iterator[CKZoneChangesZone]:
         """Yield CloudKit record changes in the given zone."""
+        self._require_unrestricted()
+        require_writable_zone(zone_req.zoneID.zoneName)
         try:
             yield from self._client.iter_changes(zone_req=zone_req)
         except (
@@ -194,6 +247,12 @@ class PhotosCloudKitClient:
         photos write surfaces as ``PhotosApiError`` (or a more specific Photos
         error) rather than a raw CloudKit error.
         """
+        self._require_unrestricted()
+        require_writable_zone(zone_id.zoneName)
+        for operation in operations:
+            record_zone = operation.record.zoneID if operation.record else None
+            if record_zone is not None:
+                require_writable_zone(record_zone.zoneName)
         try:
             return self._client.modify(
                 operations=operations, zone_id=zone_id, atomic=atomic
@@ -214,12 +273,15 @@ class PhotosCloudKitClient:
         desired_keys: list[str] | None = None,
     ) -> CKLookupResponse:
         """Look up CloudKit records by name in the given zone."""
+        self.check_read(zone_id)
         try:
-            return self._client.lookup(
+            response = self._client.lookup(
                 record_names=record_names,
                 zone_id=zone_id,
                 desired_keys=desired_keys,
             )
+            self._check_records(response.records)
+            return response
         except (
             CloudKitApiError,
             CloudKitAuthError,
@@ -230,6 +292,7 @@ class PhotosCloudKitClient:
 
     def zones_list(self) -> CKZoneListResponse:
         """List the CloudKit zones for the Photos container."""
+        self._require_unrestricted()
         try:
             return self._client.zones_list()
         except (
@@ -244,6 +307,7 @@ class PhotosCloudKitClient:
         self, *, sync_token: str | None = None
     ) -> CKDatabaseChangesResponse:
         """Yield CloudKit database changes, optionally from a sync token."""
+        self._require_unrestricted()
         try:
             return self._client.database_changes(sync_token=sync_token)
         except (
@@ -256,8 +320,11 @@ class PhotosCloudKitClient:
 
     def download_asset_bytes(self, url: str) -> bytes:
         """Download the raw bytes of a CloudKit asset at ``url``."""
+        self.check_read()
         try:
-            return self._client.download_asset_bytes(url)
+            data = self._client.download_asset_bytes(url)
+            self.check_read()
+            return data
         except (
             CloudKitApiError,
             CloudKitAuthError,
@@ -273,6 +340,7 @@ class PhotosCloudKitClient:
         This remains a Photos-specific raw endpoint because the shared CloudKit
         request models do not yet represent the batched internal count API.
         """
+        self.check_read(CKZoneIDReq(**zone_id))
 
         payload = PhotosBatchCountRequest(
             batch=[
@@ -307,6 +375,7 @@ class PhotosCloudKitClient:
             PyiCloudAPIResponseException,
         ) as exc:
             self._raise_photos_error(exc)
+        self.check_read()
         try:
             data = PhotosBatchCountResponse.model_validate(raw_data)
         except ValidationError as exc:
@@ -319,6 +388,7 @@ class PhotosCloudKitClient:
             ) from exc
 
     def _raw_post(self, path: str, payload: dict[str, Any]) -> Any:
+        self._require_unrestricted()
         try:
             return self._client.raw_post(
                 path, payload, headers={CONTENT_TYPE: CONTENT_TYPE_TEXT}
@@ -338,6 +408,10 @@ class PhotosCloudKitClient:
         a ``batchId`` and the ``includeRecords`` asset record names, as the
         iCloud Photos web client sends them to add photos to a shared album.
         """
+        for key in ("sourceZoneID", "targetZoneID"):
+            zone = payload.get(key)
+            if isinstance(zone, dict):
+                require_writable_zone(zone.get("zoneName"))
 
         data = self._raw_post("/records/copy/start", payload)
         job_id = data.get("jobID") if isinstance(data, dict) else None
@@ -370,6 +444,7 @@ class PhotosCloudKitClient:
         Progress is informational: an asset becomes usable when CloudKit indexes
         its records, which :meth:`upload_file`'s caller waits for separately.
         """
+        self._require_unrestricted()
 
         if self._uploader is None:
             raise PhotosApiError("Photos uploads are not configured")
@@ -397,6 +472,8 @@ class PhotosCloudKitClient:
         has indexed them. A file iCloud already holds comes back as a
         duplicate result rather than an error.
         """
+        self._require_unrestricted()
+        require_writable_zone(zone_name)
 
         if self._uploader is None:
             raise PhotosApiError("Photos uploads are not configured")

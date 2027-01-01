@@ -5482,6 +5482,36 @@ def test_photos_read_commands_accept_supported_shared_library_album_filters() ->
     assert json.loads(get_result.stdout)["filename"] == "shared.jpg"
 
 
+def test_photos_command_accepts_explicit_migrated_library() -> None:
+    """List and download from the named migrated zone, never a root alias."""
+    fake_api = FakeAPI()
+    library = fake_api.photos.libraries.pop("root")
+    library.scope = "migrated-private"
+    library.zone_id = {"zoneName": "PrimarySync1", "ownerRecordName": "owner"}
+    key = "migrated:PrimarySync1"
+    fake_api.photos.libraries[key] = library
+    output = TEST_ROOT / "migrated-photo.jpg"
+    listed = _invoke(fake_api, "photos", "list", "--library", key, output_format="json")
+    assert listed.exit_code == 0, listed.output
+    assert json.loads(listed.stdout)[0]["id"] == "photo-1"
+    downloaded = _invoke(
+        fake_api,
+        "photos",
+        "download",
+        "photo-1",
+        "--library",
+        key,
+        "--output",
+        str(output),
+        output_format="json",
+    )
+    assert downloaded.exit_code == 0, downloaded.output
+    assert output.read_bytes()
+    root = _invoke(fake_api, "photos", "list", "--library", "root")
+    assert root.exit_code != 0
+    assert "No photo library matched 'root'" in str(root.exception)
+
+
 def test_photos_list_filters_by_capture_date() -> None:
     """--since and --until select a range; a bare --until date is inclusive."""
 

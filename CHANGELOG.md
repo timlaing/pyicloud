@@ -11,6 +11,7 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 ### Added
 
 - Photos can preview a single private or shared library during indexing.
+- Photos can list and download from a verified migrated private primary library without enabling writes or sync.
 
 ### Changed
 

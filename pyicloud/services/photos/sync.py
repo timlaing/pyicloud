@@ -15,6 +15,7 @@ import tempfile
 import time
 from typing import Any, cast
 
+from ._migration import require_syncable_key, require_writable_library
 from .constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
@@ -189,6 +190,7 @@ def run_photo_sync(  # noqa: S3776
     service: Any, options: PhotoSyncOptions
 ) -> PhotoSyncResult:
     """Synchronize selected photo resources into a local output directory."""
+    require_syncable_key(options.library)
 
     if options.size not in PRIMARY_SYNC_VERSIONS:
         raise PhotosServiceException(
@@ -502,6 +504,7 @@ def run_photo_sync(  # noqa: S3776
 
 
 def _resolve_library(service: Any, library_key: str) -> Any:
+    require_syncable_key(library_key)
     libraries = getattr(service, "libraries", {})
     if not isinstance(libraries, dict):
         raise PhotosServiceException(
@@ -510,6 +513,7 @@ def _resolve_library(service: Any, library_key: str) -> Any:
     library = libraries.get(library_key)
     if library is None:
         raise PhotosServiceException(f"No photo library matched '{library_key}'.")
+    require_writable_library(library)
     if library_key == "shared" or getattr(library, "scope", None) == "shared-stream":
         raise PhotosServiceException(
             legacy_shared_stream_unsupported_message(library_key)

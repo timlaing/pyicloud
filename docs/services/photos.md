@@ -27,8 +27,33 @@ entries to infer deletion.
 
 The preview tries a migrated private zone only when Apple explicitly reports
 `PrimarySync` missing and the private zone list identifies `PrimarySync1` as
-the sole live primary candidate. This route is confined to the preview.
-Ordinary sync, uploads and deletion keep their existing zone selection.
+the sole live primary candidate. A preview is not an authoritative inventory.
+
+### Read-only access to a migrated primary library
+
+If the private zone inventory confirms a single live `PrimarySync1` with
+an explicit owner and its index is ready, `photos libraries` also exposes
+`migrated:PrimarySync1` with scope `migrated-private`. The usual `root` key
+continues to mean the conventional `PrimarySync`; there is no alias or
+automatic switch. Select the migrated library explicitly:
+
+```bash
+icloud photos libraries
+icloud photos list --library 'migrated:PrimarySync1' --limit 20
+icloud photos download PHOTO_ID --library 'migrated:PrimarySync1' --output photo.jpg
+```
+
+The SDK provides the same read-only library through
+`api.photos.libraries["migrated:PrimarySync1"]`. The authenticated private
+database, account, session and full discovered zone identity are retained for
+reads. If discovery is ambiguous, ownership is missing, or indexing is not
+ready, the library is not exposed. The bounded preview remains a diagnostic
+option during indexing.
+
+Album or asset mutations, uploads, shared-album copies, sync, watch and cursor
+operations are not supported for migrated libraries. No conventional root
+manifest or cursor is reused. Persistent resumable download checkpoints are
+not supported for this scope.
 
 CloudKit readiness checks make up to three attempts for active indexing,
 isolated `ATOMIC_ERROR` records and HTTP 502, 503 or 504. Authentication
