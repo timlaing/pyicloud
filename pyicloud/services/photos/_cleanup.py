@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import hashlib
 import json
 from typing import Any
@@ -53,7 +54,7 @@ def _deleted(record: CKRecord) -> bool:
 def _zone_matches(record: CKRecord, zone: dict[str, Any]) -> bool:
     reference = record.fields.get_value("masterRef")
     return all(
-        identity is None or identity.model_dump(exclude_none=True) == zone
+        identity is not None and identity.model_dump(exclude_none=True) == zone
         for identity in (record.zoneID, getattr(reference, "zoneID", None))
     )
 
@@ -67,21 +68,16 @@ def _inventory(library: Any, kind: SmartAlbumEnum) -> dict[str, CKRecord]:
     return records
 
 
-def _changes(
-    client: Any,
-    route: dict[str, Any],
-    zone: dict[str, Any],
-    missing: set[str],
-    active: set[str],
-) -> dict[str, CKRecord]:
+def _change_records(
+    client: Any, route: dict[str, Any], zone: dict[str, Any]
+) -> Iterator[CKRecord | CKTombstoneRecord]:
+    """Yield records while verifying the feed, raising if it is incomplete."""
     request = CKZoneChangesZoneReq(
         zoneID=CKZoneID(**route),
         desiredKeys=_FIELDS,
         desiredRecordTypes=["CPLAsset"],
         reverse=True,
     )
-    found: dict[str, CKRecord] = {}
-    seen: set[str] = set()
     tokens: set[str] = set()
     for page in client.iter_changes(zone_req=request):
         if (
@@ -91,34 +87,46 @@ def _changes(
         ):
             raise PhotosServiceException("Invalid Photos cleanup change page.")
         tokens.add(page.syncToken)
-        for record in page.records:
-            if isinstance(record, CKTombstoneRecord):
-                found.pop(record.recordName, None)
-                seen.add(record.recordName)
-                continue
-            if (
-                not isinstance(record, CKRecord)
-                or record.recordType != "CPLAsset"
-                or not _zone_matches(record, zone)
-            ):
-                raise PhotosServiceException("Unexpected Photos cleanup record.")
-            name = record.recordName
-            if name in seen:
-                found.pop(name, None)
-                if not _deleted(record) and not _master(record):
-                    raise PhotosServiceException("Missing duplicate master reference.")
-                active.add(_master(record))
-                continue
-            seen.add(name)
-            if not _deleted(record):
-                if not _master(record):
-                    raise PhotosServiceException("Incomplete Photos master reference.")
-                active.add(_master(record))
-            elif name in missing:
-                found[name] = record
+        yield from page.records
         if not page.moreComing:
-            return found
+            return
     raise PhotosServiceException("Incomplete Photos change feed.")
+
+
+def _changes(
+    client: Any,
+    route: dict[str, Any],
+    zone: dict[str, Any],
+    missing: set[str],
+    active: set[str],
+) -> dict[str, CKRecord]:
+    found: dict[str, CKRecord] = {}
+    seen: set[str] = set()
+    for record in _change_records(client, route, zone):
+        if isinstance(record, CKTombstoneRecord):
+            found.pop(record.recordName, None)
+            seen.add(record.recordName)
+            continue
+        if (
+            not isinstance(record, CKRecord)
+            or record.recordType != "CPLAsset"
+            or not _zone_matches(record, zone)
+        ):
+            raise PhotosServiceException("Unexpected Photos cleanup record.")
+        name = record.recordName
+        deleted = _deleted(record)
+        master = _master(record)
+        if not deleted and not master:
+            raise PhotosServiceException("Incomplete Photos master reference.")
+        if name in seen:
+            found.pop(name, None)
+            active.add(master)
+        elif not deleted:
+            active.add(master)
+        elif name in missing:
+            found[name] = record
+        seen.add(name)
+    return found
 
 
 def _same_revision(record: Any, source: CKRecord, zone: dict[str, Any]) -> bool:
@@ -139,44 +147,37 @@ def _same_revision(record: Any, source: CKRecord, zone: dict[str, Any]) -> bool:
     )
 
 
-def removal_evidence(
+def _private_candidates(
     library: Any, missing: set[str], active: set[str]
+) -> dict[str, CKRecord]:
+    """Require the deleted inventory and exclude any hidden master."""
+    hidden = _inventory(library, SmartAlbumEnum.HIDDEN)
+    active.update(_master(record) for record in hidden.values())
+    if "" in active:
+        return {}
+    deleted = _inventory(library, SmartAlbumEnum.RECENTLY_DELETED)
+    return {
+        name: record
+        for name, record in deleted.items()
+        if name in missing and name not in hidden
+    }
+
+
+def _verified_removals(
+    library: Any,
+    client: Any,
+    route: dict[str, Any],
+    zone: dict[str, Any],
+    changes: dict[str, CKRecord],
+    active: set[str],
+    deleted: dict[str, CKRecord] | None,
 ) -> dict[str, str]:
-    """Require a zone-bound revision and a separate, matching current lookup."""
-    client = getattr(library, "_client", None)
-    if (
-        not missing
-        or client is None
-        or library.scope not in ("private", "shared-library")
-        or "" in active
-    ):
-        return {}
-    private = library.scope == "private"
-    if private:
-        hidden = _inventory(library, SmartAlbumEnum.HIDDEN)
-        active.update(_master(r) for r in hidden.values())
-        if "" in active:
-            return {}
-        missing = missing - hidden.keys()
-        deleted = _inventory(library, SmartAlbumEnum.RECENTLY_DELETED)
-        missing = missing & deleted.keys()
-    if not missing:
-        return {}
-    route = dict(library.zone_id)
-    zone = bound_zone(library)
-    if (
-        not zone
-        or (private or getattr(library, "database_scope", None) == "shared")
-        and not zone.get("ownerRecordName")
-    ):
-        return {}
-    changes = _changes(client, route, zone, missing, active)
     verified = {}
     for name, record in changes.items():
         master = _master(record)
         if not master or master in active or record.fields.get_value("isHidden") == 1:
             continue
-        if private and not _same_revision(deleted[name], record, zone):
+        if deleted is not None and not _same_revision(deleted[name], record, zone):
             continue
         records = client.lookup(
             record_names=[name], zone_id=CKZoneIDReq(**route), desired_keys=_FIELDS
@@ -194,3 +195,33 @@ def removal_evidence(
                 json.dumps(identity, sort_keys=True).encode()
             ).hexdigest()
     return verified
+
+
+def removal_evidence(
+    library: Any, missing: set[str], active: set[str]
+) -> dict[str, str]:
+    """Require a zone-bound revision and a separate, matching current lookup."""
+    client = getattr(library, "_client", None)
+    if (
+        not missing
+        or client is None
+        or library.scope not in ("private", "shared-library")
+        or "" in active
+    ):
+        return {}
+    private = library.scope == "private"
+    deleted = _private_candidates(library, missing, active) if private else None
+    if deleted is not None:
+        missing = set(deleted)
+    if not missing:
+        return {}
+    route = dict(library.zone_id)
+    zone = bound_zone(library)
+    if (
+        not zone
+        or (private or getattr(library, "database_scope", None) == "shared")
+        and not zone.get("ownerRecordName")
+    ):
+        return {}
+    changes = _changes(client, route, zone, missing, active)
+    return _verified_removals(library, client, route, zone, changes, active, deleted)

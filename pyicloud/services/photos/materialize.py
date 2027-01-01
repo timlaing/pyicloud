@@ -181,15 +181,37 @@ def verified_xmp_sidecar(path: Path, asset_record: Any) -> bool:
         before = sidecar.lstat()
         if not stat.S_ISREG(before.st_mode) or before.st_size != len(expected):
             return False
-        with sidecar.open("rb") as handle:
+        # Verify the actual opened file, not just its path. Non-blocking open
+        # also prevents a substituted FIFO from hanging verification.
+        with os.fdopen(
+            os.open(
+                sidecar,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0),
+            ),
+            "rb",
+        ) as handle:
+            if not _same_sidecar_snapshot(before, os.fstat(handle.fileno())):
+                return False
             if handle.read(len(expected) + 1) != expected:
                 return False
-        after = sidecar.lstat()
-        return (
-            os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
-        )
+            if not _same_sidecar_snapshot(before, os.fstat(handle.fileno())):
+                return False
+        return _same_sidecar_snapshot(before, sidecar.lstat())
     except (OSError, ValueError, OverflowError, ElementTree.ParseError):
         return False
+
+
+def _same_sidecar_snapshot(before: os.stat_result, after: os.stat_result) -> bool:
+    """Compare the verified file identity and revision at each read boundary."""
+    return (
+        stat.S_ISREG(after.st_mode)
+        and os.path.samestat(before, after)
+        and before.st_size == after.st_size
+        and before.st_mtime_ns == after.st_mtime_ns
+        and before.st_ctime_ns == after.st_ctime_ns
+    )
 
 
 def _xmp_bytes(metadata: PhotoXmpMetadata) -> bytes:

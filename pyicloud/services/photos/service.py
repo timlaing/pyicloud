@@ -32,6 +32,7 @@ from pyicloud.common.cloudkit import (
     CKZoneChangesZoneReq,
     CKZoneID,
     CKZoneIDReq,
+    CKZoneListZone,
 )
 from pyicloud.const import CONTENT_TYPE, CONTENT_TYPE_TEXT
 from pyicloud.exceptions import (
@@ -3550,29 +3551,13 @@ class PhotosService(BaseService):
             LOGGER.debug("Private CloudKit photos zones unavailable", exc_info=True)
             self._discover_shared_typed_zones(libraries)
             return False
-        primary = [
-            zone
-            for zone in private_zones.zones
-            if not zone.deleted and zone.zoneID.zoneName == PRIMARY_ZONE["zoneName"]
-        ]
-        if len(primary) == 1:
-            self._private_primary_zone = primary[0].zoneID.model_dump(exclude_none=True)
-            self._private_primary_binding = (
-                self.params.get("dsid"),
-                self.service_endpoint,
-            )
+        self._bind_private_primary(private_zones.zones)
         for zone in private_zones.zones:
             if zone.deleted:
                 continue
             zone_dict = zone.zoneID.model_dump(exclude_none=True)
             zone_name = zone.zoneID.zoneName
             if zone_name == PRIMARY_ZONE["zoneName"]:
-                self._get_root_library().current_sync_token = (
-                    zone.syncToken
-                    if len(primary) == 1
-                    and zone.zoneID.zoneType in (None, PRIMARY_ZONE["zoneType"])
-                    else None
-                )
                 continue
             key = zone_name
             scope = (
@@ -3591,6 +3576,27 @@ class PhotosService(BaseService):
                 scope=scope,
             )
         return self._discover_shared_typed_zones(libraries)
+
+    def _bind_private_primary(self, zones: list[CKZoneListZone]) -> None:
+        """Bind the primary cursor only to one live, correctly typed zone."""
+        primary = [
+            zone
+            for zone in zones
+            if not zone.deleted and zone.zoneID.zoneName == PRIMARY_ZONE["zoneName"]
+        ]
+        if len(primary) == 1:
+            self._private_primary_zone = primary[0].zoneID.model_dump(exclude_none=True)
+            self._private_primary_binding = (
+                self.params.get("dsid"),
+                self.service_endpoint,
+            )
+        for zone in primary:
+            self._get_root_library().current_sync_token = (
+                zone.syncToken
+                if len(primary) == 1
+                and zone.zoneID.zoneType in (None, PRIMARY_ZONE["zoneType"])
+                else None
+            )
 
     def _discover_shared_typed_zones(
         self,

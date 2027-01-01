@@ -239,7 +239,7 @@ class SQLitePhotoSyncState:
         # ownership or prove that existing file bytes were downloaded.
         self.conn.execute(
             "UPDATE synced_resources SET archived = 1, local_digest = NULL, "
-            "file_identity = NULL, source_digest = NULL"
+            "file_identity = NULL, source_digest = NULL, file_checksum = NULL"
         )
         self.conn.execute(
             "DELETE FROM sync_meta WHERE key IN ('sync_cursor', 'verified_sync_cursor')"

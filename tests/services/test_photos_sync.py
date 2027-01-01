@@ -2579,7 +2579,8 @@ def test_retention_waits_for_stable_inventory() -> None:
             result = run_photo_sync(
                 service, PhotoSyncOptions(folder, keep_icloud_recent_days=0)
             )
-        assert not first.deleted and not second.deleted
+        assert not first.deleted
+        assert not second.deleted
         assert result.downloaded_count == 2
         assert any(item.reason == "unstable-inventory" for item in result.items)
 
@@ -2854,7 +2855,8 @@ def test_owned_xmp_refresh_and_early_stop() -> None:
         result = _sync_case(
             folder, [first, second], "2", xmp_sidecar=True, until_found=1
         )
-        assert result.downloaded_count == 1 and result.exported_count == 2
+        assert result.downloaded_count == 1
+        assert result.exported_count == 2
         assert any(item.reason == "xmp-refreshed" for item in result.items)
         assert sidecar.read_bytes() != old
         assert first.downloaded_versions == ["original"]
@@ -3017,7 +3019,8 @@ def test_xmp_new_sidecar_redirect_and_publication_identity() -> None:
             pytest.raises(OSError, match="metadata changed"),
         ):
             exporter.export(path, "a", "original", record, preview=False)
-        assert sidecar.exists() and not list(registry.iter_resources())
+        assert sidecar.exists()
+        assert not list(registry.iter_resources())
 
 
 def test_xmp_refresh_does_not_widen_permissions() -> None:
@@ -3054,3 +3057,134 @@ def test_xmp_preview_reserves_sidecar_paths() -> None:
         ]
         assert actual == names
         assert (folder / "a.jpg.xmp").read_bytes() != b"b:original"
+
+
+def test_resource_compatibility_dict_preserves_file_checksum() -> None:
+    """Legacy callers receive the independently tracked resource revision."""
+    resource = PhotoResource("original", "a.jpg", None, 1, "image", "content")
+    assert resource.as_dict()["file_checksum"] is None
+    resource.file_checksum = "revision"
+    assert resource.as_dict()["file_checksum"] == "revision"
+    assert resource.as_dict()["checksum"] == "content"
+
+
+def test_binding_legacy_owner_invalidates_file_checksum() -> None:
+    """Account attribution cannot inherit unverified resource revisions."""
+    with _review_temp() as folder, SQLitePhotoSyncState(folder / "state.db") as state:
+        state.upsert_resource(
+            SyncedPhotoResource(
+                "a",
+                "original",
+                "a.jpg",
+                file_checksum="old",
+                local_digest="digest",
+                source_digest="source",
+                file_identity="identity",
+            )
+        )
+        assert state.bind_owner("account")
+        entry = state.get_resource("a", "original")
+        assert entry is not None
+        assert entry.file_checksum is None
+        assert entry.local_digest is None
+        assert entry.source_digest is None
+        assert entry.file_identity is None
+        assert entry.archived
+        entry.file_checksum = "verified"
+        state.upsert_resource(entry)
+        assert state.bind_owner("account")
+        entry = state.get_resource("a", "original")
+        assert entry is not None
+        assert entry.file_checksum == "verified"
+
+
+@pytest.mark.parametrize(
+    "swap",
+    [
+        "symlink",
+        "regular",
+        pytest.param(
+            "fifo",
+            marks=pytest.mark.skipif(
+                not hasattr(os, "mkfifo"), reason="FIFO support is unavailable"
+            ),
+        ),
+    ],
+)
+def test_xmp_verification_rejects_replaced_file(swap: str) -> None:
+    """A path swapped after lstat must not be trusted or block the reader."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        path = folder / "a.jpg"
+        sidecar = folder / "a.jpg.xmp"
+        materialize_module.write_xmp_sidecar(
+            path=path, asset_record=asset._asset_record, dry_run=False
+        )
+        data = sidecar.read_bytes()
+        outside = folder / "other.xmp"
+        outside.write_bytes(data)
+        original_open = os.open
+
+        def replaced_open(file: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if file == sidecar:
+                sidecar.unlink()
+                if swap == "symlink":
+                    sidecar.symlink_to(outside)
+                elif swap == "fifo":
+                    os.mkfifo(sidecar)
+                else:
+                    sidecar.write_bytes(data)
+            return original_open(file, flags, *args, **kwargs)
+
+        try:
+            with patch.object(os, "open", side_effect=replaced_open):
+                assert not materialize_module.verified_xmp_sidecar(
+                    path, asset._asset_record
+                )
+            assert outside.read_bytes() == data
+        finally:
+            sidecar.unlink(missing_ok=True)
+
+
+def test_xmp_verification_rejects_mismatched_bytes_and_missing_record() -> None:
+    """Exact length alone cannot establish that metadata is current."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        path = folder / "a.jpg"
+        sidecar = folder / "a.jpg.xmp"
+        record = asset._asset_record
+        materialize_module.write_xmp_sidecar(
+            path=path, asset_record=record, dry_run=False
+        )
+        assert materialize_module.verified_xmp_sidecar(path, record)
+        sidecar.write_bytes(b"x" * sidecar.stat().st_size)
+        assert not materialize_module.verified_xmp_sidecar(path, record)
+        assert not materialize_module.verified_xmp_sidecar(path, None)
+
+
+def test_xmp_verification_rejects_change_during_read() -> None:
+    """Do not accept previously read bytes if the opened file changes."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        path = folder / "a.jpg"
+        sidecar = folder / "a.jpg.xmp"
+        record = asset._asset_record
+        materialize_module.write_xmp_sidecar(
+            path=path, asset_record=record, dry_run=False
+        )
+        original_fstat = os.fstat
+        calls = 0
+
+        def changed(fd: int) -> os.stat_result:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                info = sidecar.stat()
+                os.utime(
+                    sidecar, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000)
+                )
+            return original_fstat(fd)
+
+        with patch.object(os, "fstat", side_effect=changed):
+            assert not materialize_module.verified_xmp_sidecar(path, record)
+        assert calls == 2

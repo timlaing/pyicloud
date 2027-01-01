@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Sized
 from contextlib import nullcontext
+from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import errno
@@ -370,10 +371,6 @@ def run_photo_sync(  # noqa: S3776
         if options.recent is not None:
             cutoff = datetime.now(timezone.utc) - timedelta(days=options.recent)
         now_local = datetime.now().astimezone()
-        # Evaluate retention eligibility for previews without executing deletion.
-        retention_check_options: PhotoSyncOptions = replace(
-            options, dry_run=False, only_print_filenames=False
-        )
 
         incomplete: list[str] = []
         assets = _iter_sync_assets(service, selected_library, options, incomplete)
@@ -686,7 +683,8 @@ def run_photo_sync(  # noqa: S3776
                     result.skipped_count += 1
             if _should_delete_remote_asset(
                 asset=asset,
-                options=retention_check_options,
+                options=options,
+                preview=preview,
                 asset_ready_for_delete=asset_ready_for_delete and complete_original,
                 asset_confirmed_local=asset_confirmed_local or preview,
                 now_local=now_local,
@@ -1218,10 +1216,11 @@ def _should_delete_remote_asset(
     asset_ready_for_delete: bool,
     asset_confirmed_local: bool,
     now_local: datetime,
+    preview: bool = False,
 ) -> bool:
     if options.keep_icloud_recent_days is None:
         return False
-    if options.only_print_filenames or options.dry_run:
+    if options.only_print_filenames or (options.dry_run and not preview):
         return False
     if not asset_ready_for_delete or not asset_confirmed_local:
         return False
@@ -1685,7 +1684,8 @@ def _protect_archive(
     ):
         return False
     for entry in entries:
-        protected: SyncedPhotoResource = replace(entry, archived=True)
+        protected = copy(entry)
+        protected.archived = True
         _store_claim(
             registry, _claimant(scope, entry.asset_id, entry.resource_key), protected
         )

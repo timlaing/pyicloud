@@ -21,18 +21,29 @@ from tests.test_cov_photos_cloudkit_service import _raw_library
 
 
 def _asset(
-    name: str = "a", master: str = "m", deleted: int = 1, hidden: int = 0
+    name: str = "a",
+    master: str = "m",
+    deleted: int = 1,
+    hidden: int = 0,
+    *,
+    zone: dict[str, str] | None = None,
 ) -> CKRecord:
+    if zone is None:
+        zone = {"zoneName": "PrimarySync", "ownerRecordName": "expected"}
     fields: dict[str, Any] = {
         "isDeleted": {"type": "INT64", "value": deleted},
         "isHidden": {"type": "INT64", "value": hidden},
     }
     if master:
-        fields["masterRef"] = {"type": "REFERENCE", "value": {"recordName": master}}
+        fields["masterRef"] = {
+            "type": "REFERENCE",
+            "value": {"recordName": master, "zoneID": zone},
+        }
     return CKRecord.model_validate({
         "recordName": name,
         "recordType": "CPLAsset",
         "recordChangeTag": "rev",
+        "zoneID": zone,
         "fields": fields,
     })
 
@@ -49,14 +60,19 @@ class Album(list[Any]):
 def _library(scope: str = "private") -> tuple[Any, Any, Any]:
     name = "PrimarySync" if scope == "private" else "zone"
     client = Mock()
+    zone = (
+        {"zoneName": name, "ownerRecordName": "expected"}
+        if scope == "private"
+        else {"zoneName": name}
+    )
     page = SimpleNamespace(
         zoneID=CKZoneID(zoneName=name),
         syncToken="1",
         moreComing=False,
-        records=[_asset()],
+        records=[_asset(zone=zone)],
     )
     client.iter_changes.return_value = [page]
-    client.lookup.return_value.records = [_asset()]
+    client.lookup.return_value.records = [_asset(zone=zone)]
     library = SimpleNamespace(
         scope=scope,
         _client=client,
@@ -64,7 +80,7 @@ def _library(scope: str = "private") -> tuple[Any, Any, Any]:
         service=SimpleNamespace(
             private_primary_zone={"zoneName": name, "ownerRecordName": "expected"}
         ),
-        albums={"Hidden": Album(), "Recently Deleted": Album([_asset()])},
+        albums={"Hidden": Album(), "Recently Deleted": Album([_asset(zone=zone)])},
     )
     return library, page, client
 
@@ -115,26 +131,28 @@ def test_shared_change_pages() -> None:
     last = SimpleNamespace(zoneID=page.zoneID, syncToken="2", moreComing=False)
     client.iter_changes.return_value = [page, last]
     for record in [
-        _asset("other", deleted=0, hidden=1),
-        _asset(),
+        _asset("other", deleted=0, hidden=1, zone=library.zone_id),
+        _asset(zone=library.zone_id),
         CKTombstoneRecord(recordName="a", deleted=True),
     ]:
         last.records = [record]
         assert not removal_evidence(library, {"a"}, set())
-    for invalid in [None, _asset("b", "", 0), _asset("a", "", 0)]:
+    for invalid in [
+        None,
+        _asset("b", "", 0, zone=library.zone_id),
+        _asset("a", "", 0, zone=library.zone_id),
+    ]:
         last.records = [invalid]
         with pytest.raises(PhotosServiceException):
             removal_evidence(library, {"a"}, set())
 
 
 def _owned(owner: str) -> CKRecord:
-    return _asset().model_copy(
-        update={"zoneID": CKZoneID(zoneName="PrimarySync", ownerRecordName=owner)}
-    )
+    return _asset(zone={"zoneName": "PrimarySync", "ownerRecordName": owner})
 
 
 def test_cleanup_owner_binding() -> None:
-    """Absent zone fields can inherit a verified route, explicit conflicts cannot."""
+    """Both record and master must match the verified owner."""
     library, page, client = _library()
     client.lookup.return_value.records = [_owned("expected")]
     first = removal_evidence(library, {"a"}, set())
@@ -150,6 +168,9 @@ def test_cleanup_owner_binding() -> None:
         removal_evidence(library, {"a"}, set())
     page.records = [_asset()]
     library.service.private_primary_zone["ownerRecordName"] = "new"
+    page.records = [_owned("new")]
+    library.albums["Recently Deleted"] = Album([_owned("new")])
+    client.lookup.return_value.records = [_owned("new")]
     assert removal_evidence(library, {"a"}, set())["a"] != first["a"]
     library.service.private_primary_zone = None
     assert not removal_evidence(library, {"a"}, set())
@@ -169,6 +190,8 @@ def test_shared_cleanup_requires_discovered_owner() -> None:
     with pytest.raises(PhotosServiceException, match="Invalid"):
         removal_evidence(library, {"a"}, set())
     page.zoneID = CKZoneID(**library.zone_id)
+    page.records = [_asset(zone=library.zone_id)]
+    client.lookup.return_value.records = [_asset(zone=library.zone_id)]
     assert removal_evidence(library, {"a"}, set())
     client.lookup.return_value.records = [
         _asset().model_copy(
@@ -255,3 +278,53 @@ def test_master_reference_cannot_cross_zones() -> None:
     )
     client.lookup.return_value.records = [record]
     assert not removal_evidence(library, {"a"}, set())
+
+
+@pytest.mark.parametrize("source", ["changes", "deleted", "lookup"])
+@pytest.mark.parametrize("missing", ["record", "master"])
+def test_missing_cleanup_zone_identity(source: str, missing: str) -> None:
+    """Missing zone fields never authorize removal in any evidence source."""
+    library, page, client = _library()
+    record = _asset()
+    if missing == "record":
+        record.zoneID = None
+    else:
+        record.fields.get_value("masterRef").zoneID = None
+    if source == "changes":
+        page.records = [record]
+        with pytest.raises(PhotosServiceException, match="Unexpected"):
+            removal_evidence(library, {"a"}, set())
+        client.lookup.assert_not_called()
+        return
+    if source == "deleted":
+        library.albums["Recently Deleted"] = Album([record])
+    else:
+        client.lookup.return_value.records = [record]
+    assert not removal_evidence(library, {"a"}, set())
+
+
+def test_cleanup_rejects_empty_master_even_with_zone() -> None:
+    """A matching zone cannot substitute for a missing master identifier."""
+    library, page, client = _library()
+    record = _asset(deleted=0)
+    record.fields.get_value("masterRef").recordName = ""
+    page.records = [record]
+    with pytest.raises(PhotosServiceException, match="Incomplete Photos master"):
+        removal_evidence(library, {"a"}, set())
+    client.lookup.assert_not_called()
+
+
+def test_cleanup_ignores_unrelated_deleted_records() -> None:
+    """Unrelated deleted revisions are not candidates for lookup."""
+    library, page, client = _library()
+    page.records = [_asset("other")]
+    assert not removal_evidence(library, {"a"}, set())
+    client.lookup.assert_not_called()
+
+
+def test_cleanup_without_candidates_never_reads_cloudkit() -> None:
+    """An incomplete active inventory or empty candidate set is not evidence."""
+    library, _, client = _library()
+    assert not removal_evidence(library, set(), set())
+    assert not removal_evidence(library, {"a"}, {""})
+    client.iter_changes.assert_not_called()

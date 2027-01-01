@@ -42,6 +42,7 @@ class PhotoResource:
             "size": self.size,
             "type": self.type,
             "checksum": self.checksum,
+            "file_checksum": self.file_checksum,
             "width": self.width,
             "height": self.height,
         }
