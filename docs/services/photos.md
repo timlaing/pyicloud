@@ -168,12 +168,21 @@ Invalid combinations are rejected before authentication or state access.
 - Local cleanup requires an unfiltered private-library inventory and explicit
   remote deletion confirmed by a fresh lookup and a change page matching the requested
   zone, including its owner and type. Hidden, absent or unresolved records alone do not
-  authorize cleanup. Edited, replaced and unverified local files are
-  preserved. Cleanup detaches a candidate into a temporary quarantine name,
-  verifies its identity and content, then removes only a matching file. If an
-  interruption or competing writer prevents restoration, look for
-  `.pyicloud-quarantine-*` files in the original directory before retrying.
-  Do not delete these files without checking their contents.
+  authorize cleanup. Cleanup checks every tracked resource of an asset before
+  moving any of them. A missing, changed, archived, edited, linked or unverified
+  member protects the entire group, including both halves of a Live Photo.
+  Adjacent XMP files also protect the group because their local ownership is
+  not tracked yet. Cleanup stages the whole verified group in a private
+  directory under `.pyicloud-state/cleanup-pending` and verifies it again
+  before removing the manifest claims and permanently deleting the staged
+  files. An ordinary move failure restores detached files without replacing
+  a competing arrival. An interruption, conflicting restoration, or uncertain
+  database commit may leave files and a receipt in that directory. Sync refuses
+  to continue while a pending receipt exists. Inspect the receipt, original
+  paths, staged files and both manifests before manually reconciling the
+  transaction; do not delete the pending directory to bypass this safeguard.
+  Older interrupted versions may have left `.pyicloud-quarantine-*` files in
+  the original directory. Preserve those files until inspected as well.
 - Existing files are never replaced during sync. Modified or conflicting
   files are preserved and new copies receive alternate names. Existing XMP
   sidecars are also preserved. With `--xmp-sidecar`, remote retention requires

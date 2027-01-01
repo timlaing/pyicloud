@@ -28,6 +28,7 @@ from pyicloud.services.photos import (
     PhotoSyncOptions,
 )
 from pyicloud.services.photos.state import (
+    SQLitePhotoSyncState,
     SyncedPhotoResource,
     create_photo_sync_state,
 )
@@ -309,7 +310,7 @@ def test_run_photo_sync_keeps_asset_when_remote_delete_fails() -> None:
 
 
 def test_run_photo_sync_auto_delete_skips_current_and_missing_paths() -> None:
-    """Auto-delete should keep current entries and drop stale missing entries."""
+    """Auto-delete should preserve current entries and retain missing claims."""
 
     first_service = DummyService(
         DummyAlbum(
@@ -344,8 +345,13 @@ def test_run_photo_sync_auto_delete_skips_current_and_missing_paths() -> None:
             assert run_photo_sync(second_service, cleanup).deleted_count == 0
             result = run_photo_sync(second_service, cleanup)
 
-    assert result.deleted_count == 1
-    assert any(item.path == "gone.jpg" for item in result.items)
+        with SQLitePhotoSyncState(options.state_path()) as state:
+            assert state.get_resource("asset-gone", "original") is not None
+    assert result.deleted_count == 0
+    assert any(
+        item.path == "gone.jpg" and item.reason == "cleanup-group-protected"
+        for item in result.items
+    )
 
 
 def test_resolve_library_errors() -> None:

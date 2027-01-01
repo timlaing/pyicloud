@@ -364,6 +364,16 @@ class SQLitePhotoSyncState:
         )
         self.conn.commit()
 
+    def delete_resources(self, keys: list[tuple[str, str]]) -> None:
+        """Forget a complete asset group in one database transaction."""
+        with self.conn:
+            for key in keys:
+                self.conn.execute(
+                    "DELETE FROM synced_resources "
+                    "WHERE asset_id = ? AND resource_key = ?",
+                    key,
+                )
+
     def iter_resources(self) -> Iterator[SyncedPhotoResource]:
         """Iterate all tracked resources for this sync target."""
 
@@ -478,14 +488,33 @@ def create_photo_sync_state(
     return SQLitePhotoSyncState(db_path, preview=preview)
 
 
+def pending_cleanup_root(directory: Path) -> Path:
+    """Locate the private journal directory without following redirects."""
+    root = directory.resolve() / SYNC_STATE_DIRECTORY / "cleanup-pending"
+    if root.parent.is_symlink() or root.is_symlink():
+        raise PhotosServiceException("Refusing redirected Photos cleanup state.")
+    return root
+
+
+def require_no_pending_cleanup(directory: Path) -> None:
+    """Never reconcile a partial filesystem transaction from inventory alone."""
+    root = pending_cleanup_root(directory)
+    if root.exists() and (not root.is_dir() or any(root.iterdir())):
+        raise PhotosServiceException(
+            f"Interrupted Photos cleanup requires manual recovery in {root}."
+        )
+
+
 @contextmanager
-def lock_photo_destination(directory: Path) -> Generator[None, None, None]:
+def lock_photo_destination(
+    directory: Path, *, allow_pending_cleanup: bool = False
+) -> Generator[None, None, None]:
     """Serialize cooperating sync writers, including different state targets.
 
     SQLite releases the lock on process exit. The empty lock database remains
     on disk; deleting it during another sync would defeat coordination.
     """
-    root = directory.resolve() / SYNC_STATE_DIRECTORY
+    root = pending_cleanup_root(directory).parent
     root.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(root / "writer.sqlite3", timeout=0)
     try:
@@ -495,6 +524,8 @@ def lock_photo_destination(directory: Path) -> Generator[None, None, None]:
             raise PhotosServiceException(
                 "Another sync holds the destination lock."
             ) from exc
+        if not allow_pending_cleanup:
+            require_no_pending_cleanup(directory)
         yield
     finally:
         conn.close()

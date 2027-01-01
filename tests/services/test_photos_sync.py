@@ -2113,13 +2113,18 @@ def test_cleanup_quarantine_preserves_both_concurrent_files() -> None:
             source.write_bytes(b"second replacement")
 
         assert _sync_case(destination, [], "2", auto_delete=True).deleted_count == 0
-        with patch("pyicloud.services.photos.sync.os.replace", side_effect=race):
-            result = _sync_case(destination, [], "2", auto_delete=True)
-        assert result.deleted_count == 0
+        with (
+            patch("pyicloud.services.photos.sync.os.replace", side_effect=race),
+            pytest.raises(PhotosServiceException, match="could not safely restore"),
+        ):
+            _sync_case(destination, [], "2", auto_delete=True)
         assert path.read_bytes() == b"second replacement"
-        assert [p.read_bytes() for p in destination.glob(".pyicloud-quarantine-*")] == [
+        pending = destination / ".pyicloud-state" / "cleanup-pending"
+        assert [p.read_bytes() for p in pending.glob("*/media-*")] == [
             b"first replacement"
         ]
+        with pytest.raises(PhotosServiceException, match="manual recovery"):
+            _sync_case(destination, [], "3", auto_delete=True)
 
 
 def test_identical_replacement_is_not_owned() -> None:
@@ -2732,3 +2737,134 @@ def test_cleanup_requires_consecutive_revisions() -> None:
         _sync_case(folder, [asset], "3", auto_delete=True)
         assert not _sync_case(folder, [], "4", auto_delete=True).deleted_count
         assert _sync_case(folder, [], "4", auto_delete=True).deleted_count == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["still", "motion", "missing", "link", "sidecar", "sidecar-link", "archive"],
+)
+def test_cleanup_protects_whole_asset_group(change: str) -> None:
+    """No member of an incomplete or changed Live Photo may be removed."""
+    with _review_temp() as folder:
+        _sync_case(folder, [_live_sync_asset(), DummyAsset("other", "other.jpg")])
+        still, motion = folder / "live.jpg", folder / "live.mov"
+        if change == "still":
+            still.write_bytes(b"edited")
+        elif change == "motion":
+            motion.write_bytes(b"edited")
+        elif change == "missing":
+            motion.unlink()
+        elif change == "link":
+            os.link(motion, folder / "user.mov")
+        elif change == "sidecar":
+            (folder / "live.jpg.xmp").write_bytes(b"metadata")
+        elif change == "sidecar-link":
+            (folder / "live.xmp").symlink_to(folder / "absent")
+        else:
+            with SQLitePhotoSyncState(PhotoSyncOptions(folder).state_path()) as state:
+                entry = state.get_resource("live", "original_video")
+                assert entry is not None
+                entry.archived = True
+                state.upsert_resource(entry)
+
+        assert _sync_case(folder, [], "2", auto_delete=True).deleted_count == 0
+        preview = _sync_case(folder, [], "2", auto_delete=True, dry_run=True)
+        assert [i.action for i in preview.items if i.asset_id == "live"] == [
+            "skipped"
+        ] * 2
+        assert preview.listed_count == 1
+        result = _sync_case(folder, [], "2", auto_delete=True)
+        assert result.deleted_count == 1
+        assert still.exists()
+        assert motion.exists() == (change != "missing")
+        with SQLitePhotoSyncState(PhotoSyncOptions(folder).state_path()) as state:
+            assert state.get_resource("live", "original")
+            assert state.get_resource("live", "original_video")
+
+
+def test_cleanup_group_rollback_can_retry() -> None:
+    """A failure moving the second member restores the first and keeps ownership."""
+    with _review_temp() as folder:
+        _sync_case(folder, [_live_sync_asset()])
+        assert not _sync_case(folder, [], "2", auto_delete=True).deleted_count
+        real_replace = os.replace
+
+        def fail_second(source: Path, target: Path) -> None:
+            if source.name == "live.mov":
+                raise OSError("locked")
+            real_replace(source, target)
+
+        with patch.object(os, "replace", side_effect=fail_second):
+            result = _sync_case(folder, [], "2", auto_delete=True)
+        assert not result.deleted_count
+        assert (folder / "live.jpg").read_bytes() == b"live:original"
+        assert (folder / "live.mov").read_bytes() == b"live:original_video"
+        pending = folder / ".pyicloud-state" / "cleanup-pending"
+        assert not list(pending.iterdir())
+        assert _sync_case(folder, [], "2", auto_delete=True).deleted_count == 2
+
+
+def test_cleanup_group_interrupted_after_first_move() -> None:
+    """A crash leaves a durable path mapping and blocks subsequent sync."""
+    with _review_temp() as folder:
+        _sync_case(folder, [_live_sync_asset()])
+        assert not _sync_case(folder, [], "2", auto_delete=True).deleted_count
+        real_replace = os.replace
+
+        def interrupt(source: Path, target: Path) -> None:
+            if source.name == "live.mov":
+                raise KeyboardInterrupt
+            real_replace(source, target)
+
+        with (
+            patch.object(os, "replace", side_effect=interrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            _sync_case(folder, [], "2", auto_delete=True)
+        pending = folder / ".pyicloud-state" / "cleanup-pending"
+        assert len(list(pending.glob("*/receipt.json"))) == 1
+        assert [p.read_bytes() for p in pending.glob("*/media-*")] == [b"live:original"]
+        assert (folder / "live.mov").read_bytes() == b"live:original_video"
+        with SQLitePhotoSyncState(PhotoSyncOptions(folder).state_path()) as state:
+            assert state.resource_count() == 2
+            assert state.get_sync_cursor() is None
+        with pytest.raises(PhotosServiceException, match="manual recovery"):
+            _sync_case(folder, [_live_sync_asset()])
+
+
+@pytest.mark.parametrize("fail_at", ["manifest", "registry", "purge"])
+def test_cleanup_group_uncertain_commit_preserves_receipt(fail_at: str) -> None:
+    """Neither an incomplete database commit nor purge can look successful."""
+    with _review_temp() as folder:
+        _sync_case(folder, [_live_sync_asset()])
+        assert not _sync_case(folder, [], "2", auto_delete=True).deleted_count
+        delete_resources = SQLitePhotoSyncState.delete_resources
+        unlink = Path.unlink
+
+        def fail_commit(
+            state: SQLitePhotoSyncState, keys: list[tuple[str, str]]
+        ) -> None:
+            registry = state.db_path.name == "paths.sqlite3"
+            if fail_at == ("registry" if registry else "manifest"):
+                raise sqlite3.OperationalError("locked")
+            delete_resources(state, keys)
+
+        def fail_purge(path: Path, *args: Any, **kwargs: Any) -> None:
+            if fail_at == "purge" and path.name == "media-0":
+                raise OSError("locked")
+            unlink(path, *args, **kwargs)
+
+        with (
+            patch.object(SQLitePhotoSyncState, "delete_resources", fail_commit),
+            patch.object(Path, "unlink", fail_purge),
+            pytest.raises(PhotosServiceException, match="uncertain"),
+        ):
+            _sync_case(folder, [], "2", auto_delete=True)
+        pending = folder / ".pyicloud-state" / "cleanup-pending"
+        assert sorted(p.read_bytes() for p in pending.glob("*/media-*")) == [
+            b"live:original",
+            b"live:original_video",
+        ]
+        assert len(list(pending.glob("*/receipt.json"))) == 1
+        with pytest.raises(PhotosServiceException, match="manual recovery"):
+            _sync_case(folder, [], "3", auto_delete=True)

@@ -20,6 +20,11 @@ from typing import Any, cast
 import unicodedata
 
 from ._cleanup import generation, removal_evidence
+from ._cleanup_group import (
+    CleanupMember,
+    asset_groups,
+    move_cleanup_group,
+)
 from .constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
@@ -35,9 +40,11 @@ from .models import PhotoResource
 from .state import (
     SYNC_STATE_DIRECTORY,
     PhotoSyncState,
+    SQLitePhotoSyncState,
     SyncedPhotoResource,
     create_photo_sync_state,
     lock_photo_destination,
+    require_no_pending_cleanup,
 )
 
 DEFAULT_FOLDER_STRUCTURE = "none"
@@ -315,6 +322,7 @@ def run_photo_sync(  # noqa: S3776
         state_backend as state,
         registry_backend as registry,
     ):
+        require_no_pending_cleanup(options.directory)
         if not state.bind_owner(owner):
             raise PhotosServiceException("Photo sync state belongs to another account.")
         selected_library = _resolve_library(service, options.library)
@@ -741,7 +749,8 @@ def run_photo_sync(  # noqa: S3776
             if _sync_cursor(selected_library, service) != current_cursor:
                 sync_complete = False
                 evidence = {}
-            for stale in tracked_resources:
+            for group in asset_groups(tracked_resources):
+                stale = group[0]
                 if stale.asset_id not in missing:
                     continue
                 removal_revision = evidence.get(stale.asset_id)
@@ -752,25 +761,24 @@ def run_photo_sync(  # noqa: S3776
                     reason = (
                         "awaiting-second-scan" if removal_revision else "unconfirmed"
                     )
-                    _record_skip(
-                        result,
-                        stale.asset_id,
-                        stale.resource_key,
-                        stale.relative_path,
-                        reason,
-                    )
+                    _skip_cleanup_group(result, group, reason)
                     continue
                 if _sync_cursor(selected_library, service) != current_cursor:
                     sync_complete = False
-                    _record_skip(
-                        result,
-                        stale.asset_id,
-                        stale.resource_key,
-                        stale.relative_path,
-                        "unstable-inventory",
-                    )
+                    _skip_cleanup_group(result, group, "unstable-inventory")
                     break
-                _cleanup_stale(options, state, registry, scope, stale, result)
+                _cleanup_stale(
+                    options,
+                    state,
+                    registry,
+                    scope,
+                    group,
+                    result,
+                    lambda: _sync_cursor(selected_library, service) == current_cursor,
+                )
+                if _sync_cursor(selected_library, service) != current_cursor:
+                    sync_complete = False
+                    break
             if sync_complete and not preview:
                 generation(state, evidence)
 
@@ -1372,112 +1380,179 @@ def _owned_verified(
         return False
 
 
+def _cleanup_member(
+    directory: Path, registry: PhotoSyncState, scope: str, entry: SyncedPhotoResource
+) -> tuple[CleanupMember | None, str]:
+    try:
+        path = _safe_target_path(directory, entry.relative_path)
+    except PhotosServiceException:
+        return None, "unsafe-path"
+    claim = registry.get_resource(_path_key(entry.relative_path), "path")
+    claimant = _claimant(scope, entry.asset_id, entry.resource_key)
+    if (
+        entry.archived
+        or entry.edited
+        or claim is None
+        or claim.archived
+        or not claim.file_identity
+        or not _owned_verified(registry, claimant, path, entry)
+    ):
+        return None, "cleanup-group-protected"
+    member = CleanupMember(entry, path, claim.file_identity)
+    if not _verify_cleanup_member(member, path):
+        return None, "cleanup-group-protected"
+    return member, ""
+
+
+def _safe_cleanup_source(directory: Path, member: CleanupMember) -> bool:
+    try:
+        return _safe_target_path(directory, member.entry.relative_path) == member.path
+    except (OSError, PhotosServiceException):
+        return False
+
+
+def _verify_cleanup_member(member: CleanupMember, path: Path) -> bool:
+    """Check media identity and protect sidecars until their ownership is tracked."""
+    sidecars = {
+        member.path.with_name(f"{member.path.name}{suffix}")
+        for suffix in (".xmp", ".XMP")
+    } | {member.path.with_suffix(suffix) for suffix in (".xmp", ".XMP")}
+    sidecars.discard(member.path)
+    try:
+        if any(p.exists() or p.is_symlink() for p in sidecars):
+            return False
+        if path.stat().st_nlink != 1:
+            return False
+        identity = _file_identity(path)
+        # Detaching the name changes ctime, not the underlying inode or bytes.
+        expected = member.identity
+        if path != member.path:
+            identity = identity.rsplit(":", 1)[0]
+            expected = expected.rsplit(":", 1)[0]
+        if identity != expected or not _verified_file(path, member.entry):
+            return False
+        current = _file_identity(path)
+        if path != member.path:
+            current = current.rsplit(":", 1)[0]
+        return current == expected and path.stat().st_nlink == 1
+    except OSError:
+        return False
+
+
+def _cleanup_plan(
+    directory: Path,
+    registry: PhotoSyncState,
+    scope: str,
+    entries: list[SyncedPhotoResource],
+) -> tuple[list[CleanupMember], str]:
+    """Fail the entire asset if any member cannot be safely detached."""
+    members = []
+    for entry in entries:
+        member, reason = _cleanup_member(directory, registry, scope, entry)
+        if member is None:
+            return [], reason
+        members.append(member)
+    return members, ""
+
+
+def _skip_cleanup_group(
+    result: PhotoSyncResult, entries: list[SyncedPhotoResource], reason: str
+) -> None:
+    for entry in entries:
+        _record_skip(
+            result, entry.asset_id, entry.resource_key, entry.relative_path, reason
+        )
+
+
+def _refresh_rolled_back_claims(
+    directory: Path,
+    state: PhotoSyncState,
+    registry: PhotoSyncState,
+    scope: str,
+    members: list[CleanupMember],
+) -> None:
+    """Refresh ctime after a successful rollback of the exact original group."""
+    updated = []
+    try:
+        for member in members:
+            if not _safe_cleanup_source(directory, member):
+                return
+            identity = _file_identity(member.path)
+            if identity.rsplit(":", 1)[0] != member.identity.rsplit(":", 1)[0]:
+                return
+            if not _verify_cleanup_member(
+                replace(member, identity=identity), member.path
+            ):
+                return
+            updated.append(replace(member.entry, file_identity=identity))
+    except OSError:
+        return
+    for entry in updated:
+        state.upsert_resource(entry)
+        _store_claim(
+            registry, _claimant(scope, entry.asset_id, entry.resource_key), entry
+        )
+
+
+def _commit_cleanup_group(
+    state: PhotoSyncState,
+    registry: PhotoSyncState,
+    entries: list[SyncedPhotoResource],
+) -> None:
+    # The receipt remains until both independently durable commits succeed.
+    if not isinstance(state, SQLitePhotoSyncState) or not isinstance(
+        registry, SQLitePhotoSyncState
+    ):
+        raise PhotosServiceException("Cleanup requires persistent Photos state.")
+    state.delete_resources([(entry.asset_id, entry.resource_key) for entry in entries])
+    registry.delete_resources([
+        (_path_key(entry.relative_path), "path") for entry in entries
+    ])
+
+
 def _cleanup_stale(
     options: PhotoSyncOptions,
     state: PhotoSyncState,
     registry: PhotoSyncState,
     scope: str,
-    stale: SyncedPhotoResource,
+    entries: list[SyncedPhotoResource],
     result: PhotoSyncResult,
+    stable: Callable[[], bool],
 ) -> None:
-    try:
-        path = _safe_target_path(options.directory, stale.relative_path)
-    except PhotosServiceException:
-        _record_skip(
-            result,
-            stale.asset_id,
-            stale.resource_key,
-            stale.relative_path,
-            "unsafe-path",
+    members, reason = _cleanup_plan(options.directory, registry, scope, entries)
+    if not members:
+        _skip_cleanup_group(result, entries, reason)
+        return
+    if not options.dry_run:
+        moved = move_cleanup_group(
+            options.directory,
+            members,
+            scope=scope,
+            verify=_verify_cleanup_member,
+            safe_source=partial(_safe_cleanup_source, options.directory),
+            stable=stable,
+            commit=partial(_commit_cleanup_group, state, registry, entries),
         )
-        return
-    claim = registry.get_resource(_path_key(stale.relative_path), "path")
-    claimant = _claimant(scope, stale.asset_id, stale.resource_key)
-    if (
-        stale.archived
-        or not stale.local_digest
-        or claim is None
-        or claim.archived
-        or claim.checksum != claimant
-    ):
-        return
-    exists = path.exists()
-    if exists and not _owned_verified(registry, claimant, path, stale):
-        return
-    if options.dry_run:
+        if moved is None:
+            _refresh_rolled_back_claims(
+                options.directory, state, registry, scope, members
+            )
+            _skip_cleanup_group(result, entries, "local-cleanup-failed")
+            return
+    for entry in entries:
         result.items.append(
             PhotoSyncItem(
-                stale.asset_id,
-                stale.resource_key,
-                stale.relative_path,
-                "would-delete",
+                entry.asset_id,
+                entry.resource_key,
+                entry.relative_path,
+                "would-delete" if options.dry_run else "deleted",
                 "auto-delete",
             )
         )
-        result.listed_count += 1
-        return
-    if exists and not _quarantine_remove(path, stale, claim):
-        _record_skip(
-            result,
-            stale.asset_id,
-            stale.resource_key,
-            stale.relative_path,
-            "local-cleanup-failed",
-        )
-        return
-    state.delete_resource(stale.asset_id, stale.resource_key)
-    registry.delete_resource(_path_key(stale.relative_path), "path")
-    result.items.append(
-        PhotoSyncItem(
-            stale.asset_id,
-            stale.resource_key,
-            stale.relative_path,
-            "deleted",
-            "auto-delete",
-        )
-    )
-    result.deleted_count += 1
-
-
-def _quarantine_remove(
-    path: Path, entry: SyncedPhotoResource, claim: SyncedPhotoResource
-) -> bool:
-    """Detach the name, then verify the exact file before removing it.
-
-    A concurrently replaced file is restored without overwriting a new arrival.
-    If restoration fails, the quarantine file is retained for manual recovery.
-    """
-    try:
-        fd, name = tempfile.mkstemp(prefix=".pyicloud-quarantine-", dir=path.parent)
-        os.close(fd)
-    except OSError:
-        return False
-    quarantine = Path(name)
-    try:
-        os.replace(path, quarantine)
-    except OSError:
-        try:
-            quarantine.unlink()
-        except OSError as exc:
-            _LOGGER.warning(
-                "Unable to remove empty quarantine '%s': %s", quarantine, exc
-            )
-        return False
-    try:
-        # Rename may change ctime, but not device, inode, size or mtime.
-        if _file_identity(quarantine).rsplit(":", 1)[0] == (
-            claim.file_identity or ""
-        ).rsplit(":", 1)[0] and _verified_file(quarantine, entry):
-            quarantine.unlink()
-            return True
-    except OSError:
-        pass
-    try:
-        os.link(quarantine, path, follow_symlinks=False)
-        quarantine.unlink()
-    except OSError as exc:
-        _LOGGER.warning("Preserved photo in quarantine '%s': %s", quarantine, exc)
-    return False
+        if options.dry_run:
+            result.listed_count += 1
+        else:
+            result.deleted_count += 1
 
 
 def _missing_parents(directory: Path) -> set[Path]:
