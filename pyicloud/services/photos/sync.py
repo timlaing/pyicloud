@@ -197,12 +197,38 @@ def watch_photo_sync(
         sleep_fn(interval_seconds)
 
 
+def _validate_cleanup_options(options: PhotoSyncOptions) -> None:
+    if options.auto_delete and (
+        options.library != "root"
+        or options.albums
+        or options.recent is not None
+        or options.skip_videos
+        or options.skip_live_photos
+    ):
+        raise PhotosServiceException(
+            "--auto-delete requires an unfiltered private library (--library root) "
+            "without --album, --recent, --skip-videos or --skip-live-photos."
+        )
+    if options.only_print_filenames:
+        if options.auto_delete:
+            raise PhotosServiceException(
+                "--auto-delete cannot be combined with --only-print-filenames. "
+                "Use --dry-run to preview cleanup."
+            )
+        if options.keep_icloud_recent_days is not None:
+            raise PhotosServiceException(
+                "--keep-icloud-recent-days cannot be combined with "
+                "--only-print-filenames. Use --dry-run to preview retention."
+            )
+
+
 def validate_photo_sync_options(options: PhotoSyncOptions) -> None:
     """Validate mutually exclusive settings before service access."""
     if options.auto_delete and options.keep_icloud_recent_days is not None:
         raise PhotosServiceException(
             "--auto-delete cannot be combined with --keep-icloud-recent-days."
         )
+    _validate_cleanup_options(options)
     if options.size not in PRIMARY_SYNC_VERSIONS:
         raise PhotosServiceException(
             f"Unsupported photo size '{options.size}'. Choose from: "

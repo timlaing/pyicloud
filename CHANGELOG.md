@@ -19,6 +19,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Reject incompatible Photos cleanup options before authentication instead of silently disabling deletion. Use dry runs to preview removals.
+
 - Photos sync rechecks inventory stability before deletion and preserves files when zone identity, checksums or requested metadata cannot be verified.
 
 - Photos sync and watch count complete assets for `--until-found` so a current still cannot hide a missing Live Photo video.

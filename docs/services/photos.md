@@ -133,6 +133,11 @@ local copy stays in place.
 
 Both deletion options are off by default. Keep them off for an independent
 backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
+Local cleanup requires `--library root` and rejects `--album`, `--recent`,
+`--until-found`, `--skip-videos`, and `--skip-live-photos`. Neither deletion
+policy can be combined with `--only-print-filenames`; use `--dry-run` to
+preview potential removals without changing the library, files, or state.
+Invalid combinations are rejected before authentication or state access.
 
 - Remote retention waits for a complete scan and rechecks the library token
   before each removal. A changed token, including one caused by an earlier

@@ -1361,6 +1361,67 @@ def test_conflicting_deletion_policies(days: int, dry_run: bool) -> None:
         assert not destination.exists()
 
 
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"library": "shared"}, "--auto-delete requires"),
+        ({"albums": ("Favorites",)}, "--auto-delete requires"),
+        ({"recent": 30}, "--auto-delete requires"),
+        ({"skip_videos": True}, "--auto-delete requires"),
+        ({"skip_live_photos": True}, "--auto-delete requires"),
+        ({"only_print_filenames": True}, "--auto-delete.*--only-print-filenames"),
+        (
+            {
+                "auto_delete": False,
+                "keep_icloud_recent_days": 0,
+                "only_print_filenames": True,
+            },
+            "--keep-icloud-recent-days.*--only-print-filenames",
+        ),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_reject_incompatible_cleanup_before_service_access(
+    settings: dict[str, Any], message: str, dry_run: bool
+) -> None:
+    """Invalid cleanup requests cannot access the service or create state."""
+
+    class UnavailableService:
+        """Service that fails if validation allows access."""
+
+        @property
+        def params(self) -> dict[str, str]:
+            """Fail immediately if the service is accessed."""
+            raise AssertionError("Invalid options reached service access")
+
+    with _review_temp() as folder:
+        destination = folder / "output"
+        kwargs: dict[str, Any] = {"auto_delete": True, "dry_run": dry_run}
+        kwargs.update(settings)
+        options = PhotoSyncOptions(directory=destination, **kwargs)
+        with pytest.raises(PhotosServiceException, match=message):
+            run_photo_sync(UnavailableService(), options)
+        with pytest.raises(PhotosServiceException, match=message):
+            next(watch_photo_sync(UnavailableService(), options, interval_seconds=1))
+        assert not destination.exists()
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_allow_scoped_exports_without_cleanup(dry_run: bool) -> None:
+    """Inventory restrictions are still valid for nondestructive exports."""
+    options = PhotoSyncOptions(
+        directory=TEST_BASE,
+        library="shared",
+        albums=("Favorites",),
+        recent=30,
+        skip_videos=True,
+        skip_live_photos=True,
+        only_print_filenames=True,
+        dry_run=dry_run,
+    )
+    sync_module.validate_photo_sync_options(options)
+
+
 @pytest.mark.parametrize("payload", [b"", b"x", b"01234567890"])
 def test_invalid_download_keeps_remote(payload: bytes) -> None:
     """Incorrect sizes cannot publish a file or authorize retention."""

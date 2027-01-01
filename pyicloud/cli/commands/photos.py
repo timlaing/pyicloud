@@ -985,7 +985,10 @@ def photos_sync(
     only_print_filenames: bool = typer.Option(
         False,
         "--only-print-filenames",
-        help="Print the target filenames without downloading them.",
+        help=(
+            "Print target filenames without downloading them. "
+            "Incompatible with automatic deletion."
+        ),
     ),
     dry_run: bool = typer.Option(
         False,
@@ -996,8 +999,8 @@ def photos_sync(
         False,
         "--auto-delete",
         help=(
-            "Delete verified, unprotected local files confirmed removed remotely for "
-            "this sync target."
+            "Delete verified, unprotected local files confirmed removed remotely. "
+            "Requires the unfiltered private library; use --dry-run to preview."
         ),
     ),
     username: UsernameOption = None,
@@ -1162,7 +1165,10 @@ def photos_watch(  # noqa: S3776
     only_print_filenames: bool = typer.Option(
         False,
         "--only-print-filenames",
-        help="Print the target filenames without downloading them.",
+        help=(
+            "Print target filenames without downloading them. "
+            "Incompatible with automatic deletion."
+        ),
     ),
     dry_run: bool = typer.Option(
         False,
@@ -1173,8 +1179,8 @@ def photos_watch(  # noqa: S3776
         False,
         "--auto-delete",
         help=(
-            "Delete verified, unprotected local files confirmed removed remotely for "
-            "this sync target."
+            "Delete verified, unprotected local files confirmed removed remotely. "
+            "Requires the unfiltered private library; use --dry-run to preview."
         ),
     ),
     interval: int = typer.Option(

@@ -7612,6 +7612,40 @@ def test_doctor_probe_json_includes_every_result() -> None:
 
 
 @pytest.mark.parametrize("command", ["sync", "watch"])
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--auto-delete", "--library", "shared"], "--auto-delete requires"),
+        (["--auto-delete", "--album", "Favorites"], "--auto-delete requires"),
+        (["--auto-delete", "--recent", "30"], "--auto-delete requires"),
+        (["--auto-delete", "--skip-videos"], "--auto-delete requires"),
+        (["--auto-delete", "--skip-live-photos"], "--auto-delete requires"),
+        (["--auto-delete", "--only-print-filenames"], "--only-print-filenames"),
+        (
+            ["--keep-icloud-recent-days", "0", "--only-print-filenames"],
+            "--only-print-filenames",
+        ),
+    ],
+)
+def test_photos_reject_incompatible_cleanup(
+    command: str, flags: list[str], message: str
+) -> None:
+    """Both CLI commands reject ineffective cleanup without authentication."""
+    with patch("pyicloud.cli.commands.photos._resolve_photos_service") as resolve:
+        result = _invoke(
+            FakeAPI(),
+            "photos",
+            command,
+            "--directory",
+            str(TEST_ROOT / "photos-incompatible-cleanup"),
+            *flags,
+        )
+    assert result.exit_code != 0
+    assert message in str(result.exception)
+    resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["sync", "watch"])
 def test_photos_reject_conflicting_deletion_policies(command: str) -> None:
     """Reject the destructive combination before resolving the Photos service."""
     with patch("pyicloud.cli.commands.photos._resolve_photos_service") as resolve:
