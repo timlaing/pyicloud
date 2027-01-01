@@ -476,6 +476,26 @@ def test_conflict_merges_latest_asset(
 
 
 @pytest.mark.parametrize("code", ["CONFLICT", "SERVER_RECORD_CHANGED"])
+def test_conflict_error_item_from_modify_response_retries(
+    service: RemindersService, raw: MagicMock, code: str
+) -> None:
+    """Per-record conflict errors raised by _assert_modify_success trigger retries."""
+    raw.download_asset_bytes.side_effect = [
+        document(R1="S1"),
+        document(R1="S1", phone="S9"),
+    ]
+    raw.modify.side_effect = [
+        CKModifyResponse(
+            records=[CKErrorItem(recordName=LIST.id, serverErrorCode=code)]
+        ),
+        CKModifyResponse(records=[]),
+    ]
+    service.assign_sections(LIST, {"Reminder/R2": "ListSection/S2"})
+    assert raw.modify.call_count == 2
+    assert uploaded(raw) == {"R1": "S1", "phone": "S9", "R2": "S2"}
+
+
+@pytest.mark.parametrize("code", ["CONFLICT", "SERVER_RECORD_CHANGED"])
 def test_assign_revalidates_after_concurrent_move(
     service: RemindersService, raw: MagicMock, code: str
 ) -> None:
@@ -627,6 +647,44 @@ def test_moved_and_deleted_reminders_are_left_out(
         R4=None,
     )
     assert service.section_memberships(LIST) == {"Reminder/R1": "ListSection/S1"}
+
+
+def test_memberships_omit_top_level_deleted_records(
+    service: RemindersService, raw: MagicMock
+) -> None:
+    """Records with top-level deleted=True and no Deleted field are omitted."""
+    deleted_reminder = CKRecord.model_validate({
+        "recordType": "Reminder",
+        "recordName": "Reminder/R2",
+        "deleted": True,
+        "fields": {
+            "List": {
+                "type": "REFERENCE",
+                "value": {"recordName": "List/L1", "action": "VALIDATE"},
+            }
+        },
+    })
+    deleted_section = CKRecord.model_validate({
+        "recordType": "ListSection",
+        "recordName": "ListSection/S2",
+        "deleted": True,
+        "fields": {
+            "List": {
+                "type": "REFERENCE",
+                "value": {"recordName": "List/L1", "action": "VALIDATE"},
+            }
+        },
+    })
+    raw.download_asset_bytes.return_value = document(R1="S1", R2="S1", R3="S2")
+    raw.lookup.side_effect = answer(
+        list_response(), R2=deleted_reminder, S2=deleted_section
+    )
+
+    assert service.section_memberships(LIST) == {"Reminder/R1": "ListSection/S1"}
+    with pytest.raises(LookupError, match="Not in List/L1: Reminder/R2"):
+        service.assign_sections(LIST, {"Reminder/R2": "ListSection/S1"})
+    with pytest.raises(LookupError, match="Not in List/L1: ListSection/S2"):
+        service.assign_sections(LIST, {"Reminder/R1": "ListSection/S2"})
 
 
 def test_memberships_omit_sections_no_longer_in_the_list(

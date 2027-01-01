@@ -56,7 +56,9 @@ _CONFLICT_CODES = frozenset({"CONFLICT", "SERVER_RECORD_CHANGED"})
 def _is_conflict(error: RemindersApiError) -> bool:
     """Report whether CloudKit rejected a write because the record changed."""
     payload = error.payload
-    records = payload.get("records") if isinstance(payload, Mapping) else None
+    records: object = (
+        payload.get("records") if isinstance(payload, Mapping) else payload
+    )
     return isinstance(records, list) and any(
         isinstance(record, Mapping) and record.get("serverErrorCode") in _CONFLICT_CODES
         for record in records
@@ -341,7 +343,7 @@ class RemindersSectionsAPI:
                 parent = record.fields.get_value("List")
                 if parent is None or parent.recordName != list_record_name:
                     continue
-                if not record.fields.get_value("Deleted"):
+                if not record.deleted and not record.fields.get_value("Deleted"):
                     present[record.recordName] = record
         return present
 
