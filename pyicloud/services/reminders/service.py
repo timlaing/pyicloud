@@ -3,6 +3,7 @@ High-level Reminders service built on top of the iCloud Reminders CloudKit API.
 
 Public API:
   - RemindersService.lists() -> Iterable[RemindersList]
+  - RemindersService.create_list(...) / update_list(...) / delete_list(...)
   - RemindersService.reminders(list_id=None) -> Iterable[Reminder]
   - RemindersService.list_reminders(list_id, include_completed=False, results_limit=200)
   - RemindersService.get(reminder_id) -> Reminder
@@ -45,6 +46,7 @@ from pyicloud.common.cloudkit import CKRecord, CKZoneIDReq
 from pyicloud.common.cloudkit.base import CloudKitExtraMode
 from pyicloud.services.base import BaseService
 
+from ._lists import RemindersListAPI, list_edit_fields
 from ._mappers import RemindersRecordMapper
 from ._protocol import (
     _as_record_name,
@@ -80,14 +82,15 @@ from .models.domain import ZonedRemindersRecord
 LOGGER = logging.getLogger(__name__)
 
 Attachment = Union[URLAttachment, ImageAttachment]
+_ListCacheKey = tuple[str, str, str, str | None]
 
 
 class RemindersService(BaseService):
     """
     Typed Reminders API for snapshot reads, incremental sync, and mutations.
 
-    Use this service for list discovery, reminder CRUD, and supported reminder
-    metadata such as alarms, hashtags, attachments, and recurrence rules.
+    Use this service for list discovery, private list CRUD, reminder CRUD, and
+    supported reminder metadata such as alarms, attachments, and recurrence rules.
     """
 
     _CONTAINER = "com.apple.reminders"
@@ -127,13 +130,18 @@ class RemindersService(BaseService):
             base_params,
             validation_extra=cloudkit_validation_extra,
         )
-        self._list_zones: dict[tuple[str, str, str, str | None], RemindersList] = {}
+        self._list_zones: dict[_ListCacheKey, RemindersList] = {}
+        self._list_zone_mutations: dict[
+            _ListCacheKey, tuple[int, RemindersList | None]
+        ] = {}
+        self._active_discoveries = 0
         self._discovery_order = 0
         self._committed_discovery_order = 0
 
         def get_raw() -> CloudKitRemindersClient:
             return self._raw
 
+        self._list_writes = RemindersListAPI(get_raw, LOGGER)
         self._mapper = RemindersRecordMapper(get_raw, LOGGER)
         self._reads = RemindersReadAPI(
             get_raw, self._mapper, LOGGER, lambda: self._shared_raw
@@ -156,22 +164,122 @@ class RemindersService(BaseService):
         state = ListDiscoveryState()
         return self._cache_lists(self._reads.lists(state=state), state=state)
 
+    def create_list(
+        self,
+        title: str,
+        *,
+        color: str | None = None,
+        badge_emblem: str | None = None,
+        sorting_style: str = "manual",
+    ) -> RemindersList:
+        """Create a private reminder list and return it.
+
+        Supply a non-blank title. ``color`` accepts a symbolic color name,
+        ``#RRGGBB``, or Apple color JSON; the default is blue.
+        """
+        created = self._list_writes.create_list(
+            title, color=color, badge_emblem=badge_emblem, sorting_style=sorting_style
+        )
+        self._cache_list_mutation(created, created)
+        return created
+
+    def update_list(
+        self,
+        target_list: str | RemindersList,
+        *,
+        title: str | None = None,
+        color: str | None = None,
+        badge_emblem: str | None = None,
+        sorting_style: str | None = None,
+    ) -> RemindersList:
+        """Update and return a private list, leaving omitted fields unchanged.
+
+        Supply at least one field. Shared lists, groups, and deleted lists
+        cannot be updated. See :meth:`create_list` for color formats.
+        """
+        fields = list_edit_fields(
+            title=title,
+            color=color,
+            badge_emblem=badge_emblem,
+            sorting_style=sorting_style,
+        )
+        updated = self._list_writes.update_list(
+            self._list_write_context(target_list), fields
+        )
+        self._cache_list_mutation(updated, updated)
+        return updated
+
+    def delete_list(self, target_list: str | RemindersList) -> None:
+        """Soft-delete a private list, as the iPhone app does.
+
+        Does not rewrite ``Account.ListIDsMergeableOrdering``. Shared lists
+        and groups cannot be deleted. A list already soft-deleted is unchanged.
+        """
+        target = self._list_write_context(target_list)
+        self._list_writes.delete_list(target)
+        self._cache_list_mutation(target, None)
+
+    def _list_write_context(self, target: str | RemindersList) -> RemindersList:
+        if isinstance(target, str):
+            return self._list_context(_as_record_name(target, "List"))
+        return target
+
+    def _cache_list_mutation(
+        self, target: RemindersList, item: RemindersList | None
+    ) -> None:
+        key = (
+            _as_record_name(target.id, "List"),
+            target.scope,
+            target.zone_name,
+            target.zone_owner,
+        )
+        self._apply_list_mutation(self._list_zones, key, item)
+        self._discovery_order += 1
+        if self._active_discoveries:
+            self._list_zone_mutations[key] = (self._discovery_order, item)
+
+    @staticmethod
+    def _apply_list_mutation(
+        routes: dict[_ListCacheKey, RemindersList],
+        key: _ListCacheKey,
+        item: RemindersList | None,
+    ) -> None:
+        if item is None:
+            routes.pop(key, None)
+        else:
+            routes[key] = item
+
     def _cache_lists(
         self, items: Iterable[RemindersList], *, state: ListDiscoveryState
     ) -> Iterable[RemindersList]:
         """Replace the routing snapshot only when discovery completes."""
         self._discovery_order += 1
         order = self._discovery_order
-        discovered: dict[tuple[str, str, str, str | None], RemindersList] = {}
-        for item in items:
-            if not item.deleted:
-                discovered[(item.id, item.scope, item.zone_name, item.zone_owner)] = (
-                    item
-                )
-            yield item
-        if state.complete and order > self._committed_discovery_order:
-            self._list_zones = discovered
-            self._committed_discovery_order = order
+        self._active_discoveries += 1
+        discovered: dict[_ListCacheKey, RemindersList] = {}
+        try:
+            for item in items:
+                if not item.deleted:
+                    discovered[
+                        (item.id, item.scope, item.zone_name, item.zone_owner)
+                    ] = item
+                yield item
+            if state.complete and order > self._committed_discovery_order:
+                # Only writes newer than this snapshot override what it saw.
+                pending = {
+                    key: mutation
+                    for key, mutation in self._list_zone_mutations.items()
+                    if mutation[0] > order
+                }
+                for key, (_, replacement) in pending.items():
+                    self._apply_list_mutation(discovered, key, replacement)
+                self._list_zones = discovered
+                self._committed_discovery_order = order
+                self._list_zone_mutations = pending
+        finally:
+            self._active_discoveries -= 1
+            if not self._active_discoveries:
+                self._list_zone_mutations.clear()
 
     def reminders(
         self,

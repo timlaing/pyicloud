@@ -47,6 +47,26 @@ for lst in api.reminders.lists():
     print(lst.id, lst.title, lst.color, lst.count)
 ```
 
+## Create, update, and delete private lists
+
+```python
+reminders = api.reminders
+created = reminders.create_list("foo", color="purple")
+updated = reminders.update_list(created, color="#CB30E0", sorting_style="manual")
+reminders.delete_list(updated)
+```
+
+List creation defaults to blue and manual sorting. Colors can be Apple symbolic
+names (case-insensitive), `#RRGGBB` hex strings, or Apple color JSON such as the
+`color` value of a list returned by `lists()`. Pass `badge_emblem` to set an
+emblem. `update_list()` leaves fields set to `None` unchanged and returns a new
+list model. For updates and deletions, pass a list model or its record ID. Shared
+lists and folder groups cannot be edited or deleted with these methods.
+
+`delete_list()` soft-deletes and unlinks a private list record, matching the
+iPhone app. It does not rewrite `Account.ListIDsMergeableOrdering`. Deleting an
+already soft-deleted list has no effect; a missing record raises `LookupError`.
+
 _List reminders globally or within one list:_
 
 ```python
