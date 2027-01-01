@@ -5,6 +5,7 @@ Test the PyiCloudService and PyiCloudSession classes."""
 
 import base64
 import json
+import logging
 from pathlib import Path
 import secrets
 import tempfile
@@ -358,6 +359,24 @@ def test_unreachable_icloud_does_not_discard_cached_session(
     assert pyicloud_service.session.data["session_token"] == "cached-token"
 
 
+def test_cached_session_connection_error_is_not_a_cache_miss(
+    pyicloud_service: PyiCloudService, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A connection failure during /validate must reach the caller unchanged."""
+    pyicloud_service.session._data = {"session_token": "cached-token"}
+    error = PyiCloudConnectionException("Request failed to iCloud")
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="pyicloud.base"),
+        patch.object(pyicloud_service, "_validate_token", side_effect=error),
+        pytest.raises(PyiCloudConnectionException) as excinfo,
+    ):
+        pyicloud_service._try_reuse_cached_session(False, False)
+    assert excinfo.value is error
+    assert "keeping the cached session" in caplog.text
+    assert "will log in from scratch" not in caplog.text
+
+
 @pytest.mark.parametrize("status", [500, 502, 503])
 def test_account_login_server_error_is_not_failed_token(
     pyicloud_service: PyiCloudService, status: int
@@ -486,6 +505,29 @@ def test_get_auth_status_with_valid_session(
         "requires_2fa": False,
         "requires_2sa": False,
     }
+    assert pyicloud_service.params["dsid"] == "123"
+
+
+def test_get_auth_status_keeps_state_when_icloud_is_unreachable(
+    pyicloud_service: PyiCloudService,
+) -> None:
+    """An outage must not clear state or be reported as being logged out."""
+
+    pyicloud_service.session._data = {"session_token": "token"}
+    pyicloud_service.session.cookies = MagicMock()
+    pyicloud_service.session.cookies.get.return_value = "cookie"
+    pyicloud_service.data = {"hsaTrustedBrowser": True}
+    pyicloud_service.params["dsid"] = "123"
+    error = PyiCloudConnectionException("Request failed to iCloud")
+
+    with (
+        patch.object(pyicloud_service, "_validate_token", side_effect=error),
+        pytest.raises(PyiCloudConnectionException) as excinfo,
+    ):
+        pyicloud_service.get_auth_status()
+
+    assert excinfo.value is error
+    assert pyicloud_service.data == {"hsaTrustedBrowser": True}
     assert pyicloud_service.params["dsid"] == "123"
 
 
@@ -3949,6 +3991,25 @@ def test_validate_token_post_raises_exception(
         pytest.raises(PyiCloudAPIResponseException, match="Invalid token"),
     ):
         pyicloud_service._validate_token()
+
+
+def test_validate_token_connection_error_does_not_blame_the_token(
+    pyicloud_service: PyiCloudService, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An outage must not be logged as an invalid token."""
+    with (
+        caplog.at_level(logging.DEBUG, logger="pyicloud.base"),
+        patch.object(pyicloud_service.session.cookies, "get", return_value="token"),
+        patch.object(
+            pyicloud_service.session,
+            "post",
+            side_effect=PyiCloudConnectionException("Request failed to iCloud"),
+        ),
+        pytest.raises(PyiCloudConnectionException),
+    ):
+        pyicloud_service._validate_token()
+    assert "Could not reach iCloud to check the session token" in caplog.text
+    assert "Invalid authentication token" not in caplog.text
 
 
 def test_str_and_repr(pyicloud_service: PyiCloudService) -> None:

@@ -3748,6 +3748,28 @@ def test_auth_logout_variants_and_remote_failure() -> None:
     delete_password.assert_not_called()
 
 
+def test_auth_logout_clears_local_session_when_icloud_is_unreachable() -> None:
+    """An outage must not stop an explicit account from being logged out locally."""
+    session_dir = _unique_session_dir("auth-logout-offline")
+    fake_api = FakeAPI(session_dir=session_dir)
+    fake_api.get_auth_status = MagicMock(
+        side_effect=PyiCloudConnectionException("offline")
+    )
+    fake_api.logout = MagicMock(
+        return_value={
+            "payload": {"trustBrowser": False, "allBrowsers": False},
+            "remote_logout_confirmed": False,
+            "local_session_cleared": True,
+        }
+    )
+
+    result = _invoke(fake_api, "auth", "logout", session_dir=session_dir)
+
+    assert result.exit_code == 0
+    fake_api.logout.assert_called_once()
+    assert "remote logout was not confirmed" in result.stdout
+
+
 def test_auth_logout_remove_keyring_is_explicit() -> None:
     """Auth logout should only delete stored passwords when requested."""
 
@@ -6991,6 +7013,20 @@ def test_doctor_reports_a_healthy_account() -> None:
     assert "No problems found" in text
     # The point of saying so is to send the next report to the right place.
     assert "github.com/timlaing/pyicloud/issues" in text
+
+
+def test_doctor_reports_when_icloud_is_unreachable() -> None:
+    """An outage is a diagnosis, so the report is still printed."""
+    fake_api = _doctor_api()
+    fake_api.get_auth_status = MagicMock(
+        side_effect=PyiCloudConnectionException("offline")
+    )
+
+    result = _invoke(fake_api, "doctor", output_format="json")
+
+    session = json.loads(result.stdout)["session"]
+    assert session["authenticated"] is False
+    assert session["error"] == context_module.CONNECTION_FAILURE_MESSAGE
 
 
 def test_doctor_missing_optional_mail_does_not_fail() -> None:

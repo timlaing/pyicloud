@@ -13,6 +13,7 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 - Keep the cached session when iCloud cannot be reached while it is being
   checked. A DNS failure or timeout now raises `PyiCloudConnectionException`
   instead of starting a new login, which could prompt for a verification code.
+  `get_auth_status()` raises it too, instead of reporting a signed-out session.
 
 ## [2026.12.7] - 2026-12-31
 

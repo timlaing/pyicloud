@@ -482,6 +482,7 @@ class PyiCloudService:
             self.data = self._validate_token()
         except PyiCloudConnectionException:
             # No answer says nothing about the cached token; let it through as itself.
+            LOGGER.debug("Could not reach iCloud; keeping the cached session.")
             raise
         except PyiCloudAPIResponseException as error:
             # A 5xx from /validate says nothing about the cached token. Reusing
@@ -602,7 +603,11 @@ class PyiCloudService:
         self._trusted_device_bridge_state = None
 
     def get_auth_status(self) -> dict[str, Any]:
-        """Probe current authentication state without prompting for login."""
+        """Probe current authentication state without prompting for login.
+
+        Raises PyiCloudConnectionException when iCloud cannot be reached, leaving
+        the state as it was: no answer does not mean the session is invalid.
+        """
 
         status: dict[str, Any] = {
             "authenticated": False,
@@ -622,6 +627,8 @@ class PyiCloudService:
         try:
             self.data = self._validate_token()
             self._update_state()
+        except PyiCloudConnectionException:
+            raise
         except PyiCloudAPIResponseException:
             self._clear_authenticated_state()
             return status
@@ -953,6 +960,9 @@ class PyiCloudService:
             )
             LOGGER.debug("Session token is still valid")
             return req.json()
+        except PyiCloudConnectionException:
+            LOGGER.debug("Could not reach iCloud to check the session token")
+            raise
         except PyiCloudAPIResponseException:
             LOGGER.debug("Invalid authentication token")
             raise

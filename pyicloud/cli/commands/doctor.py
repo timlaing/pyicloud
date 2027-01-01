@@ -16,7 +16,12 @@ from urllib.parse import urlparse
 import typer
 
 from pyicloud.base import PyiCloudService
-from pyicloud.cli.context import CLIAbort, CLIState, get_state
+from pyicloud.cli.context import (
+    CONNECTION_FAILURE_MESSAGE,
+    CLIAbort,
+    CLIState,
+    get_state,
+)
 from pyicloud.cli.options import (
     DEFAULT_LOG_LEVEL,
     DEFAULT_OUTPUT_FORMAT,
@@ -43,6 +48,7 @@ from pyicloud.diagnostics import (
     services_at_risk,
     webservice_problems,
 )
+from pyicloud.exceptions import PyiCloudConnectionException
 
 ISSUE_TRACKER = "https://github.com/timlaing/pyicloud/issues"
 
@@ -90,13 +96,17 @@ def _session_report(state: CLIState) -> tuple[dict[str, Any], PyiCloudService | 
 
     try:
         api = state.get_api()
+        status = api.get_auth_status()
+    except PyiCloudConnectionException:
+        report["error"] = CONNECTION_FAILURE_MESSAGE
+        _add_storage_paths(state, report)
+        return report, None
     except CLIAbort as err:
         # Not being logged in is a diagnosis, not a reason to stop diagnosing.
         report["error"] = str(err)
         _add_storage_paths(state, report)
         return report, None
 
-    status = api.get_auth_status()
     report.update({
         "username": api.account_name,
         "authenticated": bool(status.get("authenticated")),
