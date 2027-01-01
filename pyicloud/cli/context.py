@@ -1093,8 +1093,10 @@ def _publish_download(
         # Linking publishes the complete file without a check-then-clobber race.
         try:
             os.link(temporary, output)
-        except FileExistsError:
-            raise
+        except FileExistsError as exc:
+            raise CLIAbort(
+                f"{service} download destination already exists. Use --overwrite."
+            ) from exc
         except OSError as exc:
             raise CLIAbort(
                 f"Unable to publish the {service} download without overwriting: "
@@ -1139,10 +1141,6 @@ def _download_errors(service: str) -> Generator[None, None, None]:
     """Normalize transfer and filesystem errors into service-specific CLI errors."""
     try:
         yield
-    except FileExistsError as exc:
-        raise CLIAbort(
-            f"{service} download destination already exists. Use --overwrite."
-        ) from exc
     except RequestException as exc:
         raise CLIAbort(f"{service} download was interrupted.") from exc
     except OSError as exc:
@@ -1178,5 +1176,9 @@ def write_photo_to_path(data: bytes, output: Path, *, overwrite: bool = False) -
             output, overwrite=overwrite, service="Photos"
         ) as file_out,
     ):
-        if file_out.write(data) != len(data):
-            raise CLIAbort("Incomplete write to the Photos download staging file.")
+        written = file_out.write(data)
+        if written != len(data):
+            raise CLIAbort(
+                f"Incomplete write to the Photos download staging file: "
+                f"expected {len(data)} bytes, got {written}."
+            )

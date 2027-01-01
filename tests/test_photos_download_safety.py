@@ -24,10 +24,10 @@ def fixture_download_dir() -> Iterator[Path]:
     folder = Path(tempfile.mkdtemp(prefix="photos-download-", dir=TEST_ROOT))
     yield folder
     for child in sorted(folder.rglob("*"), reverse=True):
-        if child.is_symlink() or child.is_file():
-            child.unlink()
-        elif child.is_dir():
+        if not child.is_symlink() and child.is_dir():
             child.rmdir()
+        else:
+            child.unlink()
     folder.rmdir()
 
 
@@ -96,7 +96,20 @@ def test_photo_overwrite_is_atomic(download_dir: Path) -> None:
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
-@pytest.mark.parametrize("kind", ["symlink", "dangling", "directory"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "symlink",
+        "dangling",
+        "directory",
+        pytest.param(
+            "fifo",
+            marks=pytest.mark.skipif(
+                not hasattr(os, "mkfifo"), reason="FIFO support is unavailable"
+            ),
+        ),
+    ],
+)
 def test_photo_destination_rejects_non_regular_files(
     download_dir: Path, overwrite: bool, kind: str
 ) -> None:
@@ -105,6 +118,8 @@ def test_photo_destination_rejects_non_regular_files(
     referent = download_dir / "referent"
     if kind == "directory":
         output.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(output)
     else:
         if kind == "symlink":
             referent.write_bytes(b"keep")
@@ -118,6 +133,8 @@ def test_photo_destination_rejects_non_regular_files(
     download.assert_not_called()
     if kind == "directory":
         assert output.is_dir()
+    elif kind == "fifo":
+        assert output.is_fifo()
     else:
         assert output.is_symlink()
         if kind == "symlink":
@@ -224,9 +241,11 @@ def test_photo_staging_write_failure_preserves_existing_file(
     expected = KeyboardInterrupt if failure == "interrupted" else CLIAbort
     with (
         patch("pyicloud.cli.context.NamedTemporaryFile", side_effect=partial_write),
-        pytest.raises(expected),
+        pytest.raises(expected) as exc,
     ):
         write_photo_to_path(b"photo data", output, overwrite=True)
+    if failure == "short write":
+        assert "expected 10 bytes, got 2" in str(exc.value)
     assert output.read_bytes() == b"keep"
     assert list(download_dir.iterdir()) == [output]
 
@@ -282,3 +301,63 @@ def test_concurrent_photo_symlink_is_rejected_on_overwrite(download_dir: Path) -
     assert output.is_symlink()
     assert referent.read_bytes() == b"keep"
     assert set(download_dir.iterdir()) == {output, referent}
+
+
+@pytest.mark.parametrize("size", [True, False, 1.0, "1", -1])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_photo_rejects_malformed_size(
+    download_dir: Path, size: Any, overwrite: bool
+) -> None:
+    """Invalid revision metadata is never treated as a verified byte count."""
+    output = download_dir / "photo.jpg"
+    if overwrite:
+        output.write_bytes(b"keep")
+    api = FakeAPI()
+    photo = api.photos.all["photo-1"]
+    photo.resources["original"].size = size
+    with patch.object(photo, "download", return_value=b"x"):
+        result = _download(api, output, *(["--overwrite"] if overwrite else []))
+    assert isinstance(result.exception, CLIAbort)
+    assert "Invalid Photos download size" in str(result.exception)
+    if overwrite:
+        assert output.read_bytes() == b"keep"
+    else:
+        assert not output.exists()
+
+
+def test_zero_size_is_verified(download_dir: Path) -> None:
+    """A legitimate size of zero is not treated as missing metadata."""
+    api = FakeAPI()
+    photo = api.photos.all["photo-1"]
+    photo.resources["original"].size = 0
+    output = download_dir / "photo.jpg"
+    with patch.object(photo, "download", return_value=b"x"):
+        result = _download(api, output)
+    assert isinstance(result.exception, CLIAbort)
+    assert "size disagrees" in str(result.exception)
+    assert not output.exists()
+    with patch.object(photo, "download", return_value=b""):
+        assert _download(api, output).exit_code == 0
+    assert output.read_bytes() == b""
+
+
+def test_photo_download_parent_collision_is_not_overwrite_error(
+    download_dir: Path,
+) -> None:
+    """A parent appearing as a regular file cannot be fixed by --overwrite."""
+    parent = download_dir / "parent"
+    output = parent / "photo.jpg"
+    mkdir = Path.mkdir
+
+    def competing_parent(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == parent:
+            parent.write_bytes(b"not a directory")
+        mkdir(path, *args, **kwargs)
+
+    with (
+        patch.object(Path, "mkdir", side_effect=competing_parent, autospec=True),
+        pytest.raises(CLIAbort, match="Unable to save the Photos download") as exc,
+    ):
+        write_photo_to_path(b"data", output)
+    assert "Use --overwrite" not in str(exc.value)
+    assert parent.read_bytes() == b"not a directory"

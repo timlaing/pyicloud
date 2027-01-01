@@ -880,14 +880,16 @@ def photos_download(
     if data is None:
         raise CLIAbort("No data was returned for that photo version.")
     resource = photo.resources.get(version)
-    if (
-        resource is not None
-        and resource.size is not None
-        and resource.size != len(data)
-    ):
-        raise CLIAbort(
-            "Photos download size disagrees with the selected resource metadata."
-        )
+    size = resource.size if resource is not None else None
+    if size is not None:
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise CLIAbort(
+                "Invalid Photos download size in the selected resource metadata."
+            )
+        if size != len(data):
+            raise CLIAbort(
+                "Photos download size disagrees with the selected resource metadata."
+            )
     write_photo_to_path(data, output, overwrite=overwrite)
     if state.json_output:
         state.write_json({

@@ -83,8 +83,9 @@ Library-key notes:
 
 The standalone `download` command preserves existing files by default. Pass
 `--overwrite` to replace an existing regular file only after the downloaded
-bytes have been staged successfully. Directories and destination symlinks
-are rejected. If the selected photo version has a known resource size, the
+bytes have been staged successfully. Non-regular destinations, including
+directories, symlinks, FIFOs and sockets, are rejected. If the selected photo
+version has a known resource size, it must be a non-negative integer and the
 byte count must match before publication. Without a known resource size, the
 command can verify the local write but not the completeness of the remote
 resource. The Photos SDK still downloads the selected resource into memory.
