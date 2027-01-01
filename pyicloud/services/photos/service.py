@@ -36,6 +36,8 @@ from pyicloud.common.cloudkit import (
 from pyicloud.const import CONTENT_TYPE, CONTENT_TYPE_TEXT
 from pyicloud.exceptions import (
     HTTP_GONE,
+    PyiCloudAuthRequiredException,
+    PyiCloudConnectionException,
     PyiCloudException,
     PyiCloudServiceNotActivatedException,
     PyiCloudServiceUnavailable,
@@ -43,6 +45,17 @@ from pyicloud.exceptions import (
 from pyicloud.services.base import BaseService
 from pyicloud.session import PyiCloudSession
 
+from ._indexing import PhotoLibraryPreview, indexing_status, read_preview
+from ._migration import (
+    MIGRATED_KEY,
+    MIGRATED_SCOPE,
+    account_guard,
+    is_migrated_library,
+    is_migrated_zone,
+    replacement_zone,
+    require_writable_library,
+    require_writable_zone,
+)
 from .client import PhotosCloudKitClient
 from .constants import (
     PRIMARY_ZONE,
@@ -58,6 +71,7 @@ from .constants import (
 )
 from .exceptions import (
     PhotosApiError,
+    PhotosAuthError,
     PhotosRateLimited,
     PhotosServiceException,
     PhotosSharedAlbumCopyError,
@@ -84,7 +98,6 @@ from .models import (
 )
 from .queries import (
     album_query,
-    check_indexing_state_query,
     list_query,
     parent_filter,
     photo_lookup_query,
@@ -404,6 +417,7 @@ class BasePhotoLibrary(ABC):
         self._upload_hydration_timeout = upload_hydration_timeout
         self._upload_hydration_interval = upload_hydration_interval
         self.scope = scope
+        self._migration_read_only = scope == MIGRATED_SCOPE
         self._title: str | None = None
         self._indexing_state: str | None = None
         self._current_sync_token: str | None = None
@@ -428,23 +442,17 @@ class BasePhotoLibrary(ABC):
         if self._indexing_state != "FINISHED":
             raise PyiCloudServiceNotActivatedException(
                 "iCloud Photo Library not finished indexing. "
+                f"Zone {self.zone_id.get('zoneName')}: {self._indexing_state!r}. "
                 "Please try again in a few minutes."
             )
 
     def _indexing_state_via_typed_client(
         self, client: PhotosCloudKitClient
     ) -> str | None:
-        response = client.query(
-            query=check_indexing_state_query(),
-            zone_id=CKZoneIDReq(**self.zone_id),
-            results_limit=1,
+        state, self._current_sync_token = indexing_status(
+            client, CKZoneIDReq(**self.zone_id)
         )
-        self._current_sync_token = response.syncToken
-        for record in response.records:
-            if isinstance(record, CKRecord):
-                state = record.fields.get_value("state")
-                return str(state) if state is not None else None
-        return None
+        return state
 
     def _indexing_state_via_rest(self) -> str | None:
         request = self.service.session.post(
@@ -461,8 +469,7 @@ class BasePhotoLibrary(ABC):
         if _is_mock_like(response):
             return "FINISHED"
         state = (
-            response
-            .get("records", [{}])[0]
+            (response.get("records") or [{}])[0]
             .get("fields", {})
             .get("state", {})
             .get("value")
@@ -470,6 +477,17 @@ class BasePhotoLibrary(ABC):
         if (state is None or _is_mock_like(state)) and _is_mock_like(self.service):
             return "FINISHED"
         return cast(str | None, state)
+
+    def _check_migrated_read(self) -> None:
+        """Prevent legacy REST fallback and stale account reads."""
+        if is_migrated_library(self):
+            if self._client is None or not _can_use_typed_cloudkit(
+                self.service.session
+            ):
+                raise PhotosServiceException(
+                    "Migrated Photos requires its bound client."
+                )
+            self._client.check_read(CKZoneIDReq(**self.zone_id), require_binding=True)
 
     @property
     def indexing_state(self) -> str | None:
@@ -479,22 +497,28 @@ class BasePhotoLibrary(ABC):
     @property
     def current_sync_token(self) -> str | None:
         """Return the current sync token for the library."""
+        if is_migrated_library(self):
+            return None
         return self._current_sync_token
 
     @current_sync_token.setter
     def current_sync_token(self, value: str | None) -> None:
         """Set the current sync token for the library."""
+        if is_migrated_library(self):
+            return
         self._current_sync_token = value
 
     @property
     def albums(self) -> AlbumContainer:
         """Return the album container, fetching it on first access."""
+        self._check_migrated_read()
         if self._albums is None:
             self._albums = self._merge_pending_albums(self._get_albums())
         return self._albums
 
     def refresh_albums(self) -> AlbumContainer:
         """Re-fetch albums from the server and return the refreshed container."""
+        self._check_migrated_read()
         self._albums = self._merge_pending_albums(self._get_albums())
         return self._albums
 
@@ -547,6 +571,7 @@ class BasePhotoLibrary(ABC):
 
     def iter_changes(self, *, since: str | None = None) -> Iterator[PhotoChangeEvent]:
         """Yield photo change events since the given sync token."""
+        require_writable_library(self)
         zone_req = CKZoneChangesZoneReq(
             zoneID=CKZoneID(**self.zone_id),
             syncToken=since,
@@ -575,6 +600,7 @@ class BasePhotoLibrary(ABC):
 
     def sync_cursor(self) -> str:
         """Return the current sync cursor, resolving it if not yet known."""
+        require_writable_library(self)
         if self._current_sync_token:
             return self._current_sync_token
         if self._client is not None and _can_use_typed_cloudkit(self.service.session):
@@ -671,6 +697,7 @@ class PhotoLibrary(BasePhotoLibrary):
     }
 
     def _fetch_album_records(self, parent_id: str | None = None) -> list[CKRecord]:
+        self._check_migrated_read()
         client = self._client
         if client is None or not _can_use_typed_cloudkit(self.service.session):
             return self._fetch_album_records_rest(parent_id)
@@ -802,6 +829,7 @@ class PhotoLibrary(BasePhotoLibrary):
         )
 
     def _get_albums(self) -> AlbumContainer:
+        self._check_migrated_read()
         albums = AlbumContainer()
         smart_albums: Iterable[tuple[SmartAlbumEnum, SmartAlbumSpec]] = (
             self.SMART_ALBUMS.items()
@@ -854,6 +882,7 @@ class PhotoLibrary(BasePhotoLibrary):
         albums as proof of server visibility. Use fresh observed records to verify
         post-write identity; virtual albums still do not carry mutation revisions.
         """
+        self._check_migrated_read()
         if max_records is None:
             return self._get_albums()
         if (
@@ -925,6 +954,7 @@ class PhotoLibrary(BasePhotoLibrary):
         album_type: AlbumTypeEnum = AlbumTypeEnum.ALBUM,
     ) -> PhotoAlbum | None:
         """Create a new album in the library and return it."""
+        require_writable_library(self)
         encoded = base64.b64encode(name.encode("utf-8")).decode("utf-8")
         position = _new_album_position()
         client = self._client
@@ -950,6 +980,7 @@ class PhotoLibrary(BasePhotoLibrary):
         visibility. Use server_albums for post-state proof; never blindly retry an
         uncertain outcome. Unlike create_album this never falls back to REST.
         """
+        require_writable_library(self)
         if (
             not isinstance(name, str)
             or not name.strip()
@@ -1188,6 +1219,7 @@ class PhotoLibrary(BasePhotoLibrary):
 
     def upload_file(self, path: str) -> PhotoAsset | None:
         """Upload a file into the library and return the created asset."""
+        require_writable_library(self)
 
         if self._client is not None and _can_use_typed_cloudkit(self.service.session):
             # The client raises Photos errors (PhotosApiError et al.) itself,
@@ -1258,6 +1290,7 @@ class PhotoLibrary(BasePhotoLibrary):
         but ``records/copy/start`` answers with an HTTP 500: read the owner from
         the zone list when it is missing.
         """
+        require_writable_library(self)
 
         zone_id = dict(self.zone_id)
         if zone_id.get("ownerRecordName"):
@@ -1301,6 +1334,7 @@ class PhotoLibrary(BasePhotoLibrary):
         ``batch_id``, the completed job ``statuses`` and the ``copied`` asset
         ids so callers can resume or report what happened.
         """
+        require_writable_library(self)
 
         if self.scope != "shared-album":
             raise PhotosServiceException(
@@ -1344,6 +1378,7 @@ class PhotoLibrary(BasePhotoLibrary):
                 raise PhotosServiceException(
                     f"Photo {photo.id} does not come from this account's libraries"
                 )
+            require_writable_library(source)
             zone_name = source.zone_id["zoneName"]
             if zone_name not in by_zone:
                 by_zone[zone_name] = (source.owned_zone_id(), [])
@@ -1520,6 +1555,7 @@ class PhotoLibrary(BasePhotoLibrary):
 
     def recently_added(self) -> PhotoAlbum:
         """Return a virtual album of the most recently added photos."""
+        self._check_migrated_read()
         return PhotoAlbum(
             library=self,
             name="Recently Added",
@@ -1659,6 +1695,7 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
         direction: DirectionEnum,
         page_size: int,
     ) -> Generator[PhotoAsset]:
+        self._library._check_migrated_read()  # pylint: disable=protected-access
         query = list_query(
             list_type=self._list_type,
             direction=direction,
@@ -1695,6 +1732,7 @@ class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
         yield from self._process_photo_list_response(response.records)
 
     def _get_photo(self, photo_id: str) -> PhotoAsset:
+        self._library._check_migrated_read()  # pylint: disable=protected-access
         query = photo_lookup_query(
             list_type=self._list_type,
             photo_id=photo_id,
@@ -2244,6 +2282,8 @@ class PhotoAlbum(BasePhotoAlbum):
             raise PhotosServiceException("Failed to rename album")
 
     def rename(self, value: str) -> None:
+        require_writable_library(self._library)
+        require_writable_zone(self._zone_id.get("zoneName"))
         if self._name == value:
             return
         encoded = base64.b64encode(value.encode("utf-8")).decode("utf-8")
@@ -2299,6 +2339,8 @@ class PhotoAlbum(BasePhotoAlbum):
         self._name = value
 
     def delete(self) -> bool:
+        require_writable_library(self._library)
+        require_writable_zone(self._zone_id.get("zoneName"))
         success = False
         if self._client is not None and _can_use_typed_cloudkit(self.service.session):
             op = CKModifyOperation(
@@ -2342,6 +2384,8 @@ class PhotoAlbum(BasePhotoAlbum):
 
     def add_photo(self, photo: PhotoAsset) -> bool:
         """Add the given photo to the album."""
+        require_writable_library(self._library)
+        require_writable_zone(self._zone_id.get("zoneName"))
         item_id = self._relation_item_id(photo)
         success = False
         if self._client is not None and _can_use_typed_cloudkit(self.service.session):
@@ -2514,6 +2558,8 @@ class PhotoAlbum(BasePhotoAlbum):
         This does not prove independently observed album membership. There is no
         REST fallback or mutation retry; ambiguous outcomes require fresh reads.
         """
+        require_writable_library(self._library)
+        require_writable_zone(self._zone_id.get("zoneName"))
         if not self.can_add_photo_correlated(photo) or self._client is None:
             raise PhotosServiceException(
                 "Correlated private album relation is unavailable"
@@ -2550,6 +2596,8 @@ class PhotoAlbum(BasePhotoAlbum):
 
     def upload(self, path: str) -> PhotoAsset | None:
         """Upload a file into this album and return the created asset."""
+        require_writable_library(self._library)
+        require_writable_zone(self._zone_id.get("zoneName"))
         upload_file = getattr(self._library, "upload_file", None)
         if not callable(upload_file):
             return None
@@ -2574,6 +2622,7 @@ class PhotoAlbum(BasePhotoAlbum):
         return self._get_container_id
 
     def _get_len(self) -> int:
+        self._library._check_migrated_read()  # pylint: disable=protected-access
         if (
             (self._client is None or not _can_use_typed_cloudkit(self.service.session))
             and hasattr(self.service, "session")
@@ -2650,6 +2699,9 @@ class PhotoAlbum(BasePhotoAlbum):
 
     @staticmethod
     def _relation_item_id(photo: PhotoAsset) -> str:
+        require_writable_library(getattr(photo, "_library", None))
+        if isinstance(photo, PhotoAsset):
+            photo._require_writable()  # pylint: disable=protected-access
         asset_id = getattr(photo, "asset_id", None)
         if isinstance(asset_id, str) and asset_id:
             return asset_id
@@ -2966,8 +3018,13 @@ class PhotoAsset:
         """Return the asset's resources as plain dictionaries."""
         return {key: value.as_dict() for key, value in self.resources.items()}
 
+    def _check_migrated_read(self) -> None:
+        if isinstance(self._library, PhotoLibrary):
+            self._library._check_migrated_read()  # pylint: disable=protected-access
+
     def download_url(self, version: str = "original") -> str | None:
         """Return the download URL for the given version."""
+        self._check_migrated_read()
         resource = self.resources.get(version)
         return resource.url if resource else None
 
@@ -2979,7 +3036,12 @@ class PhotoAsset:
         if hasattr(self._service, "private_client") and _can_use_typed_cloudkit(
             getattr(self._service, "session", None)
         ):
-            client = self._service.private_client
+            library = self._library
+            client = (
+                cast(PhotosCloudKitClient, library._client)  # pylint: disable=protected-access
+                if isinstance(library, PhotoLibrary) and is_migrated_library(library)
+                else self._service.private_client
+            )
             try:
                 return client.download_asset_bytes(url)
             except PhotosApiError as exc:
@@ -3176,8 +3238,14 @@ class PhotoAsset:
             errors.append(f"{record_name_}: {record['serverErrorCode']} ({reason})")
         return errors
 
+    def _require_writable(self) -> None:
+        require_writable_library(self._library)
+        for record in (self._asset_record, self._master_record):
+            require_writable_zone((record_zone(record) or {}).get("zoneName"))
+
     def set_favorite(self, value: bool) -> bool:
         """Set the favorite state of the asset and return success."""
+        self._require_writable()
         favorite_value = 1 if value else 0
         zone_dict = record_zone(self._asset_record) or PRIMARY_ZONE
         zone_id = CKZoneIDReq(
@@ -3284,6 +3352,7 @@ class PhotoAsset:
 
     def delete(self) -> bool:
         """Mark the asset as deleted in the library."""
+        self._require_writable()
         zone_dict = record_zone(self._asset_record) or PRIMARY_ZONE
         zone_id = CKZoneIDReq(
             zoneName=zone_dict["zoneName"],
@@ -3354,6 +3423,7 @@ def private_photo_zone(
         or not zone["zoneName"]
         or zone.get("zoneType") not in {None, "REGULAR_CUSTOM_ZONE"}
         or _is_shared_library_zone_name(zone["zoneName"])
+        or is_migrated_zone(zone["zoneName"])
     ):
         return None
     owner = zone.get("ownerRecordName")
@@ -3437,6 +3507,37 @@ class PhotosService(BaseService):
             else None
         )
 
+    def preview_library(
+        self, library: str = "root", *, limit: int = 25
+    ) -> PhotoLibraryPreview:
+        """Read a partial inventory, including during active indexing."""
+        return read_preview(self._private_client, self._shared_client, library, limit)
+
+    def _open_discovered_library(
+        self,
+        libraries: "dict[str, BasePhotoLibrary | PhotoStreamLibrary]",
+        key: str,
+        **settings: Any,
+    ) -> bool:
+        """An unavailable secondary index must not hide a ready sibling."""
+        try:
+            libraries[key] = PhotoLibrary(
+                self,
+                upload_hydration_timeout=self._upload_hydration_timeout,
+                upload_hydration_interval=self._upload_hydration_interval,
+                **settings,
+            )
+        except (
+            PyiCloudServiceNotActivatedException,
+            PyiCloudConnectionException,
+            PhotosApiError,
+        ) as exc:
+            LOGGER.warning(
+                "Photos library %s unavailable (%s)", key, type(exc).__name__
+            )
+            return False
+        return True
+
     def _get_root_library(self) -> PhotoLibrary:
         """Build the primary library lazily so shared-only callers still work."""
         if self._root_library is None:
@@ -3492,8 +3593,15 @@ class PhotosService(BaseService):
             libraries["shared"] = self._shared_library
         try:
             libraries["root"] = self._get_root_library()
-        except (PyiCloudServiceNotActivatedException, PhotosZoneNotFoundError):
+        except (PyiCloudServiceNotActivatedException, PhotosApiError) as exc:
+            if (
+                isinstance(exc, PhotosApiError)
+                and not isinstance(exc, PhotosZoneNotFoundError)
+                and exc.status not in {502, 503, 504}
+            ):
+                raise
             if _can_use_typed_cloudkit(self.session):
+                self._discover_migrated_primary(libraries, error=exc)
                 self._discover_shared_typed_zones(libraries)
             if not libraries:
                 raise
@@ -3502,10 +3610,49 @@ class PhotosService(BaseService):
         if _can_use_typed_cloudkit(self.session):
             if not self._discover_typed_zones(libraries):
                 return libraries
-        else:
-            self._discover_legacy_zones(libraries)
+        elif not self._discover_legacy_zones(libraries):
+            return libraries
         self._libraries = libraries
         return self._libraries
+
+    def _discover_migrated_primary(
+        self,
+        libraries: "dict[str, BasePhotoLibrary | PhotoStreamLibrary]",
+        *,
+        error: Exception,
+    ) -> None:
+        """Open an explicitly named read-only replacement, never a root alias."""
+        if (
+            not isinstance(error, PhotosZoneNotFoundError)
+            or error.zone_name != PRIMARY_ZONE["zoneName"]
+        ):
+            return
+        guard = account_guard(self)
+        if guard is None:
+            return
+        inventory = self._private_client.zones_list()
+        guard()
+        zone = replacement_zone(inventory)
+        if zone is None:
+            return
+        client = PhotosCloudKitClient(
+            base_url=self.service_endpoint,
+            session=self.session,
+            base_params={**self.params, "getCurrentSyncToken": False},
+            read_zone=zone,
+            read_guard=guard,
+        )
+        try:
+            library = PhotoLibrary(
+                self,
+                zone_id=zone.model_dump(exclude_none=True),
+                client=client,
+                scope=MIGRATED_SCOPE,
+            )
+        except PyiCloudServiceNotActivatedException:
+            return
+        guard()
+        libraries[MIGRATED_KEY] = library
 
     def _discover_typed_zones(
         self,
@@ -3516,6 +3663,8 @@ class PhotosService(BaseService):
         self._private_primary_binding = None
         try:
             private_zones = self._private_client.zones_list()
+        except (PhotosAuthError, PhotosRateLimited, PyiCloudAuthRequiredException):
+            raise
         except PyiCloudException:  # pylint: disable=broad-exception-caught
             LOGGER.debug("Private CloudKit photos zones unavailable", exc_info=True)
             self._discover_shared_typed_zones(libraries)
@@ -3531,6 +3680,7 @@ class PhotosService(BaseService):
                 self.params.get("dsid"),
                 self.service_endpoint,
             )
+        complete = True
         for zone in private_zones.zones:
             if zone.deleted:
                 continue
@@ -3539,6 +3689,8 @@ class PhotosService(BaseService):
             if zone_name == PRIMARY_ZONE["zoneName"]:
                 self._get_root_library().current_sync_token = zone.syncToken
                 continue
+            if is_migrated_zone(zone_name):
+                continue
             key = zone_name
             scope = (
                 "shared-album" if _is_shared_album_zone_name(zone_name) else "private"
@@ -3546,16 +3698,16 @@ class PhotosService(BaseService):
             if _is_shared_library_zone_name(zone_name):
                 key = f"shared:{zone_name}"
                 scope = "shared-library"
-            libraries[key] = PhotoLibrary(
-                self,
+            if not self._open_discovered_library(
+                libraries,
+                key,
                 zone_id=zone_dict,
                 client=self._private_client,
                 upload_url=self._upload_url,
-                upload_hydration_timeout=self._upload_hydration_timeout,
-                upload_hydration_interval=self._upload_hydration_interval,
                 scope=scope,
-            )
-        return self._discover_shared_typed_zones(libraries)
+            ):
+                complete = False
+        return self._discover_shared_typed_zones(libraries) and complete
 
     def _discover_shared_typed_zones(
         self,
@@ -3564,41 +3716,47 @@ class PhotosService(BaseService):
         """Discover shared zones, returning False when discovery needs a retry."""
         try:
             shared_zones = self._shared_client.zones_list()
-            for zone in shared_zones.zones:
-                if zone.deleted:
-                    continue
-                zone_dict = zone.zoneID.model_dump(exclude_none=True)
-                zone_name = zone.zoneID.zoneName
-                key = f"shared:{zone_name}"
-                if key in libraries:
-                    continue
-                libraries[key] = PhotoLibrary(
-                    self,
-                    zone_id=zone_dict,
-                    client=self._shared_client,
-                    upload_hydration_timeout=self._upload_hydration_timeout,
-                    upload_hydration_interval=self._upload_hydration_interval,
-                    scope=(
-                        "shared-album"
-                        if _is_shared_album_zone_name(zone_name)
-                        else "shared-library"
-                    ),
-                )
+        except (PhotosAuthError, PhotosRateLimited, PyiCloudAuthRequiredException):
+            raise
         except PyiCloudException:  # pylint: disable=broad-exception-caught
             LOGGER.debug("Shared CloudKit photos zones unavailable", exc_info=True)
             return False
-        return True
+        complete = True
+        for zone in shared_zones.zones:
+            if zone.deleted:
+                continue
+            zone_dict = zone.zoneID.model_dump(exclude_none=True)
+            zone_name = zone.zoneID.zoneName
+            if is_migrated_zone(zone_name):
+                continue
+            key = f"shared:{zone_name}"
+            if key in libraries:
+                continue
+            if not self._open_discovered_library(
+                libraries,
+                key,
+                zone_id=zone_dict,
+                client=self._shared_client,
+                scope=(
+                    "shared-album"
+                    if _is_shared_album_zone_name(zone_name)
+                    else "shared-library"
+                ),
+            ):
+                complete = False
+        return complete
 
     def _discover_legacy_zones(
         self,
         libraries: "dict[str, BasePhotoLibrary | PhotoStreamLibrary]",
-    ) -> None:
+    ) -> bool:
         """Discover additional zones via the legacy REST zones/list endpoint."""
         response = self.session.post(
             f"{self.service_endpoint}/zones/list?{urlencode(self.params)}",
             json={},
             headers={CONTENT_TYPE: CONTENT_TYPE_TEXT},
         ).json()
+        complete = True
         for zone in response.get("zones", []):
             if zone.get("deleted"):
                 continue
@@ -3607,6 +3765,8 @@ class PhotosService(BaseService):
             if zone_name == PRIMARY_ZONE["zoneName"]:
                 self._get_root_library().current_sync_token = zone.get("syncToken")
                 continue
+            if is_migrated_zone(zone_name):
+                continue
             key = zone_name
             scope = (
                 "shared-album" if _is_shared_album_zone_name(zone_name) else "private"
@@ -3614,14 +3774,15 @@ class PhotosService(BaseService):
             if _is_shared_library_zone_name(zone_name):
                 key = f"shared:{zone_name}"
                 scope = "shared-library"
-            libraries[key] = PhotoLibrary(
-                self,
+            if not self._open_discovered_library(
+                libraries,
+                key,
                 zone_id=zone_id,
                 upload_url=self._upload_url,
-                upload_hydration_timeout=self._upload_hydration_timeout,
-                upload_hydration_interval=self._upload_hydration_interval,
                 scope=scope,
-            )
+            ):
+                complete = False
+        return complete
 
     @property
     def all(self) -> PhotoAlbum:

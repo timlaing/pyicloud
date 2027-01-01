@@ -121,8 +121,14 @@ def _master_asset_groups(
     masters: list[CKRecord] = []
     for record in records:
         if record.recordType == "CPLAsset":
-            ref = record.fields.get_value("masterRef")
-            name = getattr(ref, "recordName", None) or record.recordName
+            ref = record_field_value(record, "masterRef")
+            name = (
+                ref.get("recordName")
+                if isinstance(ref, dict)
+                else getattr(ref, "recordName", None)
+            )
+            if not isinstance(name, str) or not name:
+                name = record.recordName
             assets.setdefault(name, []).append(record)
         elif record.recordType == "CPLMaster":
             masters.append(record)
