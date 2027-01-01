@@ -42,14 +42,27 @@ _ALLOWED_SELECTORS: dict[RecurrenceFrequency, frozenset[str]] = {
 }
 
 
+_NUMERIC_SELECTOR_SPECS: tuple[tuple[str, int, bool], ...] = (
+    ("days_of_the_month", 31, True),
+    ("months_of_the_year", 12, False),
+    ("weeks_of_the_year", 53, True),
+    ("days_of_the_year", 366, True),
+    ("set_positions", 366, True),
+)
+
+
 def _validate_weekdays(days: list[RecurrenceDayOfWeek]) -> bool:
     """Reject invalid or repeated weekday pairs and report whether any is ordinal."""
     pairs: set[tuple[int, int]] = set()
     for day in days:
         weekday, week = day.day_of_the_week, day.week_number
-        if not 1 <= weekday <= 7:
+        if (
+            isinstance(weekday, bool)
+            or not isinstance(weekday, int)
+            or not 1 <= weekday <= 7
+        ):
             raise ValueError("days_of_the_week entries require day_of_the_week in 1..7")
-        if not 0 <= week <= 5:
+        if isinstance(week, bool) or not isinstance(week, int) or not 0 <= week <= 5:
             raise ValueError("days_of_the_week entries require week_number in 0..5")
         pair = (weekday, week)
         if pair in pairs:
@@ -58,27 +71,54 @@ def _validate_weekdays(days: list[RecurrenceDayOfWeek]) -> bool:
     return any(week for _, week in pairs)
 
 
-def validate_recurrence_rule(rule: RecurrenceRule) -> None:
-    """Check selectors before a write, without restricting CloudKit decoding."""
-    ordinal_weekdays = _validate_weekdays(rule.days_of_the_week)
-    active = {"days_of_the_week"} if rule.days_of_the_week else set()
-    for name, values, limit, signed in (
-        ("days_of_the_month", rule.days_of_the_month, 31, True),
-        ("months_of_the_year", rule.months_of_the_year, 12, False),
-        ("weeks_of_the_year", rule.weeks_of_the_year, 53, True),
-        ("days_of_the_year", rule.days_of_the_year, 366, True),
-        ("set_positions", rule.set_positions, 366, True),
-    ):
+def _validate_int_selector(
+    name: str, values: list[int], limit: int, *, signed: bool
+) -> None:
+    """Validate types, bounds, and uniqueness for one numeric selector list."""
+    bounds = f"-{limit}..-1 or 1..{limit}" if signed else f"1..{limit}"
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} entries must be integers, got {value!r}")
+        magnitude = abs(value) if signed else value
+        if not 1 <= magnitude <= limit:
+            raise ValueError(f"{name} entry {value} is outside {bounds}")
+    if len(values) != len(set(values)):
+        raise ValueError(f"{name} contains duplicate entries")
+
+
+def _validate_int_selectors(rule: RecurrenceRule) -> set[str]:
+    """Validate all numeric selectors and return the non-empty selector names."""
+    active: set[str] = set()
+    for name, limit, signed in _NUMERIC_SELECTOR_SPECS:
+        values: list[int] = getattr(rule, name)
         if values:
             active.add(name)
-        for value in values:
-            if not 1 <= (abs(value) if signed else value) <= limit:
-                bounds = f"-{limit}..-1 or 1..{limit}" if signed else f"1..{limit}"
-                raise ValueError(f"{name} entry {value} is outside {bounds}")
-        if len(values) != len(set(values)):
-            raise ValueError(f"{name} contains duplicate entries")
+            _validate_int_selector(name, values, limit, signed=signed)
+    return active
 
-    unsupported = active - _ALLOWED_SELECTORS[rule.frequency]
+
+def _validate_set_positions(active: set[str], *, ordinal_weekdays: bool) -> None:
+    """Ensure ``set_positions`` is paired with a compatible day or week selector."""
+    if not active - {"months_of_the_year", "set_positions"}:
+        raise ValueError("set_positions requires at least one day or week selector")
+    if ordinal_weekdays:
+        raise ValueError("set_positions cannot be combined with ordinal weekdays")
+
+
+def validate_recurrence_rule(rule: RecurrenceRule) -> None:
+    """Check selectors before a write, without restricting CloudKit decoding."""
+    if rule.frequency_invalid:
+        return
+    allowed = _ALLOWED_SELECTORS.get(rule.frequency)
+    if allowed is None:
+        raise ValueError(f"Unsupported recurrence frequency: {rule.frequency!r}")
+
+    ordinal_weekdays = _validate_weekdays(rule.days_of_the_week)
+    active = _validate_int_selectors(rule)
+    if rule.days_of_the_week:
+        active.add("days_of_the_week")
+
+    unsupported = active - allowed
     if unsupported:
         selectors = ", ".join(sorted(unsupported))
         raise ValueError(
@@ -87,10 +127,7 @@ def validate_recurrence_rule(rule: RecurrenceRule) -> None:
     if rule.frequency == RecurrenceFrequency.WEEKLY and ordinal_weekdays:
         raise ValueError("WEEKLY recurrence requires week_number=0 in days_of_the_week")
     if rule.set_positions:
-        if not active - {"months_of_the_year", "set_positions"}:
-            raise ValueError("set_positions requires at least one day or week selector")
-        if ordinal_weekdays:
-            raise ValueError("set_positions cannot be combined with ordinal weekdays")
+        _validate_set_positions(active, ordinal_weekdays=ordinal_weekdays)
 
 
 def _json_entries(value: object) -> list[Any] | None:

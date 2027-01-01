@@ -174,10 +174,28 @@ class TestValidateSelectors:
 
         invalid = (0, limit + 1, -limit - 1 if signed else -1)
         for value in invalid:
+            candidate = rule.model_copy(update={selector: [value]})
             with pytest.raises(ValueError, match=rf"{selector}.*outside"):
-                validate_recurrence_rule(rule.model_copy(update={selector: [value]}))
+                validate_recurrence_rule(candidate)
+        duplicate_rule = rule.model_copy(update={selector: [1, 1]})
         with pytest.raises(ValueError, match=rf"{selector}.*duplicate"):
-            validate_recurrence_rule(rule.model_copy(update={selector: [1, 1]}))
+            validate_recurrence_rule(duplicate_rule)
+
+    @pytest.mark.parametrize("bad_value", [True, False, 1.0, 2.5])
+    @pytest.mark.parametrize(("selector", "_limit", "_signed"), _NUMERIC_SELECTORS)
+    def test_numeric_selector_rejects_non_int(
+        self, selector: str, _limit: int, _signed: bool, bad_value: object
+    ) -> None:
+        """Bool and float values bypassing Pydantic are rejected."""
+        rule = RecurrenceRule(
+            id="foo",
+            reminder_id="foo",
+            frequency=RecurrenceFrequency.YEARLY,
+            days_of_the_week=[RecurrenceDayOfWeek(day_of_the_week=1)],
+        )
+        object.__setattr__(rule, selector, [bad_value])
+        with pytest.raises(ValueError, match=rf"{selector} entries must be integers"):
+            validate_recurrence_rule(rule)
 
     def test_distinct_weekday_pairs(self) -> None:
         """A weekday may appear with several ordinals, but never the same pair."""
@@ -202,12 +220,16 @@ class TestValidateSelectors:
         [
             (0, 0, "day_of_the_week"),
             (8, 0, "day_of_the_week"),
+            (True, 0, "day_of_the_week"),
+            (2.0, 0, "day_of_the_week"),
             (1, -1, "week_number"),
             (1, 6, "week_number"),
+            (1, False, "week_number"),
+            (1, 1.0, "week_number"),
         ],
     )
-    def test_weekday_bounds(self, weekday: int, week: int, error: str) -> None:
-        """Write checks also guard against weekday objects built without validation."""
+    def test_weekday_bounds(self, weekday: object, week: object, error: str) -> None:
+        """Write checks guard bounds and non-int values bypassing Pydantic."""
         rule = RecurrenceRule(
             id="foo",
             reminder_id="foo",
@@ -219,6 +241,28 @@ class TestValidateSelectors:
             ],
         )
         with pytest.raises(ValueError, match=error):
+            validate_recurrence_rule(rule)
+
+    def test_frequency_invalid_skips_validation(self) -> None:
+        """Direct validation returns early when frequency_invalid is True."""
+        rule = RecurrenceRule(
+            id="foo",
+            reminder_id="foo",
+            frequency_invalid=True,
+            days_of_the_week=[RecurrenceDayOfWeek(day_of_the_week=2, week_number=6)],
+            days_of_the_month=[99, 99],
+        )
+        validate_recurrence_rule(rule)
+
+    def test_unsupported_frequency_raises_value_error(self) -> None:
+        """An unrecognised frequency bypassing Pydantic raises ValueError."""
+        rule = RecurrenceRule.model_construct(
+            id="foo",
+            reminder_id="foo",
+            frequency=99,
+            frequency_invalid=False,
+        )
+        with pytest.raises(ValueError, match="Unsupported recurrence frequency"):
             validate_recurrence_rule(rule)
 
     @pytest.mark.parametrize(
@@ -305,13 +349,12 @@ class TestRecurrenceWrites:
         """A weekday ordinal is invalid in a weekly rule even when in range."""
         service, raw = recurrence_service
         reminder = Reminder(id="foo", list_id="foo", title="foo")
+        days = [RecurrenceDayOfWeek(day_of_the_week=2, week_number=1)]
         with pytest.raises(ValueError, match="WEEKLY.*week_number=0"):
             service.create_recurrence_rule(
                 reminder,
                 frequency=RecurrenceFrequency.WEEKLY,
-                days_of_the_week=[
-                    RecurrenceDayOfWeek(day_of_the_week=2, week_number=1)
-                ],
+                days_of_the_week=days,
             )
         raw.modify.assert_not_called()
         assert reminder.recurrence_rule_ids == []
