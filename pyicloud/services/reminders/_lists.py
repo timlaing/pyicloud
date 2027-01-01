@@ -13,6 +13,7 @@ from pyicloud.common.cloudkit import (
     CKErrorItem,
     CKFieldOpen,
     CKModifyOperation,
+    CKModifyResponse,
     CKRecord,
     CKWriteFields,
     CKWriteRecord,
@@ -30,7 +31,7 @@ from ._protocol import (
 from ._support import (
     _assert_modify_success,
     _raise_record_errors,
-    _response_record_change_tag,
+    _refresh_record_change_tag,
 )
 from .client import CloudKitRemindersClient
 from .exceptions import RemindersApiError
@@ -76,8 +77,16 @@ def _is_color_json(color: str) -> bool:
     ) or all(_is_rgb_component(value.get(key)) for key in _RGB_KEYS)
 
 
+def _require_non_empty_str(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    return value
+
+
 def _encode_list_color(color: str) -> str:
     """Encode a symbolic or hex color, or preserve a valid color JSON string."""
+    if not isinstance(color, str):
+        raise ValueError("Color must be a symbolic color, #RRGGBB, or color JSON")
     value = color.strip()
     name = _SYMBOLIC_COLORS.get(value.lower())
     if name is not None:
@@ -136,17 +145,19 @@ def list_edit_fields(
     """Build a validated field patch, before performing any network requests."""
     fields = CKWriteFields()
     if title is not None:
-        if not title.strip():
-            raise ValueError("List title must not be empty")
-        fields["Name"] = _string(title, encrypted=True)
+        fields["Name"] = _string(
+            _require_non_empty_str(title, "List title"), encrypted=True
+        )
     if color is not None:
         fields["Color"] = _string(_encode_list_color(color))
     if badge_emblem is not None:
+        if not isinstance(badge_emblem, str):
+            raise ValueError("List badge emblem must be a string")
         fields["BadgeEmblem"] = _string(badge_emblem)
     if sorting_style is not None:
-        if not isinstance(sorting_style, str) or not sorting_style.strip():
-            raise ValueError("List sorting style must be a non-empty string")
-        fields["SortingStyle"] = _string(sorting_style)
+        fields["SortingStyle"] = _string(
+            _require_non_empty_str(sorting_style, "List sorting style")
+        )
     if not fields:
         raise ValueError("At least one list field must be provided")
     return fields
@@ -245,11 +256,12 @@ class RemindersListAPI:
         created = RemindersRecordMapper(self._get_raw, self._logger).record_to_list(
             CKRecord(recordName=record_name, recordType="List", fields=CKFields(fields))
         )
-        created.record_change_tag = self._submit(
+        response = self._submit(
             "create",
             _REMINDERS_ZONE_REQ,
             CKWriteRecord(recordName=record_name, recordType="List", fields=fields),
         )
+        _refresh_record_change_tag(response, created, record_name)
         return created
 
     def update_list(
@@ -272,7 +284,8 @@ class RemindersListAPI:
         fields["ResolutionTokenMap"] = _merged_list_tokens(
             current, [key[0].lower() + key[1:] for key in fields]
         )
-        updated.record_change_tag = self._conditional_update(zone, current, fields)
+        response = self._conditional_update(zone, current, fields)
+        _refresh_record_change_tag(response, updated, current.recordName)
         return updated
 
     def delete_list(self, target: RemindersList) -> None:
@@ -308,7 +321,7 @@ class RemindersListAPI:
 
     def _conditional_update(
         self, zone: CKZoneIDReq, current: CKRecord, fields: CKWriteFields
-    ) -> str | None:
+    ) -> CKModifyResponse:
         if not current.recordChangeTag:
             raise RemindersApiError(f"List {current.recordName} has no recordChangeTag")
         return self._submit(
@@ -327,10 +340,10 @@ class RemindersListAPI:
         operation: Literal["create", "update"],
         zone: CKZoneIDReq,
         record: CKWriteRecord,
-    ) -> str | None:
+    ) -> CKModifyResponse:
         response = self._get_raw().modify(
             operations=[CKModifyOperation(operationType=operation, record=record)],
             zone_id=zone,
         )
         _assert_modify_success(response, f"{operation.capitalize()} reminder list")
-        return _response_record_change_tag(response, record.recordName)
+        return response

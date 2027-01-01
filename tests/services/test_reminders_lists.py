@@ -271,6 +271,28 @@ def test_create_requires_string_title_and_sorting_style() -> None:
     raw.modify.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("field", "pattern"),
+    [
+        ("title", "title"),
+        ("color", "Color must be"),
+        ("badge_emblem", "badge emblem"),
+        ("sorting_style", "sorting style"),
+    ],
+)
+def test_non_string_fields_raise_value_error(field: str, pattern: str) -> None:
+    """Untyped non-string field values raise ValueError before any requests."""
+    service, raw = _service()
+    bad_value = cast(str, 123)
+    create_kwargs: dict[str, str] = {"title": "foo", field: bad_value}
+    with pytest.raises(ValueError, match=pattern):
+        service.create_list(**create_kwargs)
+    with pytest.raises(ValueError, match=pattern):
+        service.update_list(LIST_ID, **{field: bad_value})
+    raw.lookup.assert_not_called()
+    raw.modify.assert_not_called()
+
+
 @pytest.mark.parametrize("value", ["", " \t"])
 def test_invalid_title_and_sorting_style(value: str) -> None:
     """Validate required strings before making any requests."""
@@ -347,6 +369,19 @@ def test_update_no_fields() -> None:
         service.update_list(LIST_ID)
     raw.lookup.assert_not_called()
     raw.modify.assert_not_called()
+
+
+def test_modify_ack_without_change_tag_preserves_tag() -> None:
+    """Omitting recordChangeTag in the ack does not clear an existing tag."""
+    service, raw = _service(_record())
+    raw.modify.side_effect = None
+    raw.modify.return_value = CKModifyResponse(records=[])
+
+    created = service.create_list("foo")
+    assert created.record_change_tag is None
+
+    updated = service.update_list(LIST_ID, title="foo-renamed")
+    assert updated.record_change_tag == "foo-old"
 
 
 @pytest.mark.parametrize("action", ["update", "delete"])
