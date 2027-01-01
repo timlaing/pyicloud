@@ -2376,6 +2376,7 @@ class TestDateAlarms:
         kwargs = raw.modify.call_args.kwargs
         reminder_op, alarm_op, trigger_op = kwargs["operations"]
         assert kwargs["atomic"] is True
+        assert [op.operationType for op in kwargs["operations"]] == ["update"] * 3
         assert "AlarmIDs" not in reminder_op.record.fields
         tokens = json.loads(reminder_op.record.fields["ResolutionTokenMap"].value)
         due_token = tokens["map"]["dueDate"]
@@ -2409,8 +2410,16 @@ class TestDateAlarms:
         due_date: datetime | None,
         all_day: bool,
     ) -> None:
-        """Clearing the due date, or making it all-day, deletes its alarms."""
+        """Clearing or making a due date all-day removes only its date alarm."""
         pair = self._alarm_pair()
+        location = AlarmWithTrigger(
+            alarm=Alarm(
+                id="Alarm/LOC",
+                alarm_uid="LOC",
+                reminder_id="Reminder/REM-1",
+                trigger_id="LOC-TR",
+            )
+        )
         reminder = Reminder(
             id="REM-1",
             list_id="List/LIST-001",
@@ -2421,14 +2430,39 @@ class TestDateAlarms:
             record_change_tag="tag",
         )
 
-        raw, _ = self._update_with_alarms(monkeypatch, reminder, [pair])
+        raw, _ = self._update_with_alarms(monkeypatch, reminder, [pair, location])
 
-        reminder_op, trigger_op, alarm_op = raw.modify.call_args.kwargs["operations"]
+        raw.modify.assert_called_once()
+        kwargs = raw.modify.call_args.kwargs
+        assert kwargs["atomic"] is True
+        reminder_op, trigger_op, alarm_op = kwargs["operations"]
+        assert (reminder_op.operationType, reminder_op.record.recordName) == (
+            "update",
+            "Reminder/REM-1",
+        )
+        assert reminder_op.record.fields["DueDate"].value == due_date
+        assert reminder_op.record.fields["TimeZone"].value is None
+        assert reminder_op.record.fields["AllDay"].value == int(all_day)
         assert reminder_op.record.fields["AlarmIDs"].value == ["LOC"]
         tokens = json.loads(reminder_op.record.fields["ResolutionTokenMap"].value)
-        assert "alarmIDs" in tokens["map"]
-        assert trigger_op.record.fields["Deleted"].value == 1
-        assert alarm_op.record.fields["Deleted"].value == 1
+        assert {"alarmIDs", "dueDate", "timeZone"} <= tokens["map"].keys()
+        assert [
+            (
+                op.operationType,
+                op.record.recordName,
+                op.record.recordType,
+                op.record.recordChangeTag,
+            )
+            for op in (trigger_op, alarm_op)
+        ] == [
+            ("forceDelete", "AlarmTrigger/TR-1", "AlarmTrigger", "trigger-tag"),
+            ("forceDelete", "Alarm/AL-1", "Alarm", "alarm-tag"),
+        ]
+        assert "Deleted" not in trigger_op.record.fields
+        assert "Deleted" not in alarm_op.record.fields
+        assert cast(DateTrigger, pair.trigger).record_change_tag == "trigger-tag"
+        assert pair.alarm.record_change_tag == "alarm-tag"
+        assert reminder.record_change_tag == "r2"
         assert reminder.alarm_ids == ["LOC"]
 
     def test_update_without_alarms_does_not_look_them_up(
