@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+
 import typer
 
 from pyicloud.base import PyiCloudService
@@ -23,6 +25,7 @@ from pyicloud.cli.options import (
     store_command_options,
 )
 from pyicloud.cli.output import console_kv_table, console_table
+from pyicloud.exceptions import PyiCloudConnectionException
 
 app = typer.Typer(help="Manage authentication and sessions.")
 keyring_app = typer.Typer(help="Manage stored keyring credentials.")
@@ -325,7 +328,10 @@ def auth_logout(
     api: PyiCloudService | None
     if state.has_explicit_username:
         api = state.get_probe_api()
-        api.get_auth_status()
+        # Only needed for the remote logout, which is best effort: without a
+        # connection, the local session is still cleared.
+        with suppress(PyiCloudConnectionException):
+            api.get_auth_status()
     else:
         api = _auth_logout_find_account(state)
         if api is None:
