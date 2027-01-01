@@ -409,6 +409,36 @@ Reminders caveats:
   `person_id` and the checksum format were reverse-engineered from a single
   account and may change with iOS.
 
+## List sections
+
+_File reminders under a section:_
+
+```python
+groceries = next(lst for lst in reminders.lists() if lst.title == "foo")
+
+sections = {
+    section.canonical_name: section for section in reminders.sections(groceries)
+}
+produce = sections.get("Produce") or reminders.create_section(groceries, "Produce")
+
+reminders.assign_sections(groceries, {reminder.id: produce.id})
+print(reminders.section_memberships(groceries))
+```
+
+`assign_sections()` changes only the reminders you pass and keeps every other
+membership. Pass `None` as the section ID to remove a reminder from its section.
+Large assignments are validated up front and written in separate atomic batches
+to stay within CloudKit's request limit. Each batch revalidates and merges into
+the latest list asset on conflict. If a later batch fails, earlier batches stay
+committed.
+It raises `LookupError` if a reminder being filed, or its section, is not in the
+list. `section_memberships()` leaves out reminders that have since been moved or
+deleted.
+
+Apple devices accept these writes and keep them when they edit the same list.
+They store their own value in the list's membership checksum, computed in a way
+this library does not reproduce, so do not rely on that field to detect changes.
+
 ## Reminders Example Scripts
 
 [`example_reminders.py`](https://github.com/timlaing/pyicloud/blob/main/examples/example_reminders.py) is a comprehensive live
