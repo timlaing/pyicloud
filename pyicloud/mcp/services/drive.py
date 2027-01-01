@@ -76,9 +76,9 @@ def register(
         ) -> CallToolResult:
             """Return bounded Base64 ranges with total_size and next_offset.
 
-            Start at zero; nonzero offsets require a strong-entity-tag-bound
-            token. Complete indicates EOF, not proof that earlier bytes were
-            received.
+            Start at zero; nonzero offsets require a token bound to a strong
+            entity tag or verified private Drive version evidence. Complete
+            indicates EOF, not proof that earlier bytes were received.
             """
             return tool_result(
                 await content.file(
