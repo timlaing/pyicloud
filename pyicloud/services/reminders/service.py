@@ -6,6 +6,7 @@ Public API:
   - RemindersService.reminders(list_id=None) -> Iterable[Reminder]
   - RemindersService.list_reminders(list_id, include_completed=False, results_limit=200)
   - RemindersService.get(reminder_id) -> Reminder
+  - RemindersService.get_details(reminder_id) -> ReminderDetails
   - RemindersService.sync_cursor() -> str
   - RemindersService.iter_changes(since=None) -> Iterable[ReminderChangeEvent]
   - RemindersService.create(...)
@@ -71,6 +72,7 @@ from .models import (
     RecurrenceRule,
     Reminder,
     ReminderChangeEvent,
+    ReminderDetails,
     RemindersList,
     URLAttachment,
     VehicleTrigger,
@@ -306,6 +308,18 @@ class RemindersService(BaseService):
         """
         reads = self._reads if list_context is None else self._apis_for(list_context)[0]
         return reads.get(reminder_id)
+
+    def get_details(
+        self, reminder_id: str, *, list_context: RemindersList | Reminder | None = None
+    ) -> ReminderDetails:
+        """Return a reminder and its linked records using batched lookups.
+
+        Like ``get()``, this includes soft-deleted reminders and raises
+        ``LookupError`` when no matching reminder is returned. Pass a list or
+        reminder as ``list_context`` to read from its shared zone.
+        """
+        reads = self._reads if list_context is None else self._apis_for(list_context)[0]
+        return reads.get_details(reminder_id)
 
     def _list_context(self, value: str | RemindersList) -> RemindersList:
         """Retain an explicit route or resolve a unique string list identity."""

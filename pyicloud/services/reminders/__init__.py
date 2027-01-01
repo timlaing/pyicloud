@@ -5,6 +5,7 @@ from .models import (
     ListRemindersResult,
     Reminder,
     ReminderChangeEvent,
+    ReminderDetails,
     RemindersList,
 )
 from .service import RemindersService
@@ -15,5 +16,6 @@ __all__ = [
     "RemindersService",
     "Reminder",
     "ReminderChangeEvent",
+    "ReminderDetails",
     "RemindersList",
 ]
