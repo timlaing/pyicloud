@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -44,6 +44,7 @@ from ._protocol import (
 from ._recurrence import (
     encode_days_of_week_field,
     encode_int_selector_field,
+    validate_recurrence_rule,
 )
 from ._support import (
     _assert_modify_success,
@@ -307,34 +308,20 @@ class RemindersWriteAPI:
         *,
         recurrence_id: str,
         reminder_id: str,
-        frequency: RecurrenceFrequency,
-        interval: int,
-        occurrence_count: int,
-        first_day_of_week: int,
-        days_of_the_week: list[RecurrenceDayOfWeek] | None = None,
-        days_of_the_month: list[int] | None = None,
-        months_of_the_year: list[int] | None = None,
-        weeks_of_the_year: list[int] | None = None,
-        days_of_the_year: list[int] | None = None,
-        set_positions: list[int] | None = None,
+        values: Mapping[str, Any],
         record_change_tag: str | None = None,
+        frequency_invalid: bool = False,
     ) -> RecurrenceRule:
         """Validate recurrence values before mutating remote state."""
-        return RecurrenceRule(
+        rule = RecurrenceRule(
             id=_as_record_name(recurrence_id, "RecurrenceRule"),
             reminder_id=cls._reminder_record_name(reminder_id),
-            frequency=frequency,
-            interval=interval,
-            occurrence_count=occurrence_count,
-            first_day_of_week=first_day_of_week,
-            days_of_the_week=days_of_the_week or [],
-            days_of_the_month=days_of_the_month or [],
-            months_of_the_year=months_of_the_year or [],
-            weeks_of_the_year=weeks_of_the_year or [],
-            days_of_the_year=days_of_the_year or [],
-            set_positions=set_positions or [],
+            frequency_invalid=frequency_invalid,
             record_change_tag=record_change_tag,
+            **values,
         )
+        validate_recurrence_rule(rule)
+        return rule
 
     @staticmethod
     def _completion_datetime(
@@ -2297,16 +2284,18 @@ class RemindersWriteAPI:
         validated_rule = self._validated_recurrence_rule(
             recurrence_id="RecurrenceRule/NEW",
             reminder_id=reminder.id,
-            frequency=frequency,
-            interval=interval,
-            occurrence_count=occurrence_count,
-            first_day_of_week=first_day_of_week,
-            days_of_the_week=days_of_the_week,
-            days_of_the_month=days_of_the_month,
-            months_of_the_year=months_of_the_year,
-            weeks_of_the_year=weeks_of_the_year,
-            days_of_the_year=days_of_the_year,
-            set_positions=set_positions,
+            values={
+                "frequency": frequency,
+                "interval": interval,
+                "occurrence_count": occurrence_count,
+                "first_day_of_week": first_day_of_week,
+                "days_of_the_week": days_of_the_week or [],
+                "days_of_the_month": days_of_the_month or [],
+                "months_of_the_year": months_of_the_year or [],
+                "weeks_of_the_year": weeks_of_the_year or [],
+                "days_of_the_year": days_of_the_year or [],
+                "set_positions": set_positions or [],
+            },
         )
         reminder_record_name = self._reminder_record_name(reminder.id)
         recurrence_record_name, modify_response = self._create_linked_child(
@@ -2384,11 +2373,20 @@ class RemindersWriteAPI:
         }
         if all(value is None for value in provided.values()):
             raise ValueError("No recurrence rule fields provided for update")
+        frequency_invalid = recurrence_rule.frequency_invalid and frequency is None
+        if frequency_invalid and any(
+            provided[key] is not None
+            for key in ("days_of_the_week", *_INT_SELECTOR_FIELDS)
+        ):
+            raise ValueError(
+                "Provide frequency to edit selectors when frequency is unknown"
+            )
         validated_rule = self._validated_recurrence_rule(
             recurrence_id=recurrence_rule.id,
             reminder_id=recurrence_rule.reminder_id,
             record_change_tag=recurrence_rule.record_change_tag,
-            **{
+            frequency_invalid=frequency_invalid,
+            values={
                 key: getattr(recurrence_rule, key) if value is None else value
                 for key, value in provided.items()
             },

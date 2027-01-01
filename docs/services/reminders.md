@@ -333,6 +333,32 @@ reminders.delete_attachment(reminder, attachment)
 reminders.delete_recurrence_rule(reminder, rule)
 ```
 
+Recurrence writes raise `ValueError` before contacting CloudKit if selector
+values are out of range, repeated, or incompatible with the frequency:
+
+| Frequency | Supported selectors                                            |
+| --------- | -------------------------------------------------------------- |
+| `HOURLY`  | None                                                           |
+| `DAILY`   | Months of the year                                             |
+| `WEEKLY`  | Weekdays with `week_number=0`                                  |
+| `MONTHLY` | Weekdays, days of the month, months of the year, set positions |
+| `YEARLY`  | All selectors                                                  |
+
+Use weekday numbers 1 (Sunday) through 7 (Saturday) and `week_number` 0
+(every week) or 1–5 (an ordinal weekday). Months are 1–12. The other numeric
+selectors accept nonzero values of either sign: up to 31 for days of the month,
+53 for weeks of the year, and 366 for days of the year and set positions. Negative
+values count from the end. Set positions require a day or week selector and
+cannot be combined with ordinal weekdays.
+
+Updates validate the resulting rule, not just the changed fields. Pass `[]` to
+clear a selector and omit it (or pass `None`) to leave it unchanged. For example,
+when changing a monthly rule with `days_of_the_month` to weekly, clear that
+selector in the same update. Reads still decode legacy selector combinations.
+If a rule has `frequency_invalid=True`, supply a recognized frequency when
+changing its selectors. Updates to scalar fields such as `interval` can leave the
+unknown frequency and its selectors untouched.
+
 _Set early reminders and Urgent alarms:_
 
 ```python
