@@ -22,7 +22,7 @@ from pyicloud.exceptions import (
 from pyicloud.mcp.content import DownloadState, download_chunk
 from pyicloud.mcp.context import BoundedAdapter, ToolFailure
 from pyicloud.mcp.one_shot import validate_metadata_session
-from pyicloud.services.drive import DriveService
+from pyicloud.services.drive import DriveNode, DriveService
 from pyicloud.session import PyiCloudSession
 
 CONTENT_URL = "https://icloud-content.com/fixture"
@@ -137,6 +137,86 @@ def test_range_and_buffered_download_keep_original_file_data(
     assert second["stream"] is False
     assert first["allow_redirects"] is second["allow_redirects"] is False
     assert first["timeout"] == second["timeout"] == 5
+
+
+@pytest.mark.parametrize("timeout", [3, (3, 10), None])
+@pytest.mark.parametrize("scope", ["legacy", "parent", "shared"])
+@pytest.mark.parametrize("size", [0, 4])
+def test_empty_file_refresh_inherits_download_timeout(
+    session: PyiCloudSession,
+    timeout: float | tuple[float, float] | None,
+    scope: str,
+    size: int,
+) -> None:
+    """Every request honors the timeout without sending content options to metadata."""
+    data: dict[str, Any] = {
+        "drivewsid": "F",
+        "docwsid": "D",
+        "zone": "com.apple.CloudDocs",
+        "type": "FILE",
+        "size": 0,
+    }
+    if scope != "legacy":
+        data["parentId"] = "P"
+    if scope == "shared":
+        data.update(
+            drivewsid="FILE_IN_SHARED_FOLDER::Z::D",
+            shareID={"owner": "OWNER"},
+            owner={"ownerRecordName": "OWNER"},
+        )
+    fresh = {**data, "size": size}
+    metadata = {"drivewsid": "P", "items": [fresh]} if scope != "legacy" else fresh
+    responses = [_token([metadata])]
+    if size:
+        responses.extend([_token(TOKEN), _response(b"data", mime="text/plain")])
+    node = DriveNode(_drive(session), data)
+    headers = {"Range": "bytes=0-3", "If-Match": '"version"'}
+    with (
+        patch("requests.Session.request", side_effect=responses) as transport,
+        node.open(
+            stream=True, headers=headers, allow_redirects=False, timeout=timeout
+        ) as actual,
+    ):
+        assert node.size == size
+        assert actual.raw.read() == (b"data" if size else b"")
+    assert transport.call_count == len(responses)
+    refresh = transport.call_args_list[0].kwargs
+    assert refresh["url"].endswith("/retrieveItemDetailsInFolders")
+    assert refresh["method"] == "POST"
+    assert refresh["timeout"] == timeout
+    assert refresh["stream"] is None
+    assert refresh["headers"] is None
+    assert refresh["allow_redirects"] is False
+    request_item = {"drivewsid": metadata["drivewsid"], "partialData": False}
+    if scope == "shared":
+        request_item["shareID"] = data["shareID"]
+    assert refresh["json"] == [request_item]
+    if size:
+        discovery, content = [call.kwargs for call in transport.call_args_list[1:]]
+        assert discovery["timeout"] == content["timeout"] == timeout
+        assert discovery["headers"] is None
+        assert discovery["stream"] is None
+        if scope == "shared":
+            assert discovery["url"].endswith("/download/by_id/OWNER")
+        assert content["headers"] == headers
+        assert content["stream"] is True
+
+
+@pytest.mark.parametrize("parent_id", [None, "P"])
+def test_empty_file_refresh_timeout_stops_download(
+    session: PyiCloudSession, parent_id: str | None
+) -> None:
+    """A timeout must not be interpreted as a verified empty file or retried."""
+    data = {"drivewsid": "F", "type": "FILE", "size": 0, "parentId": parent_id}
+    node = DriveNode(_drive(session), data)
+    with (
+        patch("requests.Session.request", side_effect=Timeout("offline")) as transport,
+        pytest.raises(PyiCloudConnectionException),
+    ):
+        node.open(stream=True, timeout=(3, 10))
+    transport.assert_called_once()
+    assert transport.call_args.kwargs["timeout"] == (3, 10)
+    assert node.data == data
 
 
 def test_token_discovery_retains_json_control_plane_error_handling(

@@ -15,6 +15,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Honor the supplied Drive download timeout during cached empty-file metadata
+  refresh, as well as download-token discovery and content transfer.
 - Treat successful Drive download responses as opaque file data instead of
   parsing JSON file contents as iCloud service errors or prematurely consuming
   streamed bodies. Preserve HTTP error handling and pass the supplied timeout
