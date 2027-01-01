@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
+## [Unreleased]
+
+### Fixed
+
+- Clear the old alert time in Apple Reminders when a timed reminder's due date
+  is removed or made all-day, without removing location or vehicle alarms.
+
 ## [2026.12.7] - 2026-12-31
 
 ### Changed
@@ -15,8 +22,6 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
-- Clear the old alert time in Apple Reminders when a timed reminder's due date
-  is removed or made all-day, without removing location or vehicle alarms.
 - Treat successful Drive download responses as opaque file data instead of
   parsing JSON file contents as iCloud service errors or prematurely consuming
   streamed bodies. Preserve HTTP error handling and pass the supplied timeout

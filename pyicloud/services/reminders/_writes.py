@@ -1488,7 +1488,8 @@ class RemindersWriteAPI:
             trigger = cast(DateTrigger, pair.trigger)
             if alarm_time is None:
                 # iOS retains the old time if the alarm records are only
-                # soft-deleted. Remove the child before its parent.
+                # soft-deleted. Force-delete each AlarmTrigger before its parent
+                # Alarm.
                 for record, record_type in (
                     (trigger, "AlarmTrigger"),
                     (pair.alarm, "Alarm"),
@@ -1496,10 +1497,11 @@ class RemindersWriteAPI:
                     operations.append(
                         CKModifyOperation(
                             operationType="forceDelete",
-                            record=CKWriteRecord(
-                                recordName=_as_record_name(record.id, record_type),
-                                recordType=record_type,
-                                recordChangeTag=record.record_change_tag,
+                            record=self._write_record(
+                                record_name=_as_record_name(record.id, record_type),
+                                record_type=record_type,
+                                record_change_tag=record.record_change_tag,
+                                fields={},
                             ),
                         )
                     )
