@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog].
 
 Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semver.org/). Starting with the next release after `2.7.0`, versions will follow [CalVer](https://calver.org/) format (`YYYY.M.PATCH`).
 
+## [Unreleased]
+
+### Added
+
+- Optional `timeout` for listing a Drive folder, creating a folder and deleting
+  an item: `DriveNode.get_children()`, `mkdir()` and `delete()`, and
+  `DriveService.get_node_data()`, `create_folders()` and `delete_items()`.
+  Without it the requests are unchanged and have no timeout.
+
 ## [2026.12.7] - 2026-12-31
 
 ### Changed

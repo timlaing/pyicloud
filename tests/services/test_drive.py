@@ -544,6 +544,66 @@ def test_delete_items(pyicloud_service_working: PyiCloudService) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("method", "args", "endpoint"),
+    [
+        ("get_node_data", ("node_id",), "/retrieveItemDetailsInFolders"),
+        ("create_folders", ("parent_id", "New Folder"), "/createFolders"),
+        ("delete_items", ("node_id", "etag"), "/deleteItems"),
+    ],
+)
+def test_timeout_reaches_the_request(
+    pyicloud_service_working: PyiCloudService,
+    method: str,
+    args: tuple[str, ...],
+    endpoint: str,
+) -> None:
+    """A supplied timeout is passed to the request, an unset one is omitted."""
+    drive: DriveService = pyicloud_service_working.drive
+    with patch.object(
+        drive.session, "post", return_value=Mock(ok=True, json=lambda: [{}])
+    ) as mock_post:
+        getattr(drive, method)(*args, timeout=(1, 2))
+        getattr(drive, method)(*args)
+
+    with_timeout, without_timeout = mock_post.call_args_list
+    assert with_timeout.args == (drive.service_root + endpoint,)
+    assert with_timeout.kwargs["timeout"] == (1, 2)
+    assert "timeout" not in without_timeout.kwargs
+
+
+def test_node_timeout_reaches_the_service() -> None:
+    """Listing, folder creation and deletion pass a supplied timeout on."""
+    connection = Mock()
+    connection.get_node_data.return_value = {"items": []}
+    node = DriveNode(connection, {"drivewsid": "node_id", "etag": "etag"})
+
+    assert node.get_children(force=True, timeout=5) == []
+    node.mkdir("New Folder", timeout=5)
+    node.delete(timeout=5)
+
+    connection.get_node_data.assert_called_once_with("node_id", None, timeout=5)
+    connection.create_folders.assert_called_once_with(
+        "node_id", "New Folder", timeout=5
+    )
+    connection.delete_items.assert_called_once_with("node_id", "etag", timeout=5)
+
+
+def test_node_omits_unset_timeout() -> None:
+    """Without a timeout the service is called as before."""
+    connection = Mock()
+    connection.get_node_data.return_value = {"items": []}
+    node = DriveNode(connection, {"drivewsid": "node_id", "etag": "etag"})
+
+    node.get_children(force=True)
+    node.mkdir("New Folder")
+    node.delete()
+
+    connection.get_node_data.assert_called_once_with("node_id", None)
+    connection.create_folders.assert_called_once_with("node_id", "New Folder")
+    connection.delete_items.assert_called_once_with("node_id", "etag")
+
+
 def test_rename_items(pyicloud_service_working: PyiCloudService) -> None:
     """Test renaming an item."""
     drive: DriveService = pyicloud_service_working.drive
