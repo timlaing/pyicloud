@@ -85,6 +85,11 @@ def _parse_file_size(
     raise PyiCloudAPIResponseException(error)
 
 
+def _timeout_option(timeout: float | tuple[float, float] | None) -> dict[str, Any]:
+    """Return the request option for a timeout, omitting an unset one."""
+    return {} if timeout is None else {"timeout": timeout}
+
+
 class DriveService(BaseService):
     """The 'Drive' iCloud service."""
 
@@ -117,9 +122,17 @@ class DriveService(BaseService):
         raise TokenException("Token cookie not found")
 
     def get_node_data(
-        self, drivewsid: str, share_id: dict[str, Any] | None = None
+        self,
+        drivewsid: str,
+        share_id: dict[str, Any] | None = None,
+        *,
+        timeout: float | tuple[float, float] | None = None,
     ) -> dict[str, Any]:
-        """Returns the node data."""
+        """Returns the node data.
+
+        ``timeout`` is in seconds, or a ``(connect, read)`` tuple. By default
+        there is no timeout.
+        """
         payload = [
             {
                 "drivewsid": drivewsid,
@@ -133,6 +146,7 @@ class DriveService(BaseService):
             params=self.params,
             json=payload,
             allow_redirects=False,
+            **_timeout_option(timeout),
         )
         self._raise_if_error(request)
         return cast(dict[str, Any], request.json()[0])
@@ -381,7 +395,7 @@ class DriveService(BaseService):
         if size < 0:
             raise ValueError("size must not be negative")
         # Omit an unset timeout, so requests look the same as in send_file().
-        options: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
+        options = _timeout_option(timeout)
         # One snapshot for both document requests, as in send_file().
         upload_params = {**self.params, **self._get_token_from_cookie()}
         document_id, content_url = self._register_upload(
@@ -423,8 +437,18 @@ class DriveService(BaseService):
             **options,
         )
 
-    def create_folders(self, parent: str, name: str) -> Any:
-        """Creates a new iCloud Drive folder"""
+    def create_folders(
+        self,
+        parent: str,
+        name: str,
+        *,
+        timeout: float | tuple[float, float] | None = None,
+    ) -> Any:
+        """Creates a new iCloud Drive folder.
+
+        ``timeout`` is in seconds, or a ``(connect, read)`` tuple. By default
+        there is no timeout.
+        """
         # when creating a folder on icloud.com, the clientID is set to the following:
         temp_client_id: str = f"FOLDER::UNKNOWN_ZONE::TempId-{uuid.uuid4()}"
         request: Response = self.session.post(
@@ -440,12 +464,23 @@ class DriveService(BaseService):
                     }
                 ],
             },
+            **_timeout_option(timeout),
         )
         self._raise_if_error(request)
         return request.json()
 
-    def delete_items(self, node_id: str, etag: str) -> Any:
-        """Deletes an iCloud Drive node"""
+    def delete_items(
+        self,
+        node_id: str,
+        etag: str,
+        *,
+        timeout: float | tuple[float, float] | None = None,
+    ) -> Any:
+        """Deletes an iCloud Drive node.
+
+        ``timeout`` is in seconds, or a ``(connect, read)`` tuple. By default
+        there is no timeout.
+        """
         request: Response = self.session.post(
             self.service_root + "/deleteItems",
             params=self.params,
@@ -458,6 +493,7 @@ class DriveService(BaseService):
                     }
                 ],
             },
+            **_timeout_option(timeout),
         )
         self._raise_if_error(request)
         return request.json()
@@ -658,12 +694,24 @@ class DriveNode:
 
         return node_type.lower()
 
-    def get_children(self, force: bool = False) -> list["DriveNode"]:
-        """Gets the node children."""
+    def get_children(
+        self,
+        force: bool = False,
+        *,
+        timeout: float | tuple[float, float] | None = None,
+    ) -> list["DriveNode"]:
+        """Gets the node children.
+
+        ``timeout`` is in seconds, or a ``(connect, read)`` tuple, for the
+        request that is made when the children are not cached or ``force`` is
+        set. By default there is no timeout.
+        """
         if not self._children or force:
             if "items" not in self.data or force:
                 node_data = self.connection.get_node_data(
-                    self.data["drivewsid"], self.data.get("shareID")
+                    self.data["drivewsid"],
+                    self.data.get("shareID"),
+                    **_timeout_option(timeout),
                 )
                 self._children = None
                 self.data.pop("items", None)
@@ -906,9 +954,20 @@ class DriveNode:
             raise NotADirectoryError(self.name)
         return [child.name for child in self.get_children()]
 
-    def mkdir(self, folder: str) -> Any:
-        """Create a new directory directory."""
-        return self.connection.create_folders(self.data["drivewsid"], folder)
+    def mkdir(
+        self,
+        folder: str,
+        *,
+        timeout: float | tuple[float, float] | None = None,
+    ) -> Any:
+        """Create a new directory.
+
+        ``timeout`` is in seconds, or a ``(connect, read)`` tuple. By default
+        there is no timeout.
+        """
+        return self.connection.create_folders(
+            self.data["drivewsid"], folder, **_timeout_option(timeout)
+        )
 
     def rename(self, name: str, **kwargs: Any) -> Any:
         """Rename an iCloud Drive item."""
@@ -922,9 +981,15 @@ class DriveNode:
             self.data["drivewsid"], self.data["etag"], **kwargs
         )
 
-    def delete(self) -> Any:
-        """Delete an iCloud Drive item."""
-        return self.connection.delete_items(self.data["drivewsid"], self.data["etag"])
+    def delete(self, *, timeout: float | tuple[float, float] | None = None) -> Any:
+        """Delete an iCloud Drive item.
+
+        ``timeout`` is in seconds, or a ``(connect, read)`` tuple. By default
+        there is no timeout.
+        """
+        return self.connection.delete_items(
+            self.data["drivewsid"], self.data["etag"], **_timeout_option(timeout)
+        )
 
     def recover(self) -> Any:
         """Recovers an iCloud Drive item from trash."""

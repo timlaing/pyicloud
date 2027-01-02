@@ -166,6 +166,16 @@ api.drive["Holiday Photos"]["2020"].rename("2020_copy")
 api.drive["Holiday Photos"]["2020_copy"].delete()
 ```
 
+Listing a folder with `get_children`, `mkdir` and `delete` take an optional
+`timeout` in seconds, or a `(connect, read)` tuple. There is no timeout by
+default, so a request that iCloud never answers waits indefinitely:
+
+```python
+folder = api.drive["Holiday Photos"]
+folder.get_children(force=True, timeout=(30, 300))
+folder.mkdir("2021", timeout=(30, 300))
+```
+
 The `upload` method can be used to send a file-like object to the iCloud
 Drive:
 
